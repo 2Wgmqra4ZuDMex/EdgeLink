@@ -176,6 +176,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.HasPrefix(p, "/agent/ops/") {
+		sessionID := strings.TrimPrefix(p, "/agent/ops/")
+		if sessionID != "" && !strings.Contains(sessionID, "/") && r.Method == http.MethodGet {
+			if s.hub == nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "cluster hub unavailable")
+				return
+			}
+			s.hub.HandleAgentOpsWS(w, r, sessionID)
+			return
+		}
+		writeStealth404(w)
+		return
+	}
+
 	if strings.HasPrefix(p, "/sub/") {
 		token := strings.TrimPrefix(p, "/sub/")
 		if token != "" && !strings.Contains(token, "/") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
@@ -446,6 +460,17 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 		return
 	}
 
+	trimmed := strings.TrimPrefix(subPath, "/api")
+	segs := splitPathSegments(trimmed)
+	if len(segs) == 4 && segs[0] == "ops" && segs[1] == "sessions" && (segs[3] == "ws" || segs[3] == "tcp-ws") {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleAdminOpsSessionWS(w, r, segs[2], segs[3])
+		return
+	}
+
 	// All remaining {ADMIN_PATH}/api/* endpoints require valid admin session.
 	claims, ok := s.authenticateAdminRequest(r)
 	if !ok {
@@ -459,8 +484,6 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 	}
 
 	// Route protected resources.
-	trimmed := strings.TrimPrefix(subPath, "/api")
-	segs := splitPathSegments(trimmed)
 	if len(segs) == 0 {
 		writeJSONError(w, http.StatusNotFound, "not found")
 		return
@@ -468,7 +491,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 
 	switch segs[0] {
 	case "machines":
-		s.routeMachines(w, r, segs[1:])
+		s.routeMachines(w, r, segs[1:], claims)
 	case "inbounds":
 		s.routeInbounds(w, r, segs[1:])
 	case "reality-keypair":
@@ -758,8 +781,15 @@ func (s *Server) authenticateAdminRequest(r *http.Request) (*sessionClaims, bool
 		}
 		rawTok = strings.TrimSpace(c.Value)
 	}
+	return s.authenticateAdminJWT(r.Context(), rawTok)
+}
 
-	cfg, err := s.store.GetAdminConfig(r.Context())
+func (s *Server) authenticateAdminJWT(ctx context.Context, rawTok string) (*sessionClaims, bool) {
+	rawTok = strings.TrimSpace(rawTok)
+	if rawTok == "" {
+		return nil, false
+	}
+	cfg, err := s.store.GetAdminConfig(ctx)
 	if err != nil || cfg == nil {
 		return nil, false
 	}
@@ -772,7 +802,7 @@ func (s *Server) authenticateAdminRequest(r *http.Request) (*sessionClaims, bool
 	if err != nil {
 		return nil, false
 	}
-	if s.isJTIRevoked(r.Context(), claims.JTI) {
+	if s.isJTIRevoked(ctx, claims.JTI) {
 		return nil, false
 	}
 	return claims, true
@@ -930,7 +960,7 @@ func verifySessionToken(secret []byte, token string, now time.Time) (*sessionCla
 // Machines CRUD
 // ============================================================================
 
-func (s *Server) routeMachines(w http.ResponseWriter, r *http.Request, rest []string) {
+func (s *Server) routeMachines(w http.ResponseWriter, r *http.Request, rest []string, claims *sessionClaims) {
 	switch len(rest) {
 	case 0:
 		switch r.Method {
@@ -978,6 +1008,35 @@ func (s *Server) routeMachines(w http.ResponseWriter, r *http.Request, rest []st
 				return
 			}
 			s.handlePreviewMachineDNS(w, r, rest[0])
+			return
+		}
+		if rest[1] == "ops" && rest[2] == "sessions" {
+			switch r.Method {
+			case http.MethodGet:
+				s.handleListMachineOpsSessions(w, r, rest[0])
+			case http.MethodPost:
+				s.handleOpenMachineOpsSession(w, r, rest[0], claims)
+			default:
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			}
+			return
+		}
+		if rest[1] == "ops" && rest[2] == "audit" {
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleListMachineOpsAudit(w, r, rest[0])
+			return
+		}
+		writeJSONError(w, http.StatusNotFound, "not found")
+	case 4:
+		if rest[1] == "ops" && rest[2] == "sessions" {
+			if r.Method != http.MethodDelete {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleCloseMachineOpsSession(w, r, rest[0], rest[3])
 			return
 		}
 		writeJSONError(w, http.StatusNotFound, "not found")

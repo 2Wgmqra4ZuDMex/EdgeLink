@@ -134,6 +134,8 @@ type Hub struct {
 
 	ctrlMu      sync.Mutex
 	pendingCtrl map[string]pendingControl
+
+	ops *opsBroker
 }
 
 type pendingControl struct {
@@ -258,6 +260,7 @@ func NewHub(store domain.Store, comp *compiler.Compiler, opts ...HubOption) *Hub
 		cancel:               cancel,
 		conns:                make(map[string]*agentConn),
 		pendingCtrl:          make(map[string]pendingControl),
+		ops:                  newOpsBroker(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -1102,6 +1105,10 @@ func (h *Hub) Close() error {
 		delete(h.pendingCtrl, id)
 	}
 	h.ctrlMu.Unlock()
+
+	if h.ops != nil {
+		h.ops.closeAll(h, "hub_shutdown")
+	}
 
 	h.wg.Wait()
 	return nil

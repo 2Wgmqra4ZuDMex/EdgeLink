@@ -106,15 +106,17 @@ func (s *Server) routeCredentials(w http.ResponseWriter, r *http.Request, rest [
 
 type certificateView struct {
 	domain.Certificate
-	InboundsCount    int `json:"inbounds_count"`
-	DeploymentsCount int `json:"deployments_count"`
-	DaysRemaining    int `json:"days_remaining"`
+	InboundsCount     int `json:"inbounds_count"`
+	DeploymentsCount  int `json:"deployments_count"`
+	NginxConfigsCount int `json:"nginx_configs_count"`
+	DaysRemaining     int `json:"days_remaining"`
 }
 
 func (s *Server) buildCertificateView(r *http.Request, c domain.Certificate) certificateView {
 	ctx := r.Context()
 	inbs, _ := s.store.ListInboundsByCertificate(ctx, c.ID)
 	deps, _ := s.store.ListCertDeployments(ctx, c.ID)
+	nginxs, _ := s.store.ListNginxConfigsByCertificate(ctx, c.ID)
 	days := 0
 	if c.NotAfter != nil {
 		rem := time.Until(*c.NotAfter).Hours() / 24.0
@@ -123,10 +125,11 @@ func (s *Server) buildCertificateView(r *http.Request, c domain.Certificate) cer
 		}
 	}
 	return certificateView{
-		Certificate:      c,
-		InboundsCount:    len(inbs),
-		DeploymentsCount: len(deps),
-		DaysRemaining:    days,
+		Certificate:       c,
+		InboundsCount:     len(inbs),
+		DeploymentsCount:  len(deps),
+		NginxConfigsCount: len(nginxs),
+		DaysRemaining:     days,
 	}
 }
 

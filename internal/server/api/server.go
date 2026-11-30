@@ -488,6 +488,8 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 		s.routeCertificates(w, r, segs[1:])
 	case "cert-deployments":
 		s.routeCertDeployments(w, r, segs[1:])
+	case "nginx-configs":
+		s.routeNginxConfigs(w, r, segs[1:])
 	case "traffic":
 		if len(segs) == 2 && segs[1] == "summary" && r.Method == http.MethodGet {
 			s.handleTrafficSummary(w, r)
@@ -951,8 +953,20 @@ func (s *Server) routeMachines(w http.ResponseWriter, r *http.Request, rest []st
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
 	case 2:
-		if rest[1] == "sync" && r.Method == http.MethodPost {
-			s.handleSyncMachine(w, r, rest[0])
+		switch rest[1] {
+		case "sync":
+			if r.Method == http.MethodPost {
+				s.handleSyncMachine(w, r, rest[0])
+				return
+			}
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		case "control":
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleMachineControl(w, r, rest[0])
 			return
 		}
 		writeJSONError(w, http.StatusNotFound, "not found")

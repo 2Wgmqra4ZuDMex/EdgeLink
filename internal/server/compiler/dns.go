@@ -205,7 +205,7 @@ func validateCustomUnboundConf(raw string) ([]string, error) {
 	}
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
-		if c < 0x20 && c != '\n' && c != '\r' && c != '\t' {
+		if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7f {
 			return nil, fmt.Errorf("%w: unbound custom_conf contains forbidden control character", domain.ErrInvalidInput)
 		}
 	}
@@ -221,20 +221,28 @@ func validateCustomUnboundConf(raw string) ([]string, error) {
 			continue
 		}
 
-		key := extractUnboundDirectiveKey(trimmed)
-		if key == "" {
+		keys, err := scanUnboundLineDirectives(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		if len(keys) == 0 {
 			return nil, fmt.Errorf("%w: invalid unbound custom_conf line %q", domain.ErrInvalidInput, trimmed)
 		}
-		if isForbiddenUnboundDirective(key) {
-			return nil, fmt.Errorf("%w: forbidden unbound custom_conf directive %q", domain.ErrInvalidInput, key)
+		for _, key := range keys {
+			if isForbiddenUnboundDirective(key) {
+				return nil, fmt.Errorf("%w: forbidden unbound custom_conf directive %q", domain.ErrInvalidInput, key)
+			}
+		}
+		if len(keys) > 1 {
+			return nil, fmt.Errorf("%w: unbound custom_conf line must contain at most one directive: %q", domain.ErrInvalidInput, trimmed)
 		}
 
-		rest := trimmed[len(key):]
-		if idx := strings.IndexByte(rest, '#'); idx >= 0 {
-			rest = rest[:idx]
+		rest, ok := stripLeadingUnboundDirective(trimmed, keys[0])
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid unbound custom_conf line %q", domain.ErrInvalidInput, trimmed)
 		}
-		if strings.TrimSpace(rest) == ":" {
-			return nil, fmt.Errorf("%w: unbound custom_conf section header %q is not allowed", domain.ErrInvalidInput, key)
+		if hasEmptyUnboundValue(rest) {
+			return nil, fmt.Errorf("%w: unbound custom_conf section header %q is not allowed", domain.ErrInvalidInput, keys[0])
 		}
 
 		out = append(out, trimmed)
@@ -242,21 +250,127 @@ func validateCustomUnboundConf(raw string) ([]string, error) {
 	return out, nil
 }
 
-func extractUnboundDirectiveKey(line string) string {
-	end := len(line)
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
-		case ':', ' ', '\t', '#':
-			end = i
-			goto done
+func isUnboundIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isUnboundIdentChar(c byte) bool {
+	return isUnboundIdentStart(c) || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+func scanUnboundLineDirectives(line string) ([]string, error) {
+	var keys []string
+	inDoubleQuote := false
+	singleQuoteCount := 0
+
+	i := 0
+	for i < len(line) {
+		c := line[i]
+		if inDoubleQuote {
+			if c == '\\' {
+				return nil, fmt.Errorf("%w: backslash is not allowed inside quoted unbound custom_conf values", domain.ErrInvalidInput)
+			}
+			if c == '"' {
+				inDoubleQuote = false
+			}
+			i++
+			continue
+		}
+
+		if c == '#' {
+			break
+		}
+		if c == '\\' {
+			return nil, fmt.Errorf("%w: backslash is not allowed in unbound custom_conf", domain.ErrInvalidInput)
+		}
+		if c == '"' {
+			inDoubleQuote = true
+			i++
+			continue
+		}
+		if c == '\'' {
+			singleQuoteCount++
+			i++
+			continue
+		}
+
+		if isUnboundIdentStart(c) {
+			start := i
+			i++
+			for i < len(line) && isUnboundIdentChar(line[i]) {
+				i++
+			}
+			ident := strings.ToLower(line[start:i])
+			j := i
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+				j++
+			}
+			if j < len(line) && line[j] == ':' {
+				keys = append(keys, ident)
+				i = j + 1
+				continue
+			}
+			continue
+		}
+
+		if isUnboundIdentChar(c) {
+			for i < len(line) && isUnboundIdentChar(line[i]) {
+				i++
+			}
+			continue
+		}
+
+		i++
+	}
+
+	if inDoubleQuote {
+		return nil, fmt.Errorf("%w: unbalanced double quote in unbound custom_conf", domain.ErrInvalidInput)
+	}
+	if singleQuoteCount%2 != 0 {
+		return nil, fmt.Errorf("%w: unbalanced single quote in unbound custom_conf", domain.ErrInvalidInput)
+	}
+	return keys, nil
+}
+
+func stripLeadingUnboundDirective(line, key string) (string, bool) {
+	if len(line) < len(key) || strings.ToLower(line[:len(key)]) != key {
+		return "", false
+	}
+	rest := line[len(key):]
+	trimmedRest := strings.TrimLeft(rest, " \t")
+	if !strings.HasPrefix(trimmedRest, ":") {
+		return "", false
+	}
+	return trimmedRest[1:], true
+}
+
+func hasEmptyUnboundValue(afterColon string) bool {
+	inDoubleQuote := false
+	for i := 0; i < len(afterColon); i++ {
+		c := afterColon[i]
+		if inDoubleQuote {
+			if c == '"' {
+				inDoubleQuote = false
+			}
+			continue
+		}
+		if c == '#' {
+			return strings.TrimSpace(afterColon[:i]) == ""
+		}
+		if c == '"' {
+			inDoubleQuote = true
 		}
 	}
-done:
-	return strings.ToLower(line[:end])
+	return strings.TrimSpace(afterColon) == ""
 }
 
 func isForbiddenUnboundDirective(key string) bool {
-	if strings.HasPrefix(key, "access-control-") {
+	if strings.HasPrefix(key, "access-control-") ||
+		strings.HasPrefix(key, "interface-") ||
+		strings.HasPrefix(key, "control-") ||
+		strings.HasPrefix(key, "dnscrypt-") ||
+		strings.HasPrefix(key, "dnstap-") ||
+		strings.HasPrefix(key, "ipset-") {
 		return true
 	}
 	switch key {
@@ -264,6 +378,9 @@ func isForbiddenUnboundDirective(key string) bool {
 		"interface-automatic",
 		"port",
 		"access-control",
+		"outgoing-interface",
+		"ip-transparent",
+		"ip-freebind",
 		"include",
 		"include-toplevel",
 		"chroot",
@@ -271,6 +388,32 @@ func isForbiddenUnboundDirective(key string) bool {
 		"username",
 		"logfile",
 		"pidfile",
+		"zonefile",
+		"module-config",
+		"python-script",
+		"dynlib-file",
+		"tls-service-key",
+		"tls-service-pem",
+		"https-key-file",
+		"https-cert-file",
+		"tls-cert-bundle",
+		"tls-session-ticket-keys",
+		"tls-port",
+		"https-port",
+		"quic-port",
+		"tls-additional-port",
+		"trust-anchor-file",
+		"auto-trust-anchor-file",
+		"trusted-keys-file",
+		"trust-anchor",
+		"trust-anchor-signaling",
+		"root-hints",
+		"server-key-file",
+		"server-cert-file",
+		"control-key-file",
+		"control-cert-file",
+		"redis-server-host",
+		"redis-server-path",
 		"remote-control",
 		"control-enable",
 		"control-interface",
@@ -285,7 +428,9 @@ func isForbiddenUnboundDirective(key string) bool {
 		"cachedb",
 		"dynlib",
 		"dnstap",
-		"rpz":
+		"rpz",
+		"ipset",
+		"dnscrypt":
 		return true
 	default:
 		return false

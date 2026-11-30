@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -258,5 +259,125 @@ func TestParseDNSSettings_DefaultsBoundsAndErrors(t *testing.T) {
 		if _, err := compiler.ParseDNSSettings(bad); !errors.Is(err, domain.ErrInvalidInput) {
 			t.Fatalf("expected ErrInvalidInput for %q, got %v", bad, err)
 		}
+	}
+}
+
+func TestCompileDNS_CustomConfHardening(t *testing.T) {
+	ctx := context.Background()
+
+	// Safe tuning directives (including quoted values containing ':' or '#' and syntax rollback drill)
+	safeDirectives := []string{
+		"num-threads: 2\nmsg-cache-slabs: 4\nrrset-cache-slabs: 4\ninfra-cache-slabs: 4\nkey-cache-slabs: 4\nso-reuseport: yes",
+		`identity: "edge:1"`,
+		`identity: "edge#1" # trailing comment with interface: 0.0.0.0`,
+		"num-threads : 2",
+		"edgelink-invalid-directive: yes",
+	}
+	for _, conf := range safeDirectives {
+		rawJSON, err := json.Marshal(map[string]string{"custom_conf": conf})
+		if err != nil {
+			t.Fatalf("marshal failed: %v", err)
+		}
+		got, err := compiler.CompileDNS(ctx, domain.Machine{
+			ID:              "m-safe",
+			DNSMode:         domain.DNSModeUnboundLocal,
+			DNSSettingsJSON: string(rawJSON),
+		})
+		if err != nil {
+			t.Fatalf("expected safe custom_conf %q to pass, got %v", conf, err)
+		}
+		if !strings.Contains(got.ConfigText, strings.Split(conf, "\n")[0]) {
+			t.Fatalf("expected compiled config to contain %q:\n%s", conf, got.ConfigText)
+		}
+	}
+
+	// All 9 Challenger PoCs + multi-directive, lexer differential, quote/backslash, and expanded blocklist cases
+	rejectedCustomConfs := []struct {
+		name string
+		conf string
+	}{
+		// Challenger PoCs 1-9
+		{"poc1_multi_directive_interface_acl", "hide-identity: yes interface: 0.0.0.0 access-control: 0.0.0.0/0 allow"},
+		{"poc2_multi_directive_include", "hide-identity: yes include: /etc/passwd"},
+		{"poc3_multi_directive_forward_zone", `hide-identity: yes forward-zone: name: "." forward-addr: 8.8.8.8`},
+		{"poc4_multi_directive_remote_control", "hide-identity: yes remote-control: control-enable: yes"},
+		{"poc5_multi_directive_server_escape", "hide-identity: yes server: interface: 0.0.0.0"},
+		{"poc6_python_script_exec", "module-config: \"python validator iterator\"\npython-script: /tmp/evil.py"},
+		{"poc7_dynlib_file_exec", "module-config: \"dynlib validator iterator\"\ndynlib-file: /tmp/evil.so"},
+		{"poc8_tls_service_key_read", "tls-service-key: /etc/shadow"},
+		{"poc9_auto_trust_anchor_write", "auto-trust-anchor-file: /tmp/writable.key"},
+
+		// Space/tab-separated colon & mixed case multi-directive smuggling
+		{"space_colon_interface", "hide-identity: yes interface : 0.0.0.0"},
+		{"tabs_mixed_case_interface", "hide-identity: yes\tINTERFACE\t:\t0.0.0.0"},
+		{"multi_directive_both_safe", "num-threads: 2 so-reuseport: yes"},
+		{"trailing_section_server", "hide-identity: yes server:"},
+		{"trailing_section_ipset", "hide-identity: yes ipset:"},
+		{"trailing_section_dnscrypt", "hide-identity: yes dnscrypt:"},
+		{"adjacent_quote_smuggling", `identity: "edge"interface: 0.0.0.0`},
+		{"single_quote_smuggling", "hide-identity: 'yes interface: 0.0.0.0'"},
+
+		// Quote / backslash / multiline quote escapes
+		{"unbalanced_double_quote", `identity: "unclosed`},
+		{"unbalanced_single_quote", "identity: 'unclosed"},
+		{"multiline_double_quote", "identity: \"edge\ninterface: 0.0.0.0\""},
+		{"backslash_quote_escape", `identity: "edge\" interface: 0.0.0.0"`},
+		{"trailing_backslash", `num-threads: 2 \`},
+
+		// Malformed / bare / prefix-garbage lines
+		{"leading_garbage_before_directive", "yes num-threads: 2"},
+		{"bare_nonforbidden_section", "custom-section:"},
+		{"no_colon_token", "num-threads 2"},
+
+		// Expanded dangerous blocklist directives
+		{"module_config", `module-config: "validator iterator"`},
+		{"python_script", "python-script: /tmp/evil.py"},
+		{"dynlib_file", "dynlib-file: /tmp/evil.so"},
+		{"tls_service_key", "tls-service-key: /etc/ssl/private/key.pem"},
+		{"tls_service_pem", "tls-service-pem: /etc/ssl/cert.pem"},
+		{"https_key_file", "https-key-file: /etc/ssl/key.pem"},
+		{"https_cert_file", "https-cert-file: /etc/ssl/cert.pem"},
+		{"tls_cert_bundle", "tls-cert-bundle: /etc/ssl/certs/ca.crt"},
+		{"tls_port", "tls-port: 853"},
+		{"https_port", "https-port: 443"},
+		{"quic_port", "quic-port: 853"},
+		{"tls_additional_port", "tls-additional-port: 8853"},
+		{"trust_anchor_file", "trust-anchor-file: /tmp/anchor"},
+		{"auto_trust_anchor_file", "auto-trust-anchor-file: /tmp/root.key"},
+		{"trusted_keys_file", "trusted-keys-file: /tmp/keys"},
+		{"trust_anchor", `trust-anchor: ". DS 12345 13 2 DEADBEEF"`},
+		{"trust_anchor_signaling", "trust-anchor-signaling: no"},
+		{"root_hints", "root-hints: /tmp/root.hints"},
+		{"server_key_file", "server-key-file: /etc/unbound/unbound_server.key"},
+		{"server_cert_file", "server-cert-file: /etc/unbound/unbound_server.pem"},
+		{"control_key_file", "control-key-file: /etc/unbound/unbound_control.key"},
+		{"control_cert_file", "control-cert-file: /etc/unbound/unbound_control.pem"},
+		{"outgoing_interface", "outgoing-interface: 192.0.2.1"},
+		{"ip_transparent", "ip-transparent: yes"},
+		{"ip_freebind", "ip-freebind: yes"},
+		{"dnscrypt_section", "dnscrypt:"},
+		{"dnscrypt_enable", "dnscrypt-enable: yes"},
+		{"ipset_section", "ipset:"},
+		{"ipset_name_v4", "ipset-name-v4: evil"},
+		{"redis_server_host", "redis-server-host: 127.0.0.1"},
+		{"redis_server_path", "redis-server-path: /var/run/redis.sock"},
+		{"zonefile", "zonefile: /etc/passwd"},
+	}
+
+	for _, tc := range rejectedCustomConfs {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			rawJSON, err := json.Marshal(map[string]string{"custom_conf": tc.conf})
+			if err != nil {
+				t.Fatalf("marshal failed for %s: %v", tc.name, err)
+			}
+			_, err = compiler.CompileDNS(ctx, domain.Machine{
+				ID:              "m-bad-custom",
+				DNSMode:         domain.DNSModeUnboundLocal,
+				DNSSettingsJSON: string(rawJSON),
+			})
+			if !errors.Is(err, domain.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for %s (%q), got %v", tc.name, tc.conf, err)
+			}
+		})
 	}
 }

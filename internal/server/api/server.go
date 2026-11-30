@@ -522,6 +522,8 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 		s.routeRouteRules(w, r, segs[1:])
 	case "reverse-tunnels":
 		s.routeReverseTunnels(w, r, segs[1:])
+	case "wizard":
+		s.routeWizard(w, r, segs[1:])
 	case "traffic":
 		if len(segs) == 2 && segs[1] == "summary" && r.Method == http.MethodGet {
 			s.handleTrafficSummary(w, r)

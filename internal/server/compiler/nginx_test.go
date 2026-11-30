@@ -27,8 +27,9 @@ func TestCompileNginx_HTTPDecoyAndRedirect(t *testing.T) {
 
 	desired, err := CompileNginx(ctx, NginxCompileInput{
 		Machine: domain.Machine{
-			ID:          "m1",
-			Edge443Mode: domain.Edge443ModeNginxStreamSNI,
+			ID:               "m1",
+			Edge443Mode:      domain.Edge443ModeNginxStreamSNI,
+			CapabilitiesJSON: `{"nginx_version":"1.26.2"}`,
 		},
 		Configs: []domain.NginxConfig{
 			{
@@ -918,7 +919,7 @@ func TestCompileNginx_IPv4MappedIPv6ListenAddrBracketed(t *testing.T) {
 		t.Fatalf("CompileNginx: %v", err)
 	}
 	content := desired.Sites[0].Content
-	if !strings.Contains(content, "listen [::ffff:127.0.0.1]:443 ssl;") {
+	if !strings.Contains(content, "listen [::ffff:127.0.0.1]:443 ssl http2;") {
 		t.Fatalf("expected bracketed IPv4-mapped IPv6 listen endpoint, got:\n%s", content)
 	}
 
@@ -1227,6 +1228,226 @@ func TestCompileNginx_RawPort443MidTokenHashAndQuotedListen(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestCompileNginx_AdaptsHTTP2DirectiveToNginxVersion(t *testing.T) {
+	ctx := context.Background()
+	certID := "cert-1"
+	falseVal := false
+
+	cases := []struct {
+		name             string
+		capabilitiesJSON string
+		templateID       string
+		proxyProtocol    bool
+		enableIPv6       bool
+		http2            *bool
+		wantListenLines  []string
+		wantHTTP2On      bool
+		forbidSubstrings []string
+	}{
+		{
+			name:             "empty capabilities defaults to legacy http2",
+			capabilitiesJSON: "",
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl http2;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "empty json capabilities defaults to legacy http2",
+			capabilitiesJSON: "{}",
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl http2;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "invalid json capabilities defaults to legacy http2",
+			capabilitiesJSON: "{not-json",
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl http2;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "debian 12 nginx 1.22.1 uses legacy http2",
+			capabilitiesJSON: `{"nginx_version":"1.22.1"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			proxyProtocol:    true,
+			enableIPv6:       true,
+			wantListenLines: []string{
+				"    listen 443 ssl http2 proxy_protocol;\n",
+				"    listen [::]:443 ssl http2 proxy_protocol;\n",
+			},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "debian package suffix 1.22.1-9+deb12u1 uses legacy http2",
+			capabilitiesJSON: `{"nginx_version":"1.22.1-9+deb12u1"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl http2;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "ubuntu 24.04 nginx/1.24.0 uses legacy http2",
+			capabilitiesJSON: `{"nginx_version":"nginx/1.24.0"}`,
+			templateID:       NginxTemplateHTTPProxyTransport,
+			proxyProtocol:    true,
+			wantListenLines:  []string{"    listen 443 ssl http2 proxy_protocol;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "nginx 1.25.0 uses legacy http2",
+			capabilitiesJSON: `{"nginx_version":"1.25.0"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl http2;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "two-part 1.25 treated as 1.25.0 legacy http2",
+			capabilitiesJSON: `{"nginx_version":"1.25"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl http2;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;"},
+		},
+		{
+			name:             "nginx 1.25.1 enables standalone http2 on",
+			capabilitiesJSON: `{"nginx_version":"1.25.1"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			enableIPv6:       true,
+			wantListenLines: []string{
+				"    listen 443 ssl;\n",
+				"    listen [::]:443 ssl;\n",
+			},
+			wantHTTP2On:      true,
+			forbidSubstrings: []string{"ssl http2"},
+		},
+		{
+			name:             "full nginx version banner 1.25.1 (Ubuntu) enables standalone http2 on",
+			capabilitiesJSON: `{"nginx_version":"nginx version: nginx/1.25.1 (Ubuntu)"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl;\n"},
+			wantHTTP2On:      true,
+			forbidSubstrings: []string{"ssl http2"},
+		},
+		{
+			name:             "two-part 1.26 treated as 1.26.0 standalone http2 on",
+			capabilitiesJSON: `{"nginx_version":"1.26"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			wantListenLines:  []string{"    listen 443 ssl;\n"},
+			wantHTTP2On:      true,
+			forbidSubstrings: []string{"ssl http2"},
+		},
+		{
+			name:             "nginx 1.26.2 enables standalone http2 on with proxy_protocol",
+			capabilitiesJSON: `{"nginx_version":"1.26.2"}`,
+			templateID:       NginxTemplateHTTPProxyTransport,
+			proxyProtocol:    true,
+			enableIPv6:       true,
+			wantListenLines: []string{
+				"    listen 443 ssl proxy_protocol;\n",
+				"    listen [::]:443 ssl proxy_protocol;\n",
+			},
+			wantHTTP2On:      true,
+			forbidSubstrings: []string{"ssl http2"},
+		},
+		{
+			name:             "http2 false omits both directives on legacy nginx",
+			capabilitiesJSON: `{"nginx_version":"1.22.1"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			proxyProtocol:    true,
+			enableIPv6:       true,
+			http2:            &falseVal,
+			wantListenLines: []string{
+				"    listen 443 ssl proxy_protocol;\n",
+				"    listen [::]:443 ssl proxy_protocol;\n",
+			},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;", "ssl http2", "http2"},
+		},
+		{
+			name:             "http2 false omits both directives on modern nginx",
+			capabilitiesJSON: `{"nginx_version":"1.26.2"}`,
+			templateID:       NginxTemplateHTTPDecoy,
+			http2:            &falseVal,
+			wantListenLines:  []string{"    listen 443 ssl;\n"},
+			wantHTTP2On:      false,
+			forbidSubstrings: []string{"http2 on;", "ssl http2", "http2"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var varsBytes []byte
+			var err error
+			if tc.templateID == NginxTemplateHTTPProxyTransport {
+				varsBytes, err = json.Marshal(HTTPProxyTransportVars{
+					UpstreamURL:   "https://example.org",
+					ProxyProtocol: tc.proxyProtocol,
+					EnableIPv6:    tc.enableIPv6,
+					HTTP2:         tc.http2,
+					Routes: []HTTPTransportRoute{
+						{Transport: "ws", Path: "/ws", Backend: "127.0.0.1:10443"},
+					},
+				})
+			} else {
+				varsBytes, err = json.Marshal(HTTPDecoyVars{
+					UpstreamURL:   "https://example.org",
+					ProxyProtocol: tc.proxyProtocol,
+					EnableIPv6:    tc.enableIPv6,
+					HTTP2:         tc.http2,
+				})
+			}
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+
+			desired, err := CompileNginx(ctx, NginxCompileInput{
+				Machine: domain.Machine{
+					ID:               "m1",
+					Edge443Mode:      domain.Edge443ModeNginxStreamSNI,
+					CapabilitiesJSON: tc.capabilitiesJSON,
+				},
+				Configs: []domain.NginxConfig{
+					{
+						ID:               "cfg-http2",
+						MachineID:        "m1",
+						Kind:             domain.NginxKindHTTPSite,
+						Name:             "http2-test",
+						Domains:          []string{"test.example.com"},
+						ListenPorts:      []int{443},
+						CertificateID:    &certID,
+						TemplateID:       tc.templateID,
+						TemplateVarsJSON: string(varsBytes),
+						Enabled:          true,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CompileNginx: %v", err)
+			}
+			content := desired.Sites[0].Content
+			for _, line := range tc.wantListenLines {
+				if !strings.Contains(content, line) {
+					t.Fatalf("missing listen line %q in:\n%s", line, content)
+				}
+			}
+			if tc.wantHTTP2On && !strings.Contains(content, "    http2 on;\n") {
+				t.Fatalf("expected 'http2 on;' in:\n%s", content)
+			}
+			for _, forbidden := range tc.forbidSubstrings {
+				if strings.Contains(content, forbidden) {
+					t.Fatalf("unexpected substring %q in:\n%s", forbidden, content)
+				}
 			}
 		})
 	}

@@ -371,6 +371,7 @@ func compileHTTPDecoy(cfg domain.NginxConfig, machine domain.Machine, inbounds [
 		listenAddr:      vars.ListenAddr,
 		enableIPv6:      vars.EnableIPv6,
 		http2:           vars.HTTP2 == nil || *vars.HTTP2,
+		standaloneHTTP2: supportsStandaloneHTTP2(machine.CapabilitiesJSON),
 		proxyProtocol:   vars.ProxyProtocol,
 		redirectHTTP:    vars.RedirectHTTP,
 		includeSnippets: vars.IncludeSnippets,
@@ -439,6 +440,7 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, machine domain.Machine, i
 		listenAddr:      vars.ListenAddr,
 		enableIPv6:      vars.EnableIPv6,
 		http2:           vars.HTTP2 == nil || *vars.HTTP2,
+		standaloneHTTP2: supportsStandaloneHTTP2(machine.CapabilitiesJSON),
 		proxyProtocol:   vars.ProxyProtocol,
 		redirectHTTP:    vars.RedirectHTTP,
 		includeSnippets: vars.IncludeSnippets,
@@ -543,6 +545,7 @@ type httpSiteRenderOpts struct {
 	listenAddr      string
 	enableIPv6      bool
 	http2           bool
+	standaloneHTTP2 bool
 	proxyProtocol   bool
 	redirectHTTP    bool
 	includeSnippets []string
@@ -578,14 +581,15 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 	serverNames := strings.Join(opts.domains, " ")
 
 	if len(tlsPorts) > 0 {
+		legacyHTTP2 := opts.http2 && !opts.standaloneHTTP2
 		b.WriteString("server {\n")
 		for _, port := range tlsPorts {
-			b.WriteString(formatHTTPListenLine(opts.listenAddr, port, true, opts.proxyProtocol))
+			b.WriteString(formatHTTPListenLine(opts.listenAddr, port, true, legacyHTTP2, opts.proxyProtocol))
 			if opts.enableIPv6 && opts.listenAddr == "" {
-				b.WriteString(formatHTTPListenLine("[::]", port, true, opts.proxyProtocol))
+				b.WriteString(formatHTTPListenLine("[::]", port, true, legacyHTTP2, opts.proxyProtocol))
 			}
 		}
-		if opts.http2 {
+		if opts.http2 && opts.standaloneHTTP2 {
 			b.WriteString("    http2 on;\n")
 		}
 		fmt.Fprintf(&b, "    server_name %s;\n\n", serverNames)
@@ -624,9 +628,9 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			b.WriteByte('\n')
 		}
 		b.WriteString("server {\n")
-		b.WriteString(formatHTTPListenLine(opts.listenAddr, 80, false, false))
+		b.WriteString(formatHTTPListenLine(opts.listenAddr, 80, false, false, false))
 		if opts.enableIPv6 && opts.listenAddr == "" {
-			b.WriteString(formatHTTPListenLine("[::]", 80, false, false))
+			b.WriteString(formatHTTPListenLine("[::]", 80, false, false, false))
 		}
 		fmt.Fprintf(&b, "    server_name %s;\n", serverNames)
 		if opts.redirectHTTP && len(tlsPorts) > 0 {
@@ -720,7 +724,7 @@ func writeHTTPFallbackLocation(b *strings.Builder, upstreamURL, rootDir string) 
 	b.WriteString("    }\n")
 }
 
-func formatHTTPListenLine(listenAddr string, port int, ssl bool, proxyProtocol bool) string {
+func formatHTTPListenLine(listenAddr string, port int, ssl bool, http2 bool, proxyProtocol bool) string {
 	var parts []string
 	if listenAddr == "" {
 		parts = append(parts, strconv.Itoa(port))
@@ -729,11 +733,82 @@ func formatHTTPListenLine(listenAddr string, port int, ssl bool, proxyProtocol b
 	}
 	if ssl {
 		parts = append(parts, "ssl")
+		if http2 {
+			parts = append(parts, "http2")
+		}
 	}
 	if proxyProtocol {
 		parts = append(parts, "proxy_protocol")
 	}
 	return fmt.Sprintf("    listen %s;\n", strings.Join(parts, " "))
+}
+
+// supportsStandaloneHTTP2 reports whether the machine's reported nginx_version
+// supports the standalone `http2 on;` directive (introduced in Nginx 1.25.1).
+// Empty, missing, or unparseable versions default to false so Debian 12 (1.22.1),
+// Ubuntu 24.04 (1.24.0), and uninitialized machines safely receive `listen ... ssl http2;`.
+func supportsStandaloneHTTP2(capabilitiesJSON string) bool {
+	trimmed := strings.TrimSpace(capabilitiesJSON)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return false
+	}
+	var caps struct {
+		NginxVersion string `json:"nginx_version"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &caps); err != nil {
+		return false
+	}
+	major, minor, patch, ok := parseNginxSemver(caps.NginxVersion)
+	if !ok {
+		return false
+	}
+	if major != 1 {
+		return major > 1
+	}
+	if minor != 25 {
+		return minor > 25
+	}
+	return patch >= 1
+}
+
+func parseNginxSemver(raw string) (major, minor, patch int, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, 0, 0, false
+	}
+	if idx := strings.Index(strings.ToLower(s), "nginx/"); idx >= 0 {
+		s = strings.TrimSpace(s[idx+len("nginx/"):])
+	} else if idx := strings.IndexByte(s, '/'); idx >= 0 && !strings.ContainsAny(s[:idx], " \t0123456789") {
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	if end := strings.IndexFunc(s, func(r rune) bool {
+		return (r < '0' || r > '9') && r != '.'
+	}); end >= 0 {
+		s = s[:end]
+	}
+	if s == "" {
+		return 0, 0, 0, false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, 0, 0, false
+	}
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil || maj < 0 {
+		return 0, 0, 0, false
+	}
+	min, err := strconv.Atoi(parts[1])
+	if err != nil || min < 0 {
+		return 0, 0, 0, false
+	}
+	pat := 0
+	if len(parts) == 3 {
+		pat, err = strconv.Atoi(parts[2])
+		if err != nil || pat < 0 {
+			return 0, 0, 0, false
+		}
+	}
+	return maj, min, pat, true
 }
 
 func formatListenEndpoint(listenAddr string, port int) string {

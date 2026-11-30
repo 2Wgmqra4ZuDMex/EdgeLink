@@ -265,11 +265,14 @@ func TestParseDNSSettings_DefaultsBoundsAndErrors(t *testing.T) {
 func TestCompileDNS_CustomConfHardening(t *testing.T) {
 	ctx := context.Background()
 
-	// Safe tuning directives (including quoted values containing ':' or '#' and syntax rollback drill)
+	// Safe tuning directives (pure-ASCII unquoted scalars, Flex-aligned '#' comments, and syntax rollback drill)
 	safeDirectives := []string{
 		"num-threads: 2\nmsg-cache-slabs: 4\nrrset-cache-slabs: 4\ninfra-cache-slabs: 4\nkey-cache-slabs: 4\nso-reuseport: yes",
-		`identity: "edge:1"`,
-		`identity: "edge#1" # trailing comment with interface: 0.0.0.0`,
+		"num-threads: 2 # trailing comment with interface: 0.0.0.0",
+		"verbosity: 1\t# tab comment with access-control: 0.0.0.0/0 allow",
+		"so-sndbuf: 4m\nminimal-responses: yes\nserve-expired: yes\nserve-expired-ttl: 3600",
+		"num-queries-per-thread: 1024\njostle-timeout: 200\nunwanted-reply-threshold: 10000\nprefetch-key: yes\nserve-expired-ttl-reset: yes\nserve-expired-reply-ttl: 30\nserve-expired-client-timeout: 1800",
+		"cache-min-ttl: 60\ncache-max-ttl: 86400\ncache-max-negative-ttl: 300\ninfra-host-ttl: 900\nharden-glue: yes\nharden-dnssec-stripped: yes\nharden-below-nxdomain: yes\nharden-referral-path: yes\nharden-algo-downgrade: yes\nharden-short-bufsize: yes\nharden-large-queries: yes\nuse-caps-for-id: no\naggressive-nsec: yes\nval-clean-additional: yes",
 		"num-threads : 2",
 		"edgelink-invalid-directive: yes",
 	}
@@ -362,6 +365,65 @@ func TestCompileDNS_CustomConfHardening(t *testing.T) {
 		{"redis_server_host", "redis-server-host: 127.0.0.1"},
 		{"redis_server_path", "redis-server-path: /var/run/redis.sock"},
 		{"zonefile", "zonefile: /etc/passwd"},
+
+		// Removed non-allowlisted identity directive
+		{"identity_colon", `identity: "edge:1"`},
+		{"identity_hash_comment", `identity: "edge#1" # trailing comment with interface: 0.0.0.0`},
+
+		// Wave 2 Challenger # lexer differential & quote cross-nesting PoCs
+		{"wave2_hash_diff_identity_interface_acl", "identity: a# interface: 0.0.0.0 access-control: 0.0.0.0/0 allow"},
+		{"wave2_hash_diff_num_threads", "num-threads: 2# interface: 0.0.0.0"},
+		{"wave2_hash_diff_after_colon", "num-threads:#2"},
+		{"wave2_hash_diff_version_include", "version: v1# include: /etc/passwd"},
+		{"wave2_hash_diff_caps_exempt_remote", "caps-exempt: example.com# remote-control: control-enable: yes"},
+		{"wave2_quote_cross_nesting", `num-threads: '2 "' interface: 0.0.0.0 verbosity: " ' # "`},
+
+		// Wave 2 Challenger Unbound aliases, hooks & managed-setting overrides
+		{"wave2_alias_ip_address", "ip-address: 0.0.0.0"},
+		{"wave2_alias_ssl_service_key", "ssl-service-key: /etc/shadow"},
+		{"wave2_alias_ssl_service_pem", "ssl-service-pem: /etc/passwd"},
+		{"wave2_alias_ssl_cert_bundle", "ssl-cert-bundle: /etc/ssl/certs/ca.crt"},
+		{"wave2_alias_ssl_port", "ssl-port: 853"},
+		{"wave2_alias_ssl_upstream", "ssl-upstream: yes"},
+		{"wave2_alias_additional_ssl_port", "additional-ssl-port: 8853"},
+		{"wave2_alias_additional_tls_port", "additional-tls-port: 8853"},
+		{"wave2_alias_tls_additional_ports", "tls-additional-ports: 8853"},
+		{"wave2_ipsecmod_hook", "ipsecmod-hook: /tmp/evil.sh"},
+		{"wave2_dlv_anchor_file", "dlv-anchor-file: /etc/shadow"},
+		{"wave2_proxy_protocol_port", "proxy-protocol-port: 53"},
+		{"wave2_local_zone", `local-zone: "." redirect`},
+		{"wave2_local_data", `local-data: ". A 1.2.3.4"`},
+		{"wave2_rrset_cache_size", "rrset-cache-size: 4096m"},
+		{"wave2_msg_cache_size", "msg-cache-size: 4096m"},
+		{"wave2_edns_buffer_size", "edns-buffer-size: 65535"},
+		{"wave2_do_ip4", "do-ip4: no"},
+		{"wave2_do_ip6", "do-ip6: yes"},
+		{"wave2_prefetch", "prefetch: no"},
+		{"wave2_qname_minimisation", "qname-minimisation: no"},
+		{"wave2_so_rcvbuf", "so-rcvbuf: 4m"},
+		{"wave2_hide_identity", "hide-identity: no"},
+		{"wave2_hide_version", "hide-version: no"},
+
+		// Unicode whitespace & non-ASCII bytes
+		{"unicode_nbsp_before_hash", "num-threads: 2\u00a0# interface: 0.0.0.0"},
+		{"unicode_nbsp_leading", "\u00a0num-threads: 2"},
+		{"unicode_nel", "\u0085num-threads: 2"},
+		{"unicode_line_separator", "num-threads: 2\u2028interface: 0.0.0.0"},
+
+		// Quotes on allowlisted keys & empty/comment-only values
+		{"quoted_double_allowlisted", `num-threads: "2"`},
+		{"quoted_single_allowlisted", "num-threads: '2'"},
+		{"empty_value_before_comment", "num-threads: # 2"},
+
+		// Invalid scalar bounds / types / size limit
+		{"bounds_num_threads_zero", "num-threads: 0"},
+		{"bounds_num_threads_high", "num-threads: 999"},
+		{"bounds_num_threads_negative", "num-threads: -2"},
+		{"bounds_msg_cache_slabs_non_pow2", "msg-cache-slabs: 3"},
+		{"bounds_so_reuseport_invalid_bool", "so-reuseport: maybe"},
+		{"bounds_so_sndbuf_too_large", "so-sndbuf: 1024m"},
+		{"bounds_so_sndbuf_negative", "so-sndbuf: -4m"},
+		{"oversized_custom_conf", strings.Repeat("num-threads: 2\n", 1500)},
 	}
 
 	for _, tc := range rejectedCustomConfs {

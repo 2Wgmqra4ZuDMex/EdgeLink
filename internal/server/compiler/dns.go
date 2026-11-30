@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"edgelink/internal/domain"
@@ -199,14 +200,66 @@ func CompileDNS(ctx context.Context, machine domain.Machine) (*protocol.DesiredD
 	}
 }
 
+const maxCustomUnboundConfBytes = 16 * 1024
+
+type unboundValueValidator func(val string) error
+
+var allowedUnboundDirectives = map[string]unboundValueValidator{
+	// Threading & cache slab partitioning
+	"num-threads":       validateUnboundIntRange(1, 64),
+	"msg-cache-slabs":   validateUnboundPowerOfTwo(1, 64),
+	"rrset-cache-slabs": validateUnboundPowerOfTwo(1, 64),
+	"infra-cache-slabs": validateUnboundPowerOfTwo(1, 64),
+	"key-cache-slabs":   validateUnboundPowerOfTwo(1, 64),
+
+	// Socket / queue / logging tuning (excluding EdgeLink-managed so-rcvbuf)
+	"so-reuseport":             validateUnboundYesNo,
+	"so-sndbuf":                validateUnboundSizeBytes(0, 16*1024*1024),
+	"verbosity":                validateUnboundIntRange(0, 5),
+	"minimal-responses":        validateUnboundYesNo,
+	"num-queries-per-thread":   validateUnboundIntRange(1, 4096),
+	"jostle-timeout":           validateUnboundIntRange(50, 5000),
+	"unwanted-reply-threshold": validateUnboundIntRange(0, 100000000),
+
+	// Cache TTL & serve-expired tuning (excluding EdgeLink-managed cache sizes, prefetch, qname-minimisation, edns-buffer-size)
+	"prefetch-key":                 validateUnboundYesNo,
+	"serve-expired":                validateUnboundYesNo,
+	"serve-expired-ttl":            validateUnboundIntRange(0, 604800),
+	"serve-expired-ttl-reset":      validateUnboundYesNo,
+	"serve-expired-reply-ttl":      validateUnboundIntRange(0, 3600),
+	"serve-expired-client-timeout": validateUnboundIntRange(0, 10000),
+	"cache-min-ttl":                validateUnboundIntRange(0, 86400),
+	"cache-max-ttl":                validateUnboundIntRange(60, 604800),
+	"cache-max-negative-ttl":       validateUnboundIntRange(0, 86400),
+	"infra-host-ttl":               validateUnboundIntRange(60, 86400),
+
+	// DNSSEC / protocol hardening toggles
+	"harden-glue":            validateUnboundYesNo,
+	"harden-dnssec-stripped": validateUnboundYesNo,
+	"harden-below-nxdomain":  validateUnboundYesNo,
+	"harden-referral-path":   validateUnboundYesNo,
+	"harden-algo-downgrade":  validateUnboundYesNo,
+	"harden-short-bufsize":   validateUnboundYesNo,
+	"harden-large-queries":   validateUnboundYesNo,
+	"use-caps-for-id":        validateUnboundYesNo,
+	"aggressive-nsec":        validateUnboundYesNo,
+	"val-clean-additional":   validateUnboundYesNo,
+
+	// Intentional syntax-error drill directive for agent unbound-checkconf rollback verification
+	"edgelink-invalid-directive": validateUnboundYesNo,
+}
+
 func validateCustomUnboundConf(raw string) ([]string, error) {
 	if raw == "" {
 		return nil, nil
 	}
+	if len(raw) > maxCustomUnboundConfBytes {
+		return nil, fmt.Errorf("%w: unbound custom_conf exceeds maximum size of %d bytes", domain.ErrInvalidInput, maxCustomUnboundConfBytes)
+	}
 	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7f {
-			return nil, fmt.Errorf("%w: unbound custom_conf contains forbidden control character", domain.ErrInvalidInput)
+		b := raw[i]
+		if (b < 0x20 && b != '\n' && b != '\r' && b != '\t') || b >= 0x7f {
+			return nil, fmt.Errorf("%w: unbound custom_conf must contain only printable ASCII characters and standard whitespace", domain.ErrInvalidInput)
 		}
 	}
 
@@ -216,33 +269,47 @@ func validateCustomUnboundConf(raw string) ([]string, error) {
 	out := make([]string, 0, len(rawLines))
 
 	for _, rawLine := range rawLines {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		trimmed := strings.Trim(rawLine, " \t")
+		if trimmed == "" || trimmed[0] == '#' {
 			continue
 		}
 
-		keys, err := scanUnboundLineDirectives(trimmed)
-		if err != nil {
-			return nil, err
-		}
-		if len(keys) == 0 {
-			return nil, fmt.Errorf("%w: invalid unbound custom_conf line %q", domain.ErrInvalidInput, trimmed)
-		}
-		for _, key := range keys {
-			if isForbiddenUnboundDirective(key) {
-				return nil, fmt.Errorf("%w: forbidden unbound custom_conf directive %q", domain.ErrInvalidInput, key)
+		codePart := trimmed
+		if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+			if idx == 0 || (trimmed[idx-1] != ' ' && trimmed[idx-1] != '\t') {
+				return nil, fmt.Errorf("%w: unquoted '#' in unbound custom_conf must be preceded by whitespace", domain.ErrInvalidInput)
 			}
-		}
-		if len(keys) > 1 {
-			return nil, fmt.Errorf("%w: unbound custom_conf line must contain at most one directive: %q", domain.ErrInvalidInput, trimmed)
+			codePart = strings.TrimRight(trimmed[:idx], " \t")
 		}
 
-		rest, ok := stripLeadingUnboundDirective(trimmed, keys[0])
-		if !ok {
+		if strings.ContainsAny(codePart, "\"'\\") {
+			return nil, fmt.Errorf("%w: quotes and backslashes are not allowed in unbound custom_conf", domain.ErrInvalidInput)
+		}
+
+		colonIdx := strings.IndexByte(codePart, ':')
+		if colonIdx <= 0 {
 			return nil, fmt.Errorf("%w: invalid unbound custom_conf line %q", domain.ErrInvalidInput, trimmed)
 		}
-		if hasEmptyUnboundValue(rest) {
-			return nil, fmt.Errorf("%w: unbound custom_conf section header %q is not allowed", domain.ErrInvalidInput, keys[0])
+
+		key := strings.ToLower(strings.TrimRight(codePart[:colonIdx], " \t"))
+		if !isValidUnboundAllowlistKey(key) {
+			return nil, fmt.Errorf("%w: invalid unbound custom_conf directive name %q", domain.ErrInvalidInput, key)
+		}
+
+		val := strings.Trim(codePart[colonIdx+1:], " \t")
+		if val == "" {
+			return nil, fmt.Errorf("%w: unbound custom_conf section header or empty value is not allowed for %q", domain.ErrInvalidInput, key)
+		}
+		if strings.ContainsAny(val, " \t:") {
+			return nil, fmt.Errorf("%w: unbound custom_conf value for %q must be a single scalar token", domain.ErrInvalidInput, key)
+		}
+
+		validator, ok := allowedUnboundDirectives[key]
+		if !ok {
+			return nil, fmt.Errorf("%w: unbound custom_conf directive %q is not in the safe-tuning allowlist", domain.ErrInvalidInput, key)
+		}
+		if err := validator(val); err != nil {
+			return nil, err
 		}
 
 		out = append(out, trimmed)
@@ -250,189 +317,93 @@ func validateCustomUnboundConf(raw string) ([]string, error) {
 	return out, nil
 }
 
-func isUnboundIdentStart(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-func isUnboundIdentChar(c byte) bool {
-	return isUnboundIdentStart(c) || (c >= '0' && c <= '9') || c == '-' || c == '_'
-}
-
-func scanUnboundLineDirectives(line string) ([]string, error) {
-	var keys []string
-	inDoubleQuote := false
-	singleQuoteCount := 0
-
-	i := 0
-	for i < len(line) {
-		c := line[i]
-		if inDoubleQuote {
-			if c == '\\' {
-				return nil, fmt.Errorf("%w: backslash is not allowed inside quoted unbound custom_conf values", domain.ErrInvalidInput)
-			}
-			if c == '"' {
-				inDoubleQuote = false
-			}
-			i++
-			continue
-		}
-
-		if c == '#' {
-			break
-		}
-		if c == '\\' {
-			return nil, fmt.Errorf("%w: backslash is not allowed in unbound custom_conf", domain.ErrInvalidInput)
-		}
-		if c == '"' {
-			inDoubleQuote = true
-			i++
-			continue
-		}
-		if c == '\'' {
-			singleQuoteCount++
-			i++
-			continue
-		}
-
-		if isUnboundIdentStart(c) {
-			start := i
-			i++
-			for i < len(line) && isUnboundIdentChar(line[i]) {
-				i++
-			}
-			ident := strings.ToLower(line[start:i])
-			j := i
-			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
-				j++
-			}
-			if j < len(line) && line[j] == ':' {
-				keys = append(keys, ident)
-				i = j + 1
-				continue
-			}
-			continue
-		}
-
-		if isUnboundIdentChar(c) {
-			for i < len(line) && isUnboundIdentChar(line[i]) {
-				i++
-			}
-			continue
-		}
-
-		i++
-	}
-
-	if inDoubleQuote {
-		return nil, fmt.Errorf("%w: unbalanced double quote in unbound custom_conf", domain.ErrInvalidInput)
-	}
-	if singleQuoteCount%2 != 0 {
-		return nil, fmt.Errorf("%w: unbalanced single quote in unbound custom_conf", domain.ErrInvalidInput)
-	}
-	return keys, nil
-}
-
-func stripLeadingUnboundDirective(line, key string) (string, bool) {
-	if len(line) < len(key) || strings.ToLower(line[:len(key)]) != key {
-		return "", false
-	}
-	rest := line[len(key):]
-	trimmedRest := strings.TrimLeft(rest, " \t")
-	if !strings.HasPrefix(trimmedRest, ":") {
-		return "", false
-	}
-	return trimmedRest[1:], true
-}
-
-func hasEmptyUnboundValue(afterColon string) bool {
-	inDoubleQuote := false
-	for i := 0; i < len(afterColon); i++ {
-		c := afterColon[i]
-		if inDoubleQuote {
-			if c == '"' {
-				inDoubleQuote = false
-			}
-			continue
-		}
-		if c == '#' {
-			return strings.TrimSpace(afterColon[:i]) == ""
-		}
-		if c == '"' {
-			inDoubleQuote = true
-		}
-	}
-	return strings.TrimSpace(afterColon) == ""
-}
-
-func isForbiddenUnboundDirective(key string) bool {
-	if strings.HasPrefix(key, "access-control-") ||
-		strings.HasPrefix(key, "interface-") ||
-		strings.HasPrefix(key, "control-") ||
-		strings.HasPrefix(key, "dnscrypt-") ||
-		strings.HasPrefix(key, "dnstap-") ||
-		strings.HasPrefix(key, "ipset-") {
-		return true
-	}
-	switch key {
-	case "interface",
-		"interface-automatic",
-		"port",
-		"access-control",
-		"outgoing-interface",
-		"ip-transparent",
-		"ip-freebind",
-		"include",
-		"include-toplevel",
-		"chroot",
-		"directory",
-		"username",
-		"logfile",
-		"pidfile",
-		"zonefile",
-		"module-config",
-		"python-script",
-		"dynlib-file",
-		"tls-service-key",
-		"tls-service-pem",
-		"https-key-file",
-		"https-cert-file",
-		"tls-cert-bundle",
-		"tls-session-ticket-keys",
-		"tls-port",
-		"https-port",
-		"quic-port",
-		"tls-additional-port",
-		"trust-anchor-file",
-		"auto-trust-anchor-file",
-		"trusted-keys-file",
-		"trust-anchor",
-		"trust-anchor-signaling",
-		"root-hints",
-		"server-key-file",
-		"server-cert-file",
-		"control-key-file",
-		"control-cert-file",
-		"redis-server-host",
-		"redis-server-path",
-		"remote-control",
-		"control-enable",
-		"control-interface",
-		"control-port",
-		"control-use-cert",
-		"server",
-		"forward-zone",
-		"stub-zone",
-		"auth-zone",
-		"view",
-		"python",
-		"cachedb",
-		"dynlib",
-		"dnstap",
-		"rpz",
-		"ipset",
-		"dnscrypt":
-		return true
-	default:
+func isValidUnboundAllowlistKey(key string) bool {
+	if len(key) == 0 {
 		return false
+	}
+	if key[0] < 'a' || key[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(key); i++ {
+		c := key[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateUnboundYesNo(val string) error {
+	if val != "yes" && val != "no" {
+		return fmt.Errorf("%w: unbound boolean value %q must be yes or no", domain.ErrInvalidInput, val)
+	}
+	return nil
+}
+
+func validateUnboundIntRange(minVal, maxVal int) unboundValueValidator {
+	return func(val string) error {
+		if val == "" {
+			return fmt.Errorf("%w: empty integer value in unbound custom_conf", domain.ErrInvalidInput)
+		}
+		for i := 0; i < len(val); i++ {
+			if val[i] < '0' || val[i] > '9' {
+				return fmt.Errorf("%w: invalid integer value %q in unbound custom_conf", domain.ErrInvalidInput, val)
+			}
+		}
+		n, err := strconv.Atoi(val)
+		if err != nil || n < minVal || n > maxVal {
+			return fmt.Errorf("%w: integer value %q out of range [%d, %d] in unbound custom_conf", domain.ErrInvalidInput, val, minVal, maxVal)
+		}
+		return nil
+	}
+}
+
+func validateUnboundPowerOfTwo(minVal, maxVal int) unboundValueValidator {
+	rangeCheck := validateUnboundIntRange(minVal, maxVal)
+	return func(val string) error {
+		if err := rangeCheck(val); err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(val)
+		if err != nil || n <= 0 || (n&(n-1)) != 0 {
+			return fmt.Errorf("%w: value %q must be a power of two in [%d, %d]", domain.ErrInvalidInput, val, minVal, maxVal)
+		}
+		return nil
+	}
+}
+
+func validateUnboundSizeBytes(minBytes, maxBytes int64) unboundValueValidator {
+	return func(val string) error {
+		if val == "" {
+			return fmt.Errorf("%w: empty size value in unbound custom_conf", domain.ErrInvalidInput)
+		}
+		numPart := val
+		var multiplier int64 = 1
+		last := val[len(val)-1]
+		switch last {
+		case 'k', 'K':
+			multiplier = 1024
+			numPart = val[:len(val)-1]
+		case 'm', 'M':
+			multiplier = 1024 * 1024
+			numPart = val[:len(val)-1]
+		}
+		if numPart == "" {
+			return fmt.Errorf("%w: invalid size value %q in unbound custom_conf", domain.ErrInvalidInput, val)
+		}
+		for i := 0; i < len(numPart); i++ {
+			if numPart[i] < '0' || numPart[i] > '9' {
+				return fmt.Errorf("%w: invalid size value %q in unbound custom_conf", domain.ErrInvalidInput, val)
+			}
+		}
+		base, err := strconv.ParseInt(numPart, 10, 64)
+		if err != nil || base < 0 || base > maxBytes/multiplier {
+			return fmt.Errorf("%w: size value %q out of range [%d, %d] bytes", domain.ErrInvalidInput, val, minBytes, maxBytes)
+		}
+		total := base * multiplier
+		if total < minBytes || total > maxBytes {
+			return fmt.Errorf("%w: size value %q out of range [%d, %d] bytes", domain.ErrInvalidInput, val, minBytes, maxBytes)
+		}
+		return nil
 	}
 }

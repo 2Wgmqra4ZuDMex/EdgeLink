@@ -27,6 +27,7 @@ import (
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/server/cert"
 	"edgelink/internal/server/cluster"
+	"edgelink/internal/server/compiler"
 	"edgelink/internal/server/sub"
 )
 
@@ -970,6 +971,16 @@ func (s *Server) routeMachines(w http.ResponseWriter, r *http.Request, rest []st
 			return
 		}
 		writeJSONError(w, http.StatusNotFound, "not found")
+	case 3:
+		if rest[1] == "dns" && rest[2] == "preview" {
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handlePreviewMachineDNS(w, r, rest[0])
+			return
+		}
+		writeJSONError(w, http.StatusNotFound, "not found")
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found")
 	}
@@ -998,13 +1009,14 @@ func (s *Server) handleGetMachine(w http.ResponseWriter, r *http.Request, id str
 
 func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name          string             `json:"name"`
-		Region        string             `json:"region"`
-		PublicIP      string             `json:"public_ip"`
-		NetworkMode   domain.NetworkMode `json:"network_mode"`
-		Edge443Mode   domain.Edge443Mode `json:"edge_443_mode"`
-		DNSMode       domain.DNSMode     `json:"dns_mode"`
-		OpsSSHEnabled bool               `json:"ops_ssh_enabled"`
+		Name            string             `json:"name"`
+		Region          string             `json:"region"`
+		PublicIP        string             `json:"public_ip"`
+		NetworkMode     domain.NetworkMode `json:"network_mode"`
+		Edge443Mode     domain.Edge443Mode `json:"edge_443_mode"`
+		DNSMode         domain.DNSMode     `json:"dns_mode"`
+		DNSSettingsJSON string             `json:"dns_settings_json"`
+		OpsSSHEnabled   bool               `json:"ops_ssh_enabled"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -1037,6 +1049,15 @@ func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid dns_mode")
 		return
 	}
+	dnsSettingsJSON, err := normalizeJSONObjectString(req.DNSSettingsJSON)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if _, err := compiler.ParseDNSSettings(dnsSettingsJSON); err != nil {
+		writeDomainError(w, err)
+		return
+	}
 
 	plainTok, err := crypto.RandomToken(32)
 	if err != nil {
@@ -1051,11 +1072,16 @@ func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 		NetworkMode:      req.NetworkMode,
 		Edge443Mode:      req.Edge443Mode,
 		DNSMode:          req.DNSMode,
+		DNSSettingsJSON:  dnsSettingsJSON,
 		OpsSSHEnabled:    req.OpsSSHEnabled,
 		TokenHash:        crypto.HashToken(plainTok),
 		Status:           domain.MachineStatusOffline,
 		CapabilitiesJSON: "{}",
 		TelemetryJSON:    "{}",
+	}
+	if _, err := compiler.CompileDNS(r.Context(), *m); err != nil {
+		writeDomainError(w, err)
+		return
 	}
 	if err := s.store.CreateMachine(r.Context(), m); err != nil {
 		writeDomainError(w, err)
@@ -1083,13 +1109,14 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request, id 
 	}
 
 	var req struct {
-		Name          *string             `json:"name"`
-		Region        *string             `json:"region"`
-		PublicIP      *string             `json:"public_ip"`
-		NetworkMode   *domain.NetworkMode `json:"network_mode"`
-		Edge443Mode   *domain.Edge443Mode `json:"edge_443_mode"`
-		DNSMode       *domain.DNSMode     `json:"dns_mode"`
-		OpsSSHEnabled *bool               `json:"ops_ssh_enabled"`
+		Name            *string             `json:"name"`
+		Region          *string             `json:"region"`
+		PublicIP        *string             `json:"public_ip"`
+		NetworkMode     *domain.NetworkMode `json:"network_mode"`
+		Edge443Mode     *domain.Edge443Mode `json:"edge_443_mode"`
+		DNSMode         *domain.DNSMode     `json:"dns_mode"`
+		DNSSettingsJSON *string             `json:"dns_settings_json"`
+		OpsSSHEnabled   *bool               `json:"ops_ssh_enabled"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -1131,8 +1158,27 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request, id 
 		}
 		cur.DNSMode = *req.DNSMode
 	}
+	if req.DNSSettingsJSON != nil {
+		dnsSettingsJSON, err := normalizeJSONObjectString(*req.DNSSettingsJSON)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if _, err := compiler.ParseDNSSettings(dnsSettingsJSON); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		cur.DNSSettingsJSON = dnsSettingsJSON
+	} else if strings.TrimSpace(cur.DNSSettingsJSON) == "" {
+		cur.DNSSettingsJSON = "{}"
+	}
 	if req.OpsSSHEnabled != nil {
 		cur.OpsSSHEnabled = *req.OpsSSHEnabled
+	}
+
+	if _, err := compiler.CompileDNS(ctx, *cur); err != nil {
+		writeDomainError(w, err)
+		return
 	}
 
 	if err := s.store.UpdateMachine(ctx, cur); err != nil {
@@ -1144,6 +1190,69 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request, id 
 	}
 	s.notifyMachines(ctx, cur.ID)
 	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handlePreviewMachineDNS(w http.ResponseWriter, r *http.Request, machineID string) {
+	ctx := r.Context()
+	machine, err := s.store.GetMachine(ctx, machineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	var req struct {
+		DNSMode         *domain.DNSMode `json:"dns_mode"`
+		DNSSettingsJSON *string         `json:"dns_settings_json"`
+	}
+	if r.Body != nil {
+		defer r.Body.Close()
+		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if rerr != nil {
+			writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+		if trimmed := strings.TrimSpace(string(rawBody)); trimmed != "" {
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			if err := dec.Decode(&req); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				writeJSONError(w, http.StatusBadRequest, "unexpected trailing JSON data")
+				return
+			}
+		}
+	}
+
+	preview := *machine
+	if req.DNSMode != nil {
+		if !req.DNSMode.Valid() {
+			writeJSONError(w, http.StatusBadRequest, "invalid dns_mode")
+			return
+		}
+		preview.DNSMode = *req.DNSMode
+	}
+	if req.DNSSettingsJSON != nil {
+		normalized, err := normalizeJSONObjectString(*req.DNSSettingsJSON)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		preview.DNSSettingsJSON = normalized
+	}
+
+	desired, err := compiler.CompileDNS(ctx, preview)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mode":        desired.Mode,
+		"listen_addr": desired.ListenAddr,
+		"config_text": desired.ConfigText,
+		"sha256":      desired.SHA256,
+	})
 }
 
 func (s *Server) handleDeleteMachine(w http.ResponseWriter, r *http.Request, id string) {

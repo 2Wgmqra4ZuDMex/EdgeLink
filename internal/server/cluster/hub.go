@@ -785,6 +785,11 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 		return nil, err
 	}
 
+	desiredDNS, err := compiler.CompileDNS(ctx, *machine)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	inboundInputs := make([]compiler.InboundInput, 0, len(inbounds))
 	for _, in := range inbounds {
@@ -825,6 +830,7 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 			SHA256:     compiled.SHA256,
 		},
 		Nginx: desiredNginx,
+		DNS:   desiredDNS,
 	}, nil
 }
 

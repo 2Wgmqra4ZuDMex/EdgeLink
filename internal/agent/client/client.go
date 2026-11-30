@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
+	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/firewall"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/domain"
@@ -47,6 +48,7 @@ type LocalState struct {
 	AppliedVersion int64                           `json:"applied_version"`
 	SingboxSHA256  string                          `json:"singbox_sha256"`
 	NginxSHA256    string                          `json:"nginx_sha256,omitempty"`
+	DNSSHA256      string                          `json:"dns_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
 	SingboxConfig  json.RawMessage                 `json:"singbox_config,omitempty"`
@@ -70,6 +72,7 @@ type Config struct {
 	TLSConfig          *tls.Config
 	Firewall           firewall.PortHopManager
 	Nginx              nginx.Manager
+	DNS                dnsmgr.Manager
 	TelemetryCollector func(context.Context) protocol.HeartbeatTelemetryPayload
 	Logger             *log.Logger
 }
@@ -88,6 +91,7 @@ type Client struct {
 	driver        domain.CoreDriver
 	firewall      firewall.PortHopManager
 	nginx         nginx.Manager
+	dnsMgr        dnsmgr.Manager
 	logger        *log.Logger
 	startedAt     time.Time
 	explicitHB    bool
@@ -246,6 +250,7 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 		driver:     driver,
 		firewall:   cfg.Firewall,
 		nginx:      cfg.Nginx,
+		dnsMgr:     cfg.DNS,
 		logger:     logger,
 		startedAt:  time.Now(),
 		explicitHB: explicitHB,
@@ -415,6 +420,7 @@ func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
 	// Send auth.hello.
 	sbVer := c.querySingboxVersion(sessCtx)
 	ngVer := c.queryNginxVersion(sessCtx)
+	ubVer := c.queryUnboundVersion(sessCtx)
 	hello := protocol.AuthHelloPayload{
 		MachineToken:   c.cfg.MachineToken,
 		AgentVersion:   c.cfg.AgentVersion,
@@ -423,6 +429,7 @@ func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
 		Arch:           runtime.GOARCH,
 		NginxVersion:   ngVer,
 		SingboxVersion: sbVer,
+		UnboundVersion: ubVer,
 		AppliedVersion: c.getAppliedVersion(),
 	}
 	helloEnv, err := protocol.NewEnvelope(protocol.TypeAuthHello, c.getMachineID(), hello)
@@ -619,6 +626,7 @@ func (c *Client) defaultTelemetry(ctx context.Context) protocol.HeartbeatTelemet
 		UptimeSec:      int64(time.Since(c.startedAt).Seconds()),
 		NginxAlive:     c.queryNginxAlive(ctx),
 		SingboxAlive:   err == nil && st.Running,
+		DNSAlive:       c.queryDNSAlive(ctx),
 		AppliedVersion: c.getAppliedVersion(),
 	}
 }
@@ -826,6 +834,62 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
+	var nextDNSSHA string
+	if c.dnsMgr != nil {
+		desiredDNSSHA := hashDesiredDNS(payload.DNS)
+		c.stateMu.Lock()
+		curDNSSHA := c.state.DNSSHA256
+		c.stateMu.Unlock()
+		nextDNSSHA = curDNSSHA
+
+		dnsUnchanged := desiredDNSSHA == curDNSSHA && (desiredDNSSHA == "" || c.dnsMgr.IsAlive(ctx))
+		if dnsUnchanged {
+			steps["dns"] = protocol.ApplyStepResult{
+				Status:     "skipped",
+				DurationMS: 0,
+			}
+		} else {
+			dnsStart := time.Now()
+			outcome, err := c.dnsMgr.Apply(ctx, payload.DNS)
+			dur := time.Since(dnsStart).Milliseconds()
+			if err != nil {
+				stepStatus := "failed"
+				if outcome.RolledBack {
+					stepStatus = "rolled_back"
+				}
+				steps["dns"] = protocol.ApplyStepResult{
+					Status:     stepStatus,
+					DurationMS: dur,
+					Error:      err.Error(),
+				}
+				c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+					DesiredVersion: payload.DesiredVersion,
+					AppliedVersion: c.getAppliedVersion(),
+					Status:         "rolled_back",
+					Steps:          steps,
+					ErrorMessage:   err.Error(),
+				})
+				return
+			}
+			nextDNSSHA = outcome.SHA256
+			if nextDNSSHA == "" && outcome.Skipped && desiredDNSSHA != "" {
+				nextDNSSHA = desiredDNSSHA
+			}
+			stepStatus := "ok"
+			if outcome.Skipped {
+				stepStatus = "skipped"
+			} else if !outcome.Changed && outcome.Reloaded {
+				stepStatus = "reloaded"
+			}
+			steps["dns"] = protocol.ApplyStepResult{
+				Status:     stepStatus,
+				DurationMS: dur,
+			}
+		}
+	}
+
+	// Placeholder for Phase 2.4 reverse tunnels reconciliation (tunnels step).
+
 	if c.firewall != nil {
 		fwStart := time.Now()
 		if err := c.firewall.Reconcile(ctx, payload.PortHops); err != nil {
@@ -848,6 +912,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		c.state.AppliedVersion = payload.DesiredVersion
 		if c.nginx != nil {
 			c.state.NginxSHA256 = nextNginxSHA
+		}
+		if c.dnsMgr != nil {
+			c.state.DNSSHA256 = nextDNSSHA
 		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
@@ -910,6 +977,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		if c.nginx != nil {
 			c.state.NginxSHA256 = nextNginxSHA
 		}
+		if c.dnsMgr != nil {
+			c.state.DNSSHA256 = nextDNSSHA
+		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
 		}
@@ -951,6 +1021,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	c.state.SingboxSHA256 = desiredSHA
 	if c.nginx != nil {
 		c.state.NginxSHA256 = nextNginxSHA
+	}
+	if c.dnsMgr != nil {
+		c.state.DNSSHA256 = nextDNSSHA
 	}
 	if certsSHA != "" {
 		c.state.CertsSHA256 = certsSHA
@@ -1009,6 +1082,17 @@ func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlAc
 			ack.Success = true
 			ack.Message = "reloaded"
 		}
+	case "reload_dns":
+		if c.dnsMgr == nil {
+			ack.Success = false
+			ack.Message = "dns manager not configured"
+		} else if err := c.dnsMgr.Reload(ctx); err != nil {
+			ack.Success = false
+			ack.Message = err.Error()
+		} else {
+			ack.Success = true
+			ack.Message = "reloaded"
+		}
 	case "check_status":
 		st, err := c.driver.Status(ctx)
 		if err != nil {
@@ -1052,6 +1136,24 @@ func (c *Client) queryNginxAlive(ctx context.Context) bool {
 		return false
 	}
 	return c.nginx.IsAlive(ctx)
+}
+
+func (c *Client) queryUnboundVersion(ctx context.Context) string {
+	if c.dnsMgr == nil {
+		return ""
+	}
+	return c.dnsMgr.Version(ctx)
+}
+
+func (c *Client) queryDNSAlive(ctx context.Context) bool {
+	if c.dnsMgr == nil {
+		return false
+	}
+	return c.dnsMgr.IsAlive(ctx)
+}
+
+func hashDesiredDNS(desired *protocol.DesiredDNS) string {
+	return dnsmgr.HashDesiredDNS(desired)
 }
 
 func (c *Client) getMachineID() string {
@@ -1098,6 +1200,7 @@ type localStateEnvelope struct {
 	AppliedVersion int64                           `json:"applied_version"`
 	SingboxSHA256  string                          `json:"singbox_sha256"`
 	NginxSHA256    string                          `json:"nginx_sha256,omitempty"`
+	DNSSHA256      string                          `json:"dns_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
@@ -1109,6 +1212,7 @@ func (c *Client) persistStateLocked() error {
 		AppliedVersion: c.state.AppliedVersion,
 		SingboxSHA256:  c.state.SingboxSHA256,
 		NginxSHA256:    c.state.NginxSHA256,
+		DNSSHA256:      c.state.DNSSHA256,
 		CertsSHA256:    c.state.CertsSHA256,
 		PortHops:       c.state.PortHops,
 		PendingTraffic: c.state.PendingTraffic,

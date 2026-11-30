@@ -442,7 +442,7 @@ func (s *Server) handleMachineControl(w http.ResponseWriter, r *http.Request, ma
 
 	action := strings.TrimSpace(req.Action)
 	switch action {
-	case "reload_nginx", "restart_singbox", "reload_singbox", "check_status":
+	case "reload_nginx", "reload_dns", "restart_singbox", "reload_singbox", "check_status":
 	default:
 		writeJSONError(w, http.StatusBadRequest, "unsupported control action")
 		return

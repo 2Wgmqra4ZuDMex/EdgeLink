@@ -23,6 +23,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/protocol"
@@ -1546,6 +1547,197 @@ func TestClient_NginxOnlyMachineAndClearSHA(t *testing.T) {
 	_ = json.Unmarshal(raw2, &st2)
 	if st2.AppliedVersion != 2 || st2.NginxSHA256 != "" {
 		t.Fatalf("expected AppliedVersion=2 and cleared NginxSHA256, got %+v", st2)
+	}
+
+	cancel()
+	<-runDone
+}
+
+type mockDNSManager struct {
+	mu          sync.Mutex
+	version     string
+	alive       bool
+	applyCalls  int
+	reloadCalls int
+	lastDesired *protocol.DesiredDNS
+	applyFn     func(ctx context.Context, desired *protocol.DesiredDNS) (dnsmgr.ApplyOutcome, error)
+	reloadErr   error
+}
+
+func (m *mockDNSManager) Apply(ctx context.Context, desired *protocol.DesiredDNS) (dnsmgr.ApplyOutcome, error) {
+	m.mu.Lock()
+	m.applyCalls++
+	m.lastDesired = desired
+	fn := m.applyFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, desired)
+	}
+	return dnsmgr.ApplyOutcome{
+		Changed:  desired != nil && desired.Mode == "unbound_local",
+		Reloaded: true,
+		SHA256:   dnsmgr.HashDesiredDNS(desired),
+	}, nil
+}
+
+func (m *mockDNSManager) Reload(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reloadCalls++
+	return m.reloadErr
+}
+
+func (m *mockDNSManager) Version(_ context.Context) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.version
+}
+
+func (m *mockDNSManager) IsAlive(_ context.Context) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.alive
+}
+
+func TestClient_DNSRollbackAbortsSingboxApply(t *testing.T) {
+	hub := newMockHub(t)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+
+	drv := &mockDriver{}
+	dnsMock := &mockDNSManager{version: "1.17.1", alive: true}
+	cl, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-dns-client",
+		StatePath:         stateFile,
+		HeartbeatInterval: 80 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		DNS:               dnsMock,
+	}, drv)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+
+	// 1. Assert auth.hello.UnboundVersion and heartbeat.telemetry.DNSAlive.
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1 &&
+			len(hub.findEnvelopes(protocol.TypeHeartbeatTelemetry)) >= 1
+	}, "auth.hello and heartbeat.telemetry")
+
+	helloPayload, err := protocol.DecodePayload[protocol.AuthHelloPayload](hub.findEnvelopes(protocol.TypeAuthHello)[0])
+	if err != nil || helloPayload.UnboundVersion != "1.17.1" {
+		t.Fatalf("unexpected auth.hello payload: %+v (err=%v)", helloPayload, err)
+	}
+	hbPayload, err := protocol.DecodePayload[protocol.HeartbeatTelemetryPayload](hub.findEnvelopes(protocol.TypeHeartbeatTelemetry)[0])
+	if err != nil || !hbPayload.DNSAlive {
+		t.Fatalf("unexpected heartbeat.telemetry payload: %+v (err=%v)", hbPayload, err)
+	}
+
+	// 2. Push v1 with valid DesiredDNS + DesiredSingbox -> both applied, dns_sha256 persisted.
+	cfgBytes := []byte(`{"inbounds":[{"tag":"vless-in"}]}`)
+	cfgSHA := shaHex(cfgBytes)
+	desiredDNS := &protocol.DesiredDNS{
+		Mode:       "unbound_local",
+		ListenAddr: "127.0.0.1:53",
+		ConfigText: "server:\n  interface: 127.0.0.1\n  port: 53\n",
+		SHA256:     shaHex([]byte("server:\n  interface: 127.0.0.1\n  port: 53\n")),
+	}
+	wantDNSSHA := dnsmgr.HashDesiredDNS(desiredDNS)
+
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		DNS:            desiredDNS,
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+	}, "apply.result v1")
+
+	res1, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[0])
+	if res1.Status != "applied" || res1.Steps["dns"].Status != "ok" || res1.Steps["singbox"].Status != "ok" {
+		t.Fatalf("expected v1 applied with dns=ok singbox=ok, got %+v", res1)
+	}
+	rawState1, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read state.json: %v", err)
+	}
+	var st1 LocalState
+	if err := json.Unmarshal(rawState1, &st1); err != nil || st1.DNSSHA256 != wantDNSSHA {
+		t.Fatalf("expected dns_sha256=%q in state.json, got %+v (err=%v)", wantDNSSHA, st1, err)
+	}
+
+	// 3. Push v2 where dnsMgr.Apply fails & rolls back -> rolled_back, AppliedVersion=1, singbox untouched.
+	drv.mu.Lock()
+	sbApplyBefore := drv.applyCalls
+	drv.mu.Unlock()
+
+	dnsMock.mu.Lock()
+	dnsMock.applyFn = func(context.Context, *protocol.DesiredDNS) (dnsmgr.ApplyOutcome, error) {
+		return dnsmgr.ApplyOutcome{RolledBack: true}, errors.New("unbound-checkconf failed: unknown keyword")
+	}
+	dnsMock.mu.Unlock()
+
+	badDNS := &protocol.DesiredDNS{
+		Mode:       "unbound_local",
+		ListenAddr: "127.0.0.1:53",
+		ConfigText: "server:\n  edgelink-invalid-directive: yes\n",
+		SHA256:     shaHex([]byte("server:\n  edgelink-invalid-directive: yes\n")),
+	}
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 2,
+		DNS:            badDNS,
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: []byte(`{"inbounds":[]}`), SHA256: shaHex([]byte(`{"inbounds":[]}`))},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+	}, "apply.result v2")
+
+	res2, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[1])
+	if res2.Status != "rolled_back" || res2.AppliedVersion != 1 || res2.Steps["dns"].Status != "rolled_back" || !strings.Contains(res2.ErrorMessage, "unbound-checkconf failed") {
+		t.Fatalf("expected v2 rolled_back at applied_version=1, got %+v", res2)
+	}
+	if _, hasSingbox := res2.Steps["singbox"]; hasSingbox {
+		t.Fatalf("expected singbox step not executed on dns rollback, got steps=%+v", res2.Steps)
+	}
+	drv.mu.Lock()
+	sbApplyAfter := drv.applyCalls
+	drv.mu.Unlock()
+	if sbApplyAfter != sbApplyBefore {
+		t.Fatalf("expected singbox ApplyConfig NOT called when dns rolled back (%d != %d)", sbApplyAfter, sbApplyBefore)
+	}
+	rawState2, _ := os.ReadFile(stateFile)
+	var st2 LocalState
+	_ = json.Unmarshal(rawState2, &st2)
+	if st2.AppliedVersion != 1 || st2.DNSSHA256 != wantDNSSHA {
+		t.Fatalf("expected state.json preserved at v1 and old dns_sha256, got %+v", st2)
+	}
+
+	// 4. Control action "reload_dns".
+	hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+		RequestID: "req-reload-dns-1",
+		Action:    "reload_dns",
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
+	}, "control.ack reload_dns")
+
+	ack, _ := protocol.DecodePayload[protocol.ControlAckPayload](hub.findEnvelopes(protocol.TypeControlAck)[0])
+	if ack.RequestID != "req-reload-dns-1" || !ack.Success || ack.Action != "reload_dns" {
+		t.Fatalf("unexpected control.ack: %+v", ack)
+	}
+	dnsMock.mu.Lock()
+	rc := dnsMock.reloadCalls
+	dnsMock.mu.Unlock()
+	if rc != 1 {
+		t.Fatalf("expected dns reloadCalls=1, got %d", rc)
 	}
 
 	cancel()

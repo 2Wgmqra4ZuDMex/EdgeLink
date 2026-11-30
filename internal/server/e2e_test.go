@@ -29,6 +29,7 @@ import (
 
 	"edgelink/internal/agent/client"
 	"edgelink/internal/agent/coredriver"
+	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
@@ -46,6 +47,15 @@ func TestMain(m *testing.M) {
 	baseName := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
 	if strings.EqualFold(baseName, "nginx") || (os.Getenv("GO_WANT_HELPER_PROCESS") == "1" && os.Getenv("GO_WANT_HELPER_MODE") == "nginx") {
 		os.Exit(runNginxHelper(os.Args[1:]))
+	}
+	if strings.EqualFold(baseName, "unbound") || (os.Getenv("GO_WANT_HELPER_PROCESS") == "1" && os.Getenv("GO_WANT_HELPER_MODE") == "unbound") {
+		os.Exit(runUnboundHelper(os.Args[1:]))
+	}
+	if strings.EqualFold(baseName, "unbound-checkconf") || (os.Getenv("GO_WANT_HELPER_PROCESS") == "1" && os.Getenv("GO_WANT_HELPER_MODE") == "unbound-checkconf") {
+		os.Exit(runUnboundCheckconfHelper(os.Args[1:]))
+	}
+	if strings.EqualFold(baseName, "unbound-control") || (os.Getenv("GO_WANT_HELPER_PROCESS") == "1" && os.Getenv("GO_WANT_HELPER_MODE") == "unbound-control") {
+		os.Exit(runUnboundControlHelper(os.Args[1:]))
 	}
 	if os.Getenv("GO_WANT_HELPER_PROCESS") == "1" {
 		os.Exit(runSingboxHelper(os.Args[1:]))
@@ -224,6 +234,55 @@ func validateNginxHelperTree(path string, visited map[string]struct{}) error {
 		}
 	}
 	return nil
+}
+
+func appendHelperLog(binDir, filename, entry string) {
+	f, err := os.OpenFile(filepath.Join(binDir, filename), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err == nil {
+		_, _ = f.WriteString(entry + "\n")
+		_ = f.Close()
+	}
+}
+
+func runUnboundHelper(args []string) int {
+	for _, a := range args {
+		if a == "-V" || a == "-h" {
+			fmt.Println("Version 1.17.1")
+			fmt.Println("Configure line: --with-libevent")
+			return 0
+		}
+	}
+	return 0
+}
+
+func runUnboundCheckconfHelper(args []string) int {
+	var confPath string
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			confPath = a
+		}
+	}
+	if confPath == "" {
+		fmt.Fprintln(os.Stderr, "unbound-checkconf: missing config path")
+		return 1
+	}
+	data, err := os.ReadFile(confPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "unbound-checkconf: read %s: %v\n", confPath, err)
+		return 1
+	}
+	content := string(data)
+	if strings.Contains(content, "edgelink-invalid-directive") {
+		fmt.Fprintf(os.Stderr, "%s: error: unknown keyword 'edgelink-invalid-directive'\n", confPath)
+		return 1
+	}
+	appendHelperLog(filepath.Dir(os.Args[0]), "unbound-calls.log", "checkconf")
+	return 0
+}
+
+func runUnboundControlHelper(args []string) int {
+	appendHelperLog(filepath.Dir(os.Args[0]), "unbound-calls.log", strings.Join(args, " "))
+	return 0
 }
 
 type pipeAddr string
@@ -497,15 +556,18 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 }
 
 type agentHandle struct {
-	dir          string
-	statePath    string
-	cfgPath      string
-	driver       *coredriver.ProcessDriver
-	client       *client.Client
-	nginxManaged string
-	nginxMain    string
-	nginxConfD   string
-	nginxLogPath string
+	dir            string
+	statePath      string
+	cfgPath        string
+	driver         *coredriver.ProcessDriver
+	client         *client.Client
+	nginxManaged   string
+	nginxMain      string
+	nginxConfD     string
+	nginxLogPath   string
+	dnsManagedConf string
+	dnsMainConf    string
+	dnsLogPath     string
 }
 
 func (e *e2eEnv) startAgent(machineToken string) *agentHandle {
@@ -709,6 +771,126 @@ func (e *e2eEnv) startAgentWithNginx(machineToken string) *agentHandle {
 		nginxMain:    mainConf,
 		nginxConfD:   confD,
 		nginxLogPath: filepath.Join(binDir, "nginx-calls.log"),
+	}
+}
+
+func linkOrCopyHelper(t *testing.T, srcExe, dstPath string) {
+	t.Helper()
+	if err := os.Link(srcExe, dstPath); err == nil {
+		return
+	}
+	rawExe, rerr := os.ReadFile(srcExe)
+	if rerr != nil {
+		t.Fatalf("read executable: %v", rerr)
+	}
+	if werr := os.WriteFile(dstPath, rawExe, 0o755); werr != nil {
+		t.Fatalf("copy executable to %s: %v", dstPath, werr)
+	}
+}
+
+func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Context) error) *agentHandle {
+	e.t.Helper()
+
+	exe, err := os.Executable()
+	if err != nil {
+		e.t.Fatalf("os.Executable: %v", err)
+	}
+
+	dir := spaceFreeTempDir(e.t)
+	statePath := filepath.Join(dir, "state.json")
+	cfgPath := filepath.Join(dir, "sing-box.json")
+
+	dnsRoot := filepath.Join(dir, "unbound-host")
+	binDir := filepath.Join(dnsRoot, "bin")
+	confD := filepath.Join(dnsRoot, "unbound.conf.d")
+	managedConf := filepath.Join(confD, "zz-edgelink.conf")
+	mainConf := filepath.Join(dnsRoot, "unbound.conf")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		e.t.Fatalf("mkdir unbound bin: %v", err)
+	}
+	if err := os.MkdirAll(confD, 0o755); err != nil {
+		e.t.Fatalf("mkdir unbound.conf.d: %v", err)
+	}
+
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	unboundBinPath := filepath.Join(binDir, "unbound"+suffix)
+	linkOrCopyHelper(e.t, exe, unboundBinPath)
+	linkOrCopyHelper(e.t, exe, filepath.Join(binDir, "unbound-checkconf"+suffix))
+	linkOrCopyHelper(e.t, exe, filepath.Join(binDir, "unbound-control"+suffix))
+
+	autoInstall := false
+	dnsMgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
+		UnboundBin:      unboundBinPath,
+		MainConfigPath:  mainConf,
+		ManagedConfPath: managedConf,
+		AutoInstall:     &autoInstall,
+		ProbeFunc:       probeFn,
+	})
+
+	drv := coredriver.NewProcessDriver(coredriver.Config{
+		BinaryPath:       exe,
+		ConfigPath:       cfgPath,
+		WorkDir:          dir,
+		StatsAddr:        "127.0.0.1:10085",
+		CheckTimeout:     15 * time.Second,
+		StopTimeout:      15 * time.Second,
+		DebounceInterval: -1,
+		DialContext:      e.statsSrv.pipe.DialContext,
+		ExtraEnv:         []string{"GO_WANT_HELPER_PROCESS=1"},
+	})
+
+	cl, err := client.NewClient(client.Config{
+		ServerURL:         e.baseURL,
+		MachineToken:      machineToken,
+		StatePath:         statePath,
+		DataDir:           dir,
+		HeartbeatInterval: 100 * time.Millisecond,
+		TrafficInterval:   60 * time.Millisecond,
+		ReconnectMin:      50 * time.Millisecond,
+		ReconnectMax:      200 * time.Millisecond,
+		Dialer: &websocket.Dialer{
+			NetDialContext: e.controlPipe.DialContext,
+		},
+		DNS: dnsMgr,
+	}, drv)
+	if err != nil {
+		_ = drv.Stop(context.Background())
+		e.t.Fatalf("client.NewClient: %v", err)
+	}
+
+	agentCtx, cancelAgent := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- cl.Run(agentCtx)
+	}()
+
+	e.t.Cleanup(func() {
+		cancelAgent()
+		_ = cl.Close()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			e.t.Errorf("agent client Run did not exit in time")
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := drv.Stop(stopCtx); err != nil {
+			e.t.Errorf("ProcessDriver.Stop: %v", err)
+		}
+	})
+
+	return &agentHandle{
+		dir:            dir,
+		statePath:      statePath,
+		cfgPath:        cfgPath,
+		driver:         drv,
+		client:         cl,
+		dnsManagedConf: managedConf,
+		dnsMainConf:    mainConf,
+		dnsLogPath:     filepath.Join(binDir, "unbound-calls.log"),
 	}
 }
 
@@ -1780,4 +1962,209 @@ func TestE2E_NginxAtomicApplyRollbackAndCertReload(t *testing.T) {
 	if got := countNginxCall(agent.nginxLogPath, "reload"); got <= reloadBeforeCtrl {
 		t.Fatalf("expected nginx reload count > %d after control action, got %d", reloadBeforeCtrl, got)
 	}
+}
+
+func TestE2E_DNSApplyRollbackAndReloadControl(t *testing.T) {
+	env := newE2EEnv(t)
+
+	// 1. Setup admin & login.
+	var setupResp struct {
+		TOTPSecret string `json:"totp_secret"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/setup", map[string]any{
+		"username": "rootadmin",
+		"password": "SuperSecretPassword123!",
+	}, false, http.StatusOK, &setupResp)
+
+	totpCode, err := crypto.GenerateTOTPCode(setupResp.TOTPSecret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode: %v", err)
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/login", map[string]any{
+		"username":  "rootadmin",
+		"password":  "SuperSecretPassword123!",
+		"totp_code": totpCode,
+	}, false, http.StatusOK, &loginResp)
+	env.bearerToken = loginResp.Token
+
+	// 2. Create machine with unbound_local DNS mode & connect agent with helper unbound.
+	var machResp struct {
+		domain.Machine
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines", map[string]any{
+		"name":              "edge-dns-e2e",
+		"region":            "US",
+		"public_ip":         "203.0.113.99",
+		"dns_mode":          "unbound_local",
+		"dns_settings_json": `{"cache_limit_mb":32,"do_ip6":false}`,
+	}, true, http.StatusCreated, &machResp)
+
+	agent := env.startAgentWithDNS(machResp.Token, func(context.Context) error { return nil })
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		return m.Status == domain.MachineStatusOnline &&
+			strings.Contains(m.CapabilitiesJSON, `"unbound_version":"1.17.1"`) &&
+			strings.Contains(m.TelemetryJSON, `"dns_alive":true`)
+	}, "machine online with unbound_version 1.17.1 and dns_alive=true")
+
+	// 3. Create inbound and wait for valid unbound_local + sing-box convergence.
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
+		"machine_id":  machResp.ID,
+		"tag":         "vless-dns-v1",
+		"protocol":    "vless",
+		"listen":      "0.0.0.0",
+		"listen_port": 14443,
+		"tls_mode":    "none",
+	}, true, http.StatusCreated, nil)
+
+	var appliedV1 int64
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		if m.DesiredVersion > 0 && m.AppliedVersion == m.DesiredVersion && m.LastError == "" {
+			stSB, errSB := agent.driver.Status(context.Background())
+			if errSB == nil && stSB.Running {
+				appliedV1 = m.AppliedVersion
+				return true
+			}
+		}
+		return false
+	}, "valid unbound_local + sing-box applied")
+
+	validDNSBytes, err := os.ReadFile(agent.dnsManagedConf)
+	if err != nil {
+		t.Fatalf("read managed unbound conf %s: %v", agent.dnsManagedConf, err)
+	}
+	validDNSStr := string(validDNSBytes)
+	for _, want := range []string{
+		"interface: 127.0.0.1",
+		"port: 53",
+		"access-control: 127.0.0.0/8 allow",
+		"access-control: 0.0.0.0/0 refuse",
+		"do-ip6: no",
+	} {
+		if !strings.Contains(validDNSStr, want) {
+			t.Fatalf("zz-edgelink.conf missing %q:\n%s", want, validDNSStr)
+		}
+	}
+	validSingboxBytes, err := os.ReadFile(agent.cfgPath)
+	if err != nil || !strings.Contains(string(validSingboxBytes), "unbound-local") {
+		t.Fatalf("expected unbound-local in sing-box.json (err=%v)", err)
+	}
+
+	// 4. POST /api/machines/{id}/dns/preview returns dry-run preview without mutating DB.
+	stPreviewGet, _, _ := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID+"/dns/preview", nil, true)
+	if stPreviewGet != http.StatusMethodNotAllowed {
+		t.Fatalf("GET dns/preview status = %d, want 405", stPreviewGet)
+	}
+	var previewResp struct {
+		Mode       string `json:"mode"`
+		ListenAddr string `json:"listen_addr"`
+		ConfigText string `json:"config_text"`
+		SHA256     string `json:"sha256"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines/"+machResp.ID+"/dns/preview", map[string]any{
+		"dns_mode":          "unbound_local",
+		"dns_settings_json": `{"cache_limit_mb":64,"do_ip6":true}`,
+	}, true, http.StatusOK, &previewResp)
+	if previewResp.Mode != "unbound_local" || previewResp.ListenAddr != "127.0.0.1:53" || previewResp.SHA256 == "" {
+		t.Fatalf("unexpected dns/preview response: %+v", previewResp)
+	}
+	if !strings.Contains(previewResp.ConfigText, "do-ip6: yes") || !strings.Contains(previewResp.ConfigText, "rrset-cache-size: 43m") {
+		t.Fatalf("dns/preview did not reflect override settings:\n%s", previewResp.ConfigText)
+	}
+
+	// 5. Control action reload_dns -> 200 success:true and triggers unbound-control reload.
+	reloadBefore := countNginxCall(agent.dnsLogPath, "reload")
+	var ctrlResp struct {
+		Success bool   `json:"success"`
+		Action  string `json:"action"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines/"+machResp.ID+"/control", map[string]any{
+		"action": "reload_dns",
+	}, true, http.StatusOK, &ctrlResp)
+	if !ctrlResp.Success || ctrlResp.Action != "reload_dns" {
+		t.Fatalf("unexpected control action response: %+v", ctrlResp)
+	}
+	if got := countNginxCall(agent.dnsLogPath, "reload"); got <= reloadBefore {
+		t.Fatalf("expected unbound-control reload count > %d, got %d", reloadBefore, got)
+	}
+
+	// 6. Inject broken custom_conf -> unbound-checkconf fails, rolls back zz-edgelink.conf byte-for-byte,
+	//    and aborts downstream sing-box apply.
+	env.doJSON(http.MethodPut, "/ops_e2e/api/machines/"+machResp.ID, map[string]any{
+		"dns_settings_json": `{"custom_conf":"edgelink-invalid-directive: yes"}`,
+	}, true, http.StatusOK, nil)
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		return strings.Contains(m.LastError, "edgelink-invalid-directive")
+	}, "broken dns config reported in machines.last_error")
+
+	// Add a second inbound while DNS is broken to prove sing-box apply is aborted by DNS rollback.
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
+		"machine_id":  machResp.ID,
+		"tag":         "trojan-blocked-by-dns",
+		"protocol":    "trojan",
+		"listen":      "0.0.0.0",
+		"listen_port": 14444,
+		"tls_mode":    "none",
+	}, true, http.StatusCreated, nil)
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		return m.DesiredVersion > appliedV1+1 && strings.Contains(m.LastError, "edgelink-invalid-directive")
+	}, "second sync also blocked by dns rollback")
+
+	var machAfterFail domain.Machine
+	env.doJSON(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true, http.StatusOK, &machAfterFail)
+	if machAfterFail.AppliedVersion != appliedV1 {
+		t.Fatalf("expected AppliedVersion preserved at %d on dns rollback, got %d", appliedV1, machAfterFail.AppliedVersion)
+	}
+	afterFailDNSBytes, err := os.ReadFile(agent.dnsManagedConf)
+	if err != nil || string(afterFailDNSBytes) != validDNSStr {
+		t.Fatalf("expected zz-edgelink.conf restored byte-for-byte after rollback (err=%v):\ngot:\n%s\nwant:\n%s", err, string(afterFailDNSBytes), validDNSStr)
+	}
+	afterFailSingboxBytes, err := os.ReadFile(agent.cfgPath)
+	if err != nil || string(afterFailSingboxBytes) != string(validSingboxBytes) {
+		t.Fatalf("expected sing-box.json untouched when dns rolled back (err=%v)", err)
+	}
+
+	// 7. Clear broken custom_conf -> machine converges cleanly and applies pending sing-box inbound.
+	env.doJSON(http.MethodPut, "/ops_e2e/api/machines/"+machResp.ID, map[string]any{
+		"dns_settings_json": `{}`,
+	}, true, http.StatusOK, nil)
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		if m.AppliedVersion != m.DesiredVersion || m.LastError != "" {
+			return false
+		}
+		sbBytes, serr := os.ReadFile(agent.cfgPath)
+		return serr == nil && strings.Contains(string(sbBytes), "trojan-blocked-by-dns")
+	}, "machine converged and applied sing-box after clearing broken dns custom_conf")
 }

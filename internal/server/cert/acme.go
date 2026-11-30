@@ -89,7 +89,6 @@ func (LegoIssuer) Obtain(ctx context.Context, req ObtainRequest) (*IssuedCert, e
 	if err := client.Challenge.SetDNS01Provider(
 		req.DNSProvider,
 		dns01.AddRecursiveNameservers([]string{"1.1.1.1:53", "8.8.8.8:53"}),
-		dns01.RecursiveNSsPropagationRequirement(),
 		dns01.WrapPreCheck(func(domainName, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
 			ok, err := check(fqdn, value)
 			if !ok || err != nil {

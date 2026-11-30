@@ -77,6 +77,47 @@ function asRecord(val: unknown): Record<string, unknown> {
     : {};
 }
 
+function isIPLiteral(host: string): boolean {
+  const h = host.trim();
+  if (!h) {
+    return false;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    return true;
+  }
+  return h.includes(":");
+}
+
+function matchesDomainOrWildcard(host: string, pattern: string): boolean {
+  if (!host || !pattern) {
+    return false;
+  }
+  if (host === pattern) {
+    return true;
+  }
+  if (pattern.startsWith("*.")) {
+    const suffix = pattern.slice(2);
+    if (!suffix || !host.endsWith("." + suffix)) {
+      return false;
+    }
+    const sub = host.slice(0, host.length - suffix.length - 1);
+    return sub.length > 0 && !sub.includes(".");
+  }
+  return false;
+}
+
+function resolveCertSNI(domains: string[], candidateHost: string): string {
+  const normalizedDomains = domains.map((d) => d.trim().toLowerCase()).filter(Boolean);
+  const candidate = candidateHost.trim().toLowerCase();
+  if (candidate && !isIPLiteral(candidate)) {
+    if (normalizedDomains.some((pat) => matchesDomainOrWildcard(candidate, pat))) {
+      return candidate;
+    }
+  }
+  const exact = normalizedDomains.find((d) => !d.startsWith("*."));
+  return exact ?? "";
+}
+
 function firstNonEmptyString(...vals: unknown[]): string {
   for (const val of vals) {
     if (typeof val === "string" && val.trim() !== "") {
@@ -859,9 +900,27 @@ export function InboundFormDialog({
                         setCertificateId(nextId);
                         if (nextId) {
                           const picked = certificates.find((c) => c.id === nextId);
-                          const primary = picked?.domains?.[0] ?? "";
-                          if (primary && (!serverName || serverName === "www.microsoft.com")) {
-                            setServerName(primary.replace(/^\*\./, ""));
+                          const machHost =
+                            routeServerAddr.trim() ||
+                            machines.find((m) => m.id === machineId)?.public_ip?.trim() ||
+                            "";
+                          const resolved = resolveCertSNI(picked?.domains ?? [], machHost);
+                          const current = serverName.trim().toLowerCase();
+                          const currentMatchesPicked =
+                            current !== "" &&
+                            current !== "www.microsoft.com" &&
+                            (picked?.domains ?? []).some((d) =>
+                              matchesDomainOrWildcard(current, d.trim().toLowerCase()),
+                            );
+                          if (resolved && !currentMatchesPicked) {
+                            setServerName(resolved);
+                          }
+                          if (
+                            resolved &&
+                            (transportType === "ws" || transportType === "grpc") &&
+                            !transportHost.trim()
+                          ) {
+                            setTransportHost(resolved);
                           }
                         }
                       }}

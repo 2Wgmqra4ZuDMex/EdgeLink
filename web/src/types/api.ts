@@ -208,3 +208,35 @@ export interface CertDeployment {
   created_at: string;
   updated_at: string;
 }
+
+export type TrafficRange = "24h" | "7d" | "30d" | "all";
+export type TrafficBucket = "hour" | "day";
+
+export interface TrafficNodeSummary {
+  user_id: string;
+  machine_id: string;
+  node_id?: string | null;
+  rate_applied: number;
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  reports_count: number;
+  last_recorded_at: string;
+}
+
+export interface TrafficBucketSummary {
+  bucket_start: string;
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  reports_count: number;
+}
+
+export interface TrafficSummary {
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  reports_count: number;
+  by_node: TrafficNodeSummary[];
+  by_bucket: TrafficBucketSummary[];
+}

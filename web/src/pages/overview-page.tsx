@@ -49,7 +49,7 @@ import type {
   Inbound,
   Machine,
   Node,
-  TrafficLog,
+  TrafficSummary,
   UserGroup,
   UserResponse,
 } from "@/types/api";
@@ -61,7 +61,7 @@ interface OverviewData {
   nodes: Node[];
   groups: UserGroup[];
   users: UserResponse[];
-  logs: TrafficLog[];
+  summary: TrafficSummary;
 }
 
 export function OverviewPage() {
@@ -78,16 +78,16 @@ export function OverviewPage() {
     }
     setError(null);
     try {
-      const [machines, certificates, inbounds, nodes, groups, users, logs] = await Promise.all([
+      const [machines, certificates, inbounds, nodes, groups, users, summary] = await Promise.all([
         api.machines.list(),
         api.certificates.list(),
         api.inbounds.list(),
         api.nodes.list(),
         api.groups.list(),
         api.users.list(),
-        api.traffic.logs({ limit: 8 }),
+        api.traffic.summary({ range: "24h" }),
       ]);
-      setData({ machines, certificates, inbounds, nodes, groups, users, logs });
+      setData({ machines, certificates, inbounds, nodes, groups, users, summary });
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载概览数据失败");
     } finally {
@@ -124,7 +124,8 @@ export function OverviewPage() {
   const nodes = data?.nodes ?? [];
   const groups = data?.groups ?? [];
   const users = data?.users ?? [];
-  const logs = data?.logs ?? [];
+  const summary = data?.summary;
+  const nodeSummaries = summary?.by_node ?? [];
 
   const validCerts = certificates.filter((c) => c.status === "valid").length;
   const expiringOrErrCerts = certificates.filter(
@@ -148,6 +149,7 @@ export function OverviewPage() {
 
   const userNameMap = new Map(users.map((u) => [u.id, u.username]));
   const machineNameMap = new Map(machines.map((m) => [m.id, m.name]));
+  const nodeNameMap = new Map(nodes.map((n) => [n.id, n.name]));
 
   return (
     <div className="flex flex-col gap-6">
@@ -280,7 +282,7 @@ export function OverviewPage() {
             </CardTitle>
           </CardHeader>
           <CardFooter className="text-xs text-muted-foreground">
-            最近采集记录: {logs.length} 条
+            近 24 小时: {formatBytes(summary?.total_bytes ?? 0)} ({summary?.reports_count ?? 0} 次采集)
           </CardFooter>
         </Card>
       </div>
@@ -397,11 +399,11 @@ export function OverviewPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>近期流量账本</CardTitle>
-          <CardDescription>按节点倍率折算后的最新上报流量记录</CardDescription>
+          <CardTitle>24 小时线路流量汇总</CardTitle>
+          <CardDescription>按用户与订阅线路聚合统计（已按倍率折算）</CardDescription>
         </CardHeader>
         <CardContent>
-          {logs.length === 0 ? (
+          {nodeSummaries.length === 0 ? (
             <Empty>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
@@ -415,27 +417,33 @@ export function OverviewPage() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>时间</TableHead>
                   <TableHead>用户</TableHead>
-                  <TableHead>边缘节点</TableHead>
+                  <TableHead>边缘服务器</TableHead>
+                  <TableHead>代理线路</TableHead>
                   <TableHead>上行</TableHead>
                   <TableHead>下行</TableHead>
-                  <TableHead>倍率</TableHead>
+                  <TableHead>合计</TableHead>
+                  <TableHead>最近活跃</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {logs.map((log) => (
-                  <TableRow key={log.id}>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {formatDateTime(log.recorded_at)}
-                    </TableCell>
+                {nodeSummaries.slice(0, 8).map((row) => (
+                  <TableRow
+                    key={`${row.user_id}:${row.machine_id}:${row.node_id ?? ""}:${row.rate_applied}`}
+                  >
                     <TableCell className="font-medium">
-                      {userNameMap.get(log.user_id) ?? log.user_id}
+                      {userNameMap.get(row.user_id) ?? row.user_id}
                     </TableCell>
-                    <TableCell>{machineNameMap.get(log.machine_id) ?? log.machine_id}</TableCell>
-                    <TableCell>{formatBytes(log.upload_bytes)}</TableCell>
-                    <TableCell>{formatBytes(log.download_bytes)}</TableCell>
-                    <TableCell>{log.rate_applied}x</TableCell>
+                    <TableCell>{machineNameMap.get(row.machine_id) ?? row.machine_id}</TableCell>
+                    <TableCell>
+                      {row.node_id ? nodeNameMap.get(row.node_id) ?? row.node_id : "—"}
+                    </TableCell>
+                    <TableCell>{formatBytes(row.upload_bytes)}</TableCell>
+                    <TableCell>{formatBytes(row.download_bytes)}</TableCell>
+                    <TableCell className="font-medium">{formatBytes(row.total_bytes)}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {formatDateTime(row.last_recorded_at)}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -444,7 +452,7 @@ export function OverviewPage() {
         </CardContent>
         <CardFooter>
           <Button variant="outline" size="sm" nativeButton={false} render={<Link to="/traffic" />}>
-            查看全部流量日志
+            前往流量审计
           </Button>
         </CardFooter>
       </Card>

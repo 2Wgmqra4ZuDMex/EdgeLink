@@ -1428,3 +1428,93 @@ func TestUpdateMachineTelemetryPreservesLastError(t *testing.T) {
 		t.Fatalf("unexpected telemetry/status: %+v", got)
 	}
 }
+
+func TestSummarizeAndPruneTrafficLogs(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+
+	grp := &domain.UserGroup{Name: "grp-sum"}
+	if err := st.CreateUserGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateUserGroup: %v", err)
+	}
+	u := &domain.User{
+		Username:          "sum-user",
+		UUID:              "33333333-3333-4333-8333-333333333333",
+		GroupID:           grp.ID,
+		TrafficLimitBytes: 100000,
+	}
+	if err := st.CreateUser(ctx, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	m := &domain.Machine{Name: "edge-sum", TokenHash: crypto.HashToken("sum-mach")}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	inb := &domain.Inbound{
+		MachineID:  m.ID,
+		Tag:        "hy2-sum",
+		Protocol:   domain.ProtocolHysteria2,
+		ListenPort: 8443,
+		Enabled:    true,
+	}
+	if err := st.CreateInbound(ctx, inb); err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+	node := &domain.Node{
+		Name:       "sum-node",
+		InboundID:  inb.ID,
+		ServerAddr: "sum.example.com",
+		ServerPort: 8443,
+		Rate:       2.0,
+		Visible:    true,
+	}
+	if err := st.CreateNode(ctx, node); err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+	if err := st.SetGroupNodes(ctx, grp.ID, []string{node.ID}); err != nil {
+		t.Fatalf("SetGroupNodes: %v", err)
+	}
+
+	nowSec := time.Now().UTC().Unix()
+	if err := st.RecordTrafficBatch(ctx, m.ID, "sum-r1", nowSec-60, nowSec-30, []domain.TrafficUsageRecord{
+		{UserUUID: u.UUID, InboundTag: inb.Tag, UpBytes: 100, DownBytes: 200},
+	}); err != nil {
+		t.Fatalf("RecordTrafficBatch 1: %v", err)
+	}
+	if err := st.RecordTrafficBatch(ctx, m.ID, "sum-r2", nowSec-30, nowSec, []domain.TrafficUsageRecord{
+		{UserUUID: u.UUID, InboundTag: inb.Tag, UpBytes: 50, DownBytes: 150},
+	}); err != nil {
+		t.Fatalf("RecordTrafficBatch 2: %v", err)
+	}
+
+	since := time.Now().UTC().Add(-1 * time.Hour)
+	sum, err := st.SummarizeTraffic(ctx, domain.TrafficSummaryQuery{
+		UserID:        u.ID,
+		MachineID:     m.ID,
+		Since:         &since,
+		BucketSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatalf("SummarizeTraffic: %v", err)
+	}
+	// Rate is 2.0 => (100+50)*2=300 up, (200+150)*2=700 down, total=1000.
+	if sum.UploadBytes != 300 || sum.DownloadBytes != 700 || sum.TotalBytes != 1000 || sum.ReportsCount != 2 {
+		t.Fatalf("unexpected totals: %+v", sum)
+	}
+	if len(sum.ByNode) != 1 || sum.ByNode[0].ReportsCount != 2 || sum.ByNode[0].TotalBytes != 1000 {
+		t.Fatalf("unexpected by_node: %+v", sum.ByNode)
+	}
+	if len(sum.ByBucket) == 0 || sum.ByBucket[0].TotalBytes != 1000 {
+		t.Fatalf("unexpected by_bucket: %+v", sum.ByBucket)
+	}
+
+	deleted, err := st.PruneTrafficLogs(ctx, time.Now().UTC().Add(time.Minute))
+	if err != nil || deleted != 2 {
+		t.Fatalf("PruneTrafficLogs = (%d, %v), want (2, nil)", deleted, err)
+	}
+	userAfter, _ := st.GetUser(ctx, u.ID)
+	if userAfter.TrafficUsedUp != 300 || userAfter.TrafficUsedDown != 700 {
+		t.Fatalf("pruning logs must not alter user quota counters: got up=%d down=%d", userAfter.TrafficUsedUp, userAfter.TrafficUsedDown)
+	}
+}

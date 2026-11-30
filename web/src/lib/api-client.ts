@@ -16,7 +16,10 @@ import type {
   RealityKeypairResponse,
   ResetStrategy,
   TLSMode,
+  TrafficBucket,
   TrafficLog,
+  TrafficRange,
+  TrafficSummary,
   UserGroup,
   UserResponse,
   UserRole,
@@ -364,6 +367,32 @@ export const api = {
       const qs = search.toString();
       return request<TrafficLog[]>(`/traffic/logs${qs ? `?${qs}` : ""}`);
     },
+    summary: (params?: {
+      range?: TrafficRange;
+      user_id?: string;
+      machine_id?: string;
+      bucket?: TrafficBucket;
+    }) => {
+      const search = new URLSearchParams();
+      if (params?.range) {
+        search.set("range", params.range);
+      }
+      if (params?.user_id) {
+        search.set("user_id", params.user_id);
+      }
+      if (params?.machine_id) {
+        search.set("machine_id", params.machine_id);
+      }
+      if (params?.bucket) {
+        search.set("bucket", params.bucket);
+      }
+      const qs = search.toString();
+      return request<TrafficSummary>(`/traffic/summary${qs ? `?${qs}` : ""}`);
+    },
+    prune: (beforeDays = 30) =>
+      request<{ deleted: number }>(`/traffic/logs?before_days=${beforeDays}`, {
+        method: "DELETE",
+      }),
   },
   credentials: {
     list: () => request<AccessCredentialView[]>("/credentials"),

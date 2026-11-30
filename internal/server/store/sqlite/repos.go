@@ -2447,6 +2447,150 @@ func (s *Store) ListTrafficLogs(ctx context.Context, userID string, limit int) (
 	return out, nil
 }
 
+func buildTrafficWhere(q domain.TrafficSummaryQuery) (string, []any) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if uid := strings.TrimSpace(q.UserID); uid != "" {
+		clauses = append(clauses, "user_id = ?")
+		args = append(args, uid)
+	}
+	if mid := strings.TrimSpace(q.MachineID); mid != "" {
+		clauses = append(clauses, "machine_id = ?")
+		args = append(args, mid)
+	}
+	if q.Since != nil && !q.Since.IsZero() {
+		clauses = append(clauses, "recorded_at >= ?")
+		args = append(args, q.Since.UTC().UnixNano())
+	}
+	if len(clauses) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(clauses, " AND "), args
+}
+
+func (s *Store) SummarizeTraffic(ctx context.Context, q domain.TrafficSummaryQuery) (*domain.TrafficSummary, error) {
+	whereSQL, whereArgs := buildTrafficWhere(q)
+	summary := &domain.TrafficSummary{
+		ByNode:   make([]domain.TrafficNodeSummary, 0),
+		ByBucket: make([]domain.TrafficBucketSummary, 0),
+	}
+
+	nodeSQL := `
+		SELECT
+			user_id,
+			machine_id,
+			node_id,
+			rate_applied,
+			SUM(upload_bytes),
+			SUM(download_bytes),
+			COUNT(*),
+			MAX(recorded_at)
+		FROM traffic_logs` + whereSQL + `
+		GROUP BY user_id, machine_id, COALESCE(node_id, ''), rate_applied
+		ORDER BY SUM(upload_bytes + download_bytes) DESC, MAX(recorded_at) DESC`
+
+	nodeRows, err := s.readDB.QueryContext(ctx, nodeSQL, whereArgs...)
+	if err != nil {
+		return nil, translateErr(err, false)
+	}
+	defer nodeRows.Close()
+
+	for nodeRows.Next() {
+		var (
+			item   domain.TrafficNodeSummary
+			nodeID sql.NullString
+			lastNs int64
+		)
+		if err := nodeRows.Scan(
+			&item.UserID,
+			&item.MachineID,
+			&nodeID,
+			&item.RateApplied,
+			&item.UploadBytes,
+			&item.DownloadBytes,
+			&item.ReportsCount,
+			&lastNs,
+		); err != nil {
+			return nil, translateErr(err, false)
+		}
+		item.NodeID = strPtrFromNull(nodeID)
+		item.TotalBytes = item.UploadBytes + item.DownloadBytes
+		item.LastRecordedAt = int64ToTime(lastNs)
+
+		summary.UploadBytes += item.UploadBytes
+		summary.DownloadBytes += item.DownloadBytes
+		summary.TotalBytes += item.TotalBytes
+		summary.ReportsCount += item.ReportsCount
+		summary.ByNode = append(summary.ByNode, item)
+	}
+	if err := nodeRows.Err(); err != nil {
+		return nil, translateErr(err, false)
+	}
+
+	bucketSec := q.BucketSeconds
+	if bucketSec <= 0 {
+		bucketSec = 3600
+	}
+	bucketNs := bucketSec * int64(time.Second)
+
+	bucketArgs := make([]any, 0, 2+len(whereArgs))
+	bucketArgs = append(bucketArgs, bucketNs, bucketNs)
+	bucketArgs = append(bucketArgs, whereArgs...)
+
+	bucketSQL := `
+		SELECT
+			(recorded_at / ?) * ? AS bucket_start,
+			SUM(upload_bytes),
+			SUM(download_bytes),
+			COUNT(*)
+		FROM traffic_logs` + whereSQL + `
+		GROUP BY bucket_start
+		ORDER BY bucket_start ASC`
+
+	bucketRows, err := s.readDB.QueryContext(ctx, bucketSQL, bucketArgs...)
+	if err != nil {
+		return nil, translateErr(err, false)
+	}
+	defer bucketRows.Close()
+
+	for bucketRows.Next() {
+		var (
+			item    domain.TrafficBucketSummary
+			startNs int64
+		)
+		if err := bucketRows.Scan(
+			&startNs,
+			&item.UploadBytes,
+			&item.DownloadBytes,
+			&item.ReportsCount,
+		); err != nil {
+			return nil, translateErr(err, false)
+		}
+		item.BucketStart = int64ToTime(startNs)
+		item.TotalBytes = item.UploadBytes + item.DownloadBytes
+		summary.ByBucket = append(summary.ByBucket, item)
+	}
+	if err := bucketRows.Err(); err != nil {
+		return nil, translateErr(err, false)
+	}
+
+	return summary, nil
+}
+
+func (s *Store) PruneTrafficLogs(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.writeDB.ExecContext(ctx, `DELETE FROM traffic_logs WHERE recorded_at < ?`, before.UTC().UnixNano())
+	if err != nil {
+		return 0, translateErr(err, false)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, translateErr(err, false)
+	}
+	return affected, nil
+}
+
 // --- Entitlements ---
 
 const grantSelectCols = `

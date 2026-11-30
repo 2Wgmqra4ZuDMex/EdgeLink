@@ -489,9 +489,22 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 	case "cert-deployments":
 		s.routeCertDeployments(w, r, segs[1:])
 	case "traffic":
-		if len(segs) == 2 && segs[1] == "logs" && r.Method == http.MethodGet {
-			s.handleListTrafficLogs(w, r)
+		if len(segs) == 2 && segs[1] == "summary" && r.Method == http.MethodGet {
+			s.handleTrafficSummary(w, r)
 			return
+		}
+		if len(segs) == 2 && segs[1] == "logs" {
+			switch r.Method {
+			case http.MethodGet:
+				s.handleListTrafficLogs(w, r)
+				return
+			case http.MethodDelete:
+				s.handlePruneTrafficLogs(w, r)
+				return
+			default:
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 		}
 		writeJSONError(w, http.StatusNotFound, "not found")
 	default:
@@ -2565,6 +2578,93 @@ func (s *Server) handleListTrafficLogs(w http.ResponseWriter, r *http.Request) {
 		logs = []domain.TrafficLog{}
 	}
 	writeJSON(w, http.StatusOK, logs)
+}
+
+func (s *Server) handleTrafficSummary(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	rangeParam := strings.ToLower(strings.TrimSpace(q.Get("range")))
+	if rangeParam == "" {
+		rangeParam = "24h"
+	}
+
+	now := time.Now().UTC()
+	var (
+		since         *time.Time
+		defaultBucket string
+	)
+	switch rangeParam {
+	case "24h":
+		t := now.Add(-24 * time.Hour)
+		since = &t
+		defaultBucket = "hour"
+	case "7d":
+		t := now.Add(-7 * 24 * time.Hour)
+		since = &t
+		defaultBucket = "day"
+	case "30d":
+		t := now.Add(-30 * 24 * time.Hour)
+		since = &t
+		defaultBucket = "day"
+	case "all":
+		since = nil
+		defaultBucket = "day"
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid range (expected 24h, 7d, 30d, or all)")
+		return
+	}
+
+	bucketParam := strings.ToLower(strings.TrimSpace(q.Get("bucket")))
+	if bucketParam == "" {
+		bucketParam = defaultBucket
+	}
+	var bucketSeconds int64
+	switch bucketParam {
+	case "hour":
+		bucketSeconds = 3600
+	case "day":
+		bucketSeconds = 86400
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid bucket (expected hour or day)")
+		return
+	}
+
+	summary, err := s.store.SummarizeTraffic(r.Context(), domain.TrafficSummaryQuery{
+		UserID:        strings.TrimSpace(q.Get("user_id")),
+		MachineID:     strings.TrimSpace(q.Get("machine_id")),
+		Since:         since,
+		BucketSeconds: bucketSeconds,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handlePruneTrafficLogs(w http.ResponseWriter, r *http.Request) {
+	beforeDays := 30
+	if rawDays := strings.TrimSpace(r.URL.Query().Get("before_days")); rawDays != "" {
+		v, err := strconv.Atoi(rawDays)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid before_days")
+			return
+		}
+		beforeDays = v
+	}
+
+	var cutoff time.Time
+	if beforeDays == 0 {
+		cutoff = time.Now().UTC().Add(time.Second)
+	} else {
+		cutoff = time.Now().UTC().AddDate(0, 0, -beforeDays)
+	}
+
+	deleted, err := s.store.PruneTrafficLogs(r.Context(), cutoff)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }
 
 // ============================================================================

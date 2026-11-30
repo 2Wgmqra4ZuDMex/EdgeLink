@@ -426,6 +426,46 @@ type TrafficLog struct {
 	RecordedAt    time.Time `json:"recorded_at"`
 }
 
+// TrafficSummaryQuery filters aggregated traffic summaries.
+type TrafficSummaryQuery struct {
+	UserID        string
+	MachineID     string
+	Since         *time.Time
+	BucketSeconds int64
+}
+
+// TrafficNodeSummary aggregates traffic per (user, machine, node, rate).
+type TrafficNodeSummary struct {
+	UserID         string    `json:"user_id"`
+	MachineID      string    `json:"machine_id"`
+	NodeID         *string   `json:"node_id,omitempty"`
+	RateApplied    float64   `json:"rate_applied"`
+	UploadBytes    int64     `json:"upload_bytes"`
+	DownloadBytes  int64     `json:"download_bytes"`
+	TotalBytes     int64     `json:"total_bytes"`
+	ReportsCount   int64     `json:"reports_count"`
+	LastRecordedAt time.Time `json:"last_recorded_at"`
+}
+
+// TrafficBucketSummary aggregates traffic into fixed time buckets.
+type TrafficBucketSummary struct {
+	BucketStart   time.Time `json:"bucket_start"`
+	UploadBytes   int64     `json:"upload_bytes"`
+	DownloadBytes int64     `json:"download_bytes"`
+	TotalBytes    int64     `json:"total_bytes"`
+	ReportsCount  int64     `json:"reports_count"`
+}
+
+// TrafficSummary contains overall totals plus node/user and time-bucket breakdowns.
+type TrafficSummary struct {
+	UploadBytes   int64                  `json:"upload_bytes"`
+	DownloadBytes int64                  `json:"download_bytes"`
+	TotalBytes    int64                  `json:"total_bytes"`
+	ReportsCount  int64                  `json:"reports_count"`
+	ByNode        []TrafficNodeSummary   `json:"by_node"`
+	ByBucket      []TrafficBucketSummary `json:"by_bucket"`
+}
+
 // EntitlementGrant is an idempotent entitlement ledger record applied to a user.
 type EntitlementGrant struct {
 	ID         string          `json:"id"`

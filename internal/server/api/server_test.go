@@ -900,4 +900,59 @@ func TestAPIInputValidationAndErrorSanitization(t *testing.T) {
 	if strings.Contains(strings.ToLower(fkRec.Body.String()), "sqlite") || strings.Contains(fkRec.Body.String(), "787") || strings.Contains(fkRec.Body.String(), "1811") {
 		t.Fatalf("expected FK constraint error sanitized, got status=%d body=%s", fkRec.Code, fkRec.Body.String())
 	}
+
+	// Traffic summary and prune endpoints.
+	uRec := doReq(t, srv, http.MethodPost, ap+"/api/users", map[string]any{
+		"username":            "traffic-api-user",
+		"group_id":            grpResp.ID,
+		"traffic_limit_bytes": 100000,
+	}, hdr)
+	if uRec.Code != http.StatusCreated {
+		t.Fatalf("create user = %d: %s", uRec.Code, uRec.Body.String())
+	}
+	var uResp struct {
+		ID   string `json:"id"`
+		UUID string `json:"uuid"`
+	}
+	_ = json.Unmarshal(uRec.Body.Bytes(), &uResp)
+	_ = st.SetGroupNodes(context.Background(), grpResp.ID, []string{nodeResp.ID})
+	nowSec := time.Now().UTC().Unix()
+	if err := st.RecordTrafficBatch(context.Background(), m.ID, "api-sum-2", nowSec-60, nowSec-30, []domain.TrafficUsageRecord{
+		{UserUUID: uResp.UUID, InboundTag: inbResp.Tag, UpBytes: 200, DownBytes: 400},
+	}); err != nil {
+		t.Fatalf("RecordTrafficBatch 2: %v", err)
+	}
+	if err := st.RecordTrafficBatch(context.Background(), m.ID, "api-sum-3", nowSec-30, nowSec, []domain.TrafficUsageRecord{
+		{UserUUID: uResp.UUID, InboundTag: inbResp.Tag, UpBytes: 100, DownBytes: 100},
+	}); err != nil {
+		t.Fatalf("RecordTrafficBatch 3: %v", err)
+	}
+
+	badSumRec := doReq(t, srv, http.MethodGet, ap+"/api/traffic/summary?range=invalid", nil, hdr)
+	if badSumRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid range, got %d", badSumRec.Code)
+	}
+
+	sumRec := doReq(t, srv, http.MethodGet, ap+"/api/traffic/summary?range=24h&user_id="+uResp.ID, nil, hdr)
+	if sumRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/traffic/summary = %d: %s", sumRec.Code, sumRec.Body.String())
+	}
+	var sumResp domain.TrafficSummary
+	_ = json.Unmarshal(sumRec.Body.Bytes(), &sumResp)
+	// Rate=1.5 => (300*1.5=450) up, (500*1.5=750) down, total=1200, reports_count=2
+	if sumResp.TotalBytes != 1200 || sumResp.ReportsCount != 2 || len(sumResp.ByNode) != 1 || len(sumResp.ByBucket) != 1 {
+		t.Fatalf("unexpected summary response: %+v", sumResp)
+	}
+
+	pruneRec := doReq(t, srv, http.MethodDelete, ap+"/api/traffic/logs?before_days=0", nil, hdr)
+	if pruneRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/traffic/logs = %d: %s", pruneRec.Code, pruneRec.Body.String())
+	}
+	if !strings.Contains(pruneRec.Body.String(), `"deleted":2`) {
+		t.Fatalf("expected deleted=2, got %s", pruneRec.Body.String())
+	}
+	uAfter, _ := st.GetUser(context.Background(), uResp.ID)
+	if uAfter.TrafficUsedUp+uAfter.TrafficUsedDown != 1200 {
+		t.Fatalf("user quota counters must stay 1200 after log prune, got %d", uAfter.TrafficUsedUp+uAfter.TrafficUsedDown)
+	}
 }

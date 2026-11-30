@@ -98,6 +98,8 @@ type Store interface {
 	// RecordTrafficBatch persists traffic deltas inside a single transaction, deduplicating by reportID.
 	RecordTrafficBatch(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []TrafficUsageRecord) error
 	ListTrafficLogs(ctx context.Context, userID string, limit int) ([]TrafficLog, error)
+	SummarizeTraffic(ctx context.Context, q TrafficSummaryQuery) (*TrafficSummary, error)
+	PruneTrafficLogs(ctx context.Context, before time.Time) (int64, error)
 
 	// Entitlements
 	// ApplyEntitlementGrantTx applies req idempotently keyed by (source_type, source_id).

@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -571,6 +572,7 @@ type agentHandle struct {
 	dnsManagedConf string
 	dnsMainConf    string
 	dnsLogPath     string
+	dnsApplyDone   *atomic.Int64
 	tunnelMgr      tunnel.Manager
 }
 
@@ -792,6 +794,17 @@ func linkOrCopyHelper(t *testing.T, srcExe, dstPath string) {
 	}
 }
 
+type trackingDNSManager struct {
+	dnsmgr.Manager
+	applyDone *atomic.Int64
+}
+
+func (m *trackingDNSManager) Apply(ctx context.Context, desired *protocol.DesiredDNS) (dnsmgr.ApplyOutcome, error) {
+	out, err := m.Manager.Apply(ctx, desired)
+	m.applyDone.Add(1)
+	return out, err
+}
+
 func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Context) error) *agentHandle {
 	e.t.Helper()
 
@@ -826,13 +839,17 @@ func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Con
 	linkOrCopyHelper(e.t, exe, filepath.Join(binDir, "unbound-control"+suffix))
 
 	autoInstall := false
-	dnsMgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
-		UnboundBin:      unboundBinPath,
-		MainConfigPath:  mainConf,
-		ManagedConfPath: managedConf,
-		AutoInstall:     &autoInstall,
-		ProbeFunc:       probeFn,
-	})
+	dnsApplyDone := &atomic.Int64{}
+	dnsMgr := &trackingDNSManager{
+		Manager: dnsmgr.NewUnboundHostManager(dnsmgr.Config{
+			UnboundBin:      unboundBinPath,
+			MainConfigPath:  mainConf,
+			ManagedConfPath: managedConf,
+			AutoInstall:     &autoInstall,
+			ProbeFunc:       probeFn,
+		}),
+		applyDone: dnsApplyDone,
+	}
 
 	drv := coredriver.NewProcessDriver(coredriver.Config{
 		BinaryPath:       exe,
@@ -895,6 +912,7 @@ func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Con
 		dnsManagedConf: managedConf,
 		dnsMainConf:    mainConf,
 		dnsLogPath:     filepath.Join(binDir, "unbound-calls.log"),
+		dnsApplyDone:   dnsApplyDone,
 	}
 }
 
@@ -2224,6 +2242,7 @@ func TestE2E_DNSApplyRollbackAndReloadControl(t *testing.T) {
 	}, "broken dns config reported in machines.last_error")
 
 	// Add a second inbound while DNS is broken to prove sing-box apply is aborted by DNS rollback.
+	appliesBefore := agent.dnsApplyDone.Load()
 	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
 		"machine_id":  machResp.ID,
 		"tag":         "trojan-blocked-by-dns",
@@ -2234,6 +2253,9 @@ func TestE2E_DNSApplyRollbackAndReloadControl(t *testing.T) {
 	}, true, http.StatusCreated, nil)
 
 	waitUntil(t, 20*time.Second, func() bool {
+		if agent.dnsApplyDone.Load() <= appliesBefore {
+			return false
+		}
 		var m domain.Machine
 		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
 		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {

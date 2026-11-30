@@ -329,6 +329,8 @@ func (e *Executor) HandleOpen(ctx context.Context, payload protocol.OpsSessionOp
 		cancel:     sessCancel,
 	}
 
+	ttlDur := e.ttlDuration(payload.TTLSec)
+
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -340,18 +342,15 @@ func (e *Executor) HandleOpen(ctx context.Context, payload protocol.OpsSessionOp
 		e.cleanupUnregisteredSession(sess)
 		return
 	}
-	e.sessions[sessionID] = sess
-	e.wg.Add(2)
-	e.mu.Unlock()
-
 	sess.stopAfter = context.AfterFunc(sessCtx, func() {
 		e.closeSession(sessionID, "context_cancelled", false)
 	})
-
-	ttlDur := e.ttlDuration(payload.TTLSec)
 	sess.timer = time.AfterFunc(ttlDur, func() {
 		e.closeSession(sessionID, "ttl_expired", true)
 	})
+	e.sessions[sessionID] = sess
+	e.wg.Add(2)
+	e.mu.Unlock()
 
 	switch mode {
 	case domain.OpsSessionModeReverseSSHTCP:

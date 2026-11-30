@@ -1,0 +1,1174 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math/big"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+
+	"edgelink/internal/agent/firewall"
+	"edgelink/internal/domain"
+	"edgelink/internal/pkg/protocol"
+)
+
+const (
+	defaultAgentVersion      = "edgelink-agent/0.1.0"
+	defaultHeartbeatInterval = 15 * time.Second
+	defaultTrafficInterval   = 30 * time.Second
+	defaultMaxPendingReports = 1024
+	defaultReconnectMin      = 1 * time.Second
+	defaultReconnectMax      = 30 * time.Second
+	authWelcomeTimeout       = 15 * time.Second
+)
+
+// LocalState represents the agent's persisted offline autonomy state in state.json.
+type LocalState struct {
+	MachineID      string                          `json:"machine_id"`
+	AppliedVersion int64                           `json:"applied_version"`
+	SingboxSHA256  string                          `json:"singbox_sha256"`
+	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
+	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
+	SingboxConfig  json.RawMessage                 `json:"singbox_config,omitempty"`
+	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
+}
+
+// Config configures an edge agent Client.
+type Config struct {
+	ServerURL          string
+	MachineToken       string
+	StatePath          string
+	DataDir            string
+	AgentVersion       string
+	Hostname           string
+	HeartbeatInterval  time.Duration // > 0 overrides auth.welcome.heartbeat_interval_sec
+	TrafficInterval    time.Duration
+	MaxPendingReports  int
+	ReconnectMin       time.Duration
+	ReconnectMax       time.Duration
+	Dialer             *websocket.Dialer
+	TLSConfig          *tls.Config
+	Firewall           firewall.PortHopManager
+	TelemetryCollector func(context.Context) protocol.HeartbeatTelemetryPayload
+	Logger             *log.Logger
+}
+
+type versionProvider interface {
+	Version(context.Context) string
+}
+
+// Client manages the edge agent's state.json autonomy, WebSocket lifecycle,
+// desired-state reconciliation, telemetry, and buffered traffic reporting.
+type Client struct {
+	cfg           Config
+	wsURL         string
+	stateDir      string
+	statePath     string
+	driver        domain.CoreDriver
+	firewall      firewall.PortHopManager
+	logger        *log.Logger
+	startedAt     time.Time
+	explicitHB    bool
+	dialer        *websocket.Dialer
+	telemetryFunc func(context.Context) protocol.HeartbeatTelemetryPayload
+
+	stateMu  sync.Mutex
+	state    LocalState
+	inFlight map[string]struct{}
+
+	connMu     sync.Mutex
+	activeConn *websocket.Conn
+	sendCh     chan []byte
+
+	lifecycleMu sync.Mutex
+	runCancel   context.CancelFunc
+	runDone     chan struct{}
+	closed      bool
+}
+
+// ResolveStatePaths normalizes StatePath and StateDir into concrete (dir, file) paths.
+// If statePath is dir-like (existing directory, trailing slash, or lacks .json extension),
+// stateFile resolves to filepath.Join(statePath, "state.json").
+func ResolveStatePaths(statePath, stateDir string) (dir string, file string) {
+	sp := strings.TrimSpace(statePath)
+	sd := strings.TrimSpace(stateDir)
+
+	if sp != "" {
+		hasTrailingSep := strings.HasSuffix(sp, "/") || strings.HasSuffix(sp, `\`)
+		info, err := os.Stat(sp)
+		isExistingDir := err == nil && info.IsDir()
+		hasJSONExt := strings.EqualFold(filepath.Ext(sp), ".json")
+		if hasTrailingSep || isExistingDir || !hasJSONExt {
+			dir = filepath.Clean(sp)
+			file = filepath.Join(dir, "state.json")
+			return dir, file
+		}
+		file = filepath.Clean(sp)
+		if sd != "" {
+			dir = filepath.Clean(sd)
+		} else {
+			dir = filepath.Dir(file)
+		}
+		return dir, file
+	}
+
+	if sd != "" {
+		dir = filepath.Clean(sd)
+		file = filepath.Join(dir, "state.json")
+		return dir, file
+	}
+
+	dir = filepath.Join(".", "data", "agent")
+	file = filepath.Join(dir, "state.json")
+	return dir, file
+}
+
+// NormalizeWSURL converts http(s):// URLs to ws(s):// and appends /agent/ws only if missing.
+func NormalizeWSURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: server url must not be empty", domain.ErrInvalidInput)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: parse server url: %v", domain.ErrInvalidInput, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return "", fmt.Errorf("%w: unsupported server url scheme %q", domain.ErrInvalidInput, u.Scheme)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("%w: server url missing host", domain.ErrInvalidInput)
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(p, "/agent/ws") {
+		p += "/agent/ws"
+	}
+	u.Path = p
+	return u.String(), nil
+}
+
+// NewClient constructs a Client bound to driver.
+func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
+	if driver == nil {
+		return nil, fmt.Errorf("%w: core driver must not be nil", domain.ErrInvalidInput)
+	}
+	wsURL, err := NormalizeWSURL(cfg.ServerURL)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.MachineToken) == "" {
+		return nil, fmt.Errorf("%w: machine token must not be empty", domain.ErrInvalidInput)
+	}
+
+	stateDir, statePath := ResolveStatePaths(cfg.StatePath, cfg.DataDir)
+	explicitHB := cfg.HeartbeatInterval > 0
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = defaultHeartbeatInterval
+	}
+	if cfg.TrafficInterval <= 0 {
+		cfg.TrafficInterval = defaultTrafficInterval
+	}
+	if cfg.MaxPendingReports <= 0 {
+		cfg.MaxPendingReports = defaultMaxPendingReports
+	}
+	if cfg.ReconnectMin <= 0 {
+		cfg.ReconnectMin = defaultReconnectMin
+	}
+	if cfg.ReconnectMax <= 0 {
+		cfg.ReconnectMax = defaultReconnectMax
+	}
+	if cfg.ReconnectMax < cfg.ReconnectMin {
+		cfg.ReconnectMax = cfg.ReconnectMin
+	}
+	if strings.TrimSpace(cfg.AgentVersion) == "" {
+		cfg.AgentVersion = defaultAgentVersion
+	}
+	if strings.TrimSpace(cfg.Hostname) == "" {
+		if h, herr := os.Hostname(); herr == nil && h != "" {
+			cfg.Hostname = h
+		} else {
+			cfg.Hostname = "unknown"
+		}
+	}
+
+	dialer := cfg.Dialer
+	if dialer == nil {
+		d := *websocket.DefaultDialer
+		d.HandshakeTimeout = 10 * time.Second
+		if cfg.TLSConfig != nil {
+			d.TLSClientConfig = cfg.TLSConfig.Clone()
+		}
+		dialer = &d
+	} else if cfg.TLSConfig != nil {
+		cp := *dialer
+		cp.TLSClientConfig = cfg.TLSConfig.Clone()
+		dialer = &cp
+	}
+
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+
+	c := &Client{
+		cfg:        cfg,
+		wsURL:      wsURL,
+		stateDir:   stateDir,
+		statePath:  statePath,
+		driver:     driver,
+		firewall:   cfg.Firewall,
+		logger:     logger,
+		startedAt:  time.Now(),
+		explicitHB: explicitHB,
+		dialer:     dialer,
+		inFlight:   make(map[string]struct{}),
+	}
+	if cfg.TelemetryCollector != nil {
+		c.telemetryFunc = cfg.TelemetryCollector
+	} else {
+		c.telemetryFunc = c.defaultTelemetry
+	}
+	return c, nil
+}
+
+// StatePath returns the resolved filesystem path of state.json.
+func (c *Client) StatePath() string {
+	return c.statePath
+}
+
+// Run loads state.json for immediate offline autonomy, starts periodic traffic collection,
+// and maintains the outbound WebSocket session with exponential backoff until ctx is cancelled or Close is called.
+func (c *Client) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.lifecycleMu.Lock()
+	if c.closed {
+		c.lifecycleMu.Unlock()
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	c.runCancel = cancel
+	c.runDone = runDone
+	c.lifecycleMu.Unlock()
+
+	defer func() {
+		cancel()
+		close(runDone)
+	}()
+
+	// 1. Offline autonomy first: load state.json and apply last known-good sing-box config
+	// BEFORE attempting any network dial to the center node.
+	if err := c.loadState(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Corrupt or unreadable state.json should not brick startup; log and continue with empty state.
+		c.logf("client: load state %s failed (continuing with empty state): %v", c.statePath, err)
+	}
+	c.applyPersistedConfigOnStartup(runCtx)
+
+	// 2. Start independent traffic drain loop (persists batches offline too).
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		c.trafficLoop(runCtx)
+	}()
+	defer bgWG.Wait()
+
+	// 3. Reconnect loop with exponential backoff + jitter.
+	backoff := c.cfg.ReconnectMin
+	for {
+		if runCtx.Err() != nil {
+			return nil
+		}
+
+		authed, err := c.runSession(runCtx)
+		if runCtx.Err() != nil {
+			return nil
+		}
+		if authed {
+			backoff = c.cfg.ReconnectMin
+		} else if err != nil {
+			backoff = nextBackoff(backoff, c.cfg.ReconnectMax)
+		}
+
+		wait := addJitter(backoff)
+		timer := time.NewTimer(wait)
+		select {
+		case <-runCtx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+}
+
+// Close cancels the active Run loop and closes any active WebSocket connection cleanly.
+// Note: Close does not stop CoreDriver so callers control sing-box shutdown explicitly.
+func (c *Client) Close() error {
+	c.lifecycleMu.Lock()
+	c.closed = true
+	cancel := c.runCancel
+	done := c.runDone
+	c.lifecycleMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	c.connMu.Lock()
+	conn := c.activeConn
+	c.connMu.Unlock()
+	if conn != nil {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "agent shutdown"), time.Now().Add(time.Second))
+		_ = conn.Close()
+	}
+
+	if done != nil {
+		<-done
+	}
+	return nil
+}
+
+func (c *Client) logf(format string, args ...any) {
+	if c.logger != nil {
+		c.logger.Printf(format, args...)
+	}
+}
+
+func (c *Client) applyPersistedConfigOnStartup(ctx context.Context) {
+	c.stateMu.Lock()
+	cfgCopy := append([]byte(nil), c.state.SingboxConfig...)
+	sha := c.state.SingboxSHA256
+	appliedVer := c.state.AppliedVersion
+	portHops := append([]protocol.DesiredPortHop(nil), c.state.PortHops...)
+	c.stateMu.Unlock()
+
+	if c.firewall != nil && len(portHops) > 0 {
+		if err := c.firewall.Reconcile(ctx, portHops); err != nil {
+			c.logf("client: startup port-hopping firewall reconcile warning: %v", err)
+		}
+	}
+
+	if len(cfgCopy) == 0 {
+		return
+	}
+	if err := c.driver.ApplyConfig(ctx, cfgCopy, sha); err != nil {
+		c.logf("client: startup apply persisted config failed (applied_version=%d sha=%s): %v", appliedVer, sha, err)
+		c.stateMu.Lock()
+		c.state.AppliedVersion = 0
+		c.state.SingboxSHA256 = ""
+		c.stateMu.Unlock()
+	}
+}
+
+func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+c.cfg.MachineToken)
+	headers.Set("X-Machine-Token", c.cfg.MachineToken)
+
+	conn, _, err := c.dialer.DialContext(ctx, c.wsURL, headers)
+	if err != nil {
+		return false, err
+	}
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	stopConn := context.AfterFunc(sessCtx, func() {
+		_ = conn.Close()
+	})
+	defer func() {
+		sessCancel()
+		stopConn()
+		c.clearActiveConn(conn)
+		_ = conn.Close()
+	}()
+
+	// Send auth.hello.
+	sbVer := c.querySingboxVersion(sessCtx)
+	hello := protocol.AuthHelloPayload{
+		MachineToken:   c.cfg.MachineToken,
+		AgentVersion:   c.cfg.AgentVersion,
+		Hostname:       c.cfg.Hostname,
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+		SingboxVersion: sbVer,
+		AppliedVersion: c.getAppliedVersion(),
+	}
+	helloEnv, err := protocol.NewEnvelope(protocol.TypeAuthHello, c.getMachineID(), hello)
+	if err != nil {
+		return false, err
+	}
+	helloBytes, err := protocol.EncodeEnvelope(helloEnv)
+	if err != nil {
+		return false, err
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := conn.WriteMessage(websocket.TextMessage, helloBytes); err != nil {
+		return false, err
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	// Read auth.welcome.
+	_ = conn.SetReadDeadline(time.Now().Add(authWelcomeTimeout))
+	_, msgData, err := conn.ReadMessage()
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return false, err
+	}
+	welcomeEnv, err := protocol.DecodeEnvelope(msgData)
+	if err != nil {
+		return false, err
+	}
+	if welcomeEnv.Type != protocol.TypeAuthWelcome {
+		return false, fmt.Errorf("client: expected %s, got %s", protocol.TypeAuthWelcome, welcomeEnv.Type)
+	}
+	welcome, err := protocol.DecodePayload[protocol.AuthWelcomePayload](welcomeEnv)
+	if err != nil {
+		return false, err
+	}
+
+	c.stateMu.Lock()
+	changed := c.state.MachineID != welcome.MachineID
+	c.state.MachineID = welcome.MachineID
+	c.inFlight = make(map[string]struct{})
+	if changed {
+		_ = c.persistStateLocked()
+	}
+	c.stateMu.Unlock()
+
+	hbInterval := c.cfg.HeartbeatInterval
+	if !c.explicitHB && welcome.HeartbeatIntervalSec > 0 {
+		hbInterval = time.Duration(welcome.HeartbeatIntervalSec) * time.Second
+	}
+
+	sendCh := make(chan []byte, 128)
+	c.setActiveConn(conn, sendCh)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.writerLoop(sessCtx, conn, sendCh, sessCancel)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.heartbeatLoop(sessCtx, hbInterval)
+	}()
+
+	// Flush any buffered un-acked traffic batches immediately upon reconnect.
+	c.flushPendingTraffic()
+
+	// Reader loop on main session goroutine.
+	readErr := c.readerLoop(sessCtx, conn)
+	sessCancel()
+	wg.Wait()
+	return true, readErr
+}
+
+func (c *Client) setActiveConn(conn *websocket.Conn, sendCh chan []byte) {
+	c.connMu.Lock()
+	c.activeConn = conn
+	c.sendCh = sendCh
+	c.connMu.Unlock()
+}
+
+func (c *Client) clearActiveConn(conn *websocket.Conn) {
+	c.connMu.Lock()
+	if c.activeConn == conn {
+		c.activeConn = nil
+		c.sendCh = nil
+	}
+	c.connMu.Unlock()
+}
+
+func (c *Client) enqueueEnvelope(msgType string, payload any) bool {
+	env, err := protocol.NewEnvelope(msgType, c.getMachineID(), payload)
+	if err != nil {
+		return false
+	}
+	data, err := protocol.EncodeEnvelope(env)
+	if err != nil {
+		return false
+	}
+
+	c.connMu.Lock()
+	ch := c.sendCh
+	c.connMu.Unlock()
+	if ch == nil {
+		return false
+	}
+
+	select {
+	case ch <- data:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) writerLoop(ctx context.Context, conn *websocket.Conn, sendCh <-chan []byte, cancel context.CancelFunc) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case data := <-sendCh:
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			err := conn.WriteMessage(websocket.TextMessage, data)
+			_ = conn.SetWriteDeadline(time.Time{})
+			if err != nil {
+				cancel()
+				_ = conn.Close()
+				return
+			}
+		}
+	}
+}
+
+func (c *Client) readerLoop(ctx context.Context, conn *websocket.Conn) error {
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		env, err := protocol.DecodeEnvelope(data)
+		if err != nil {
+			continue
+		}
+		switch env.Type {
+		case protocol.TypeSyncDesiredState:
+			payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
+			if err != nil {
+				continue
+			}
+			c.handleDesiredState(ctx, payload)
+		case protocol.TypeTrafficAck:
+			ack, err := protocol.DecodePayload[protocol.TrafficAckPayload](env)
+			if err != nil {
+				continue
+			}
+			c.handleTrafficAck(ack)
+		case protocol.TypeControlAction:
+			act, err := protocol.DecodePayload[protocol.ControlActionPayload](env)
+			if err != nil {
+				continue
+			}
+			c.handleControlAction(ctx, act)
+		case protocol.TypeOpsSessionOpen, protocol.TypeOpsSessionClose:
+			// Phase 1 forward-compatibility: acknowledge/accept cleanly without dropping WS.
+		default:
+			// Ignore unexpected message types without tearing down the session.
+		}
+	}
+}
+
+func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration) {
+	c.enqueueEnvelope(protocol.TypeHeartbeatTelemetry, c.telemetryFunc(ctx))
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.enqueueEnvelope(protocol.TypeHeartbeatTelemetry, c.telemetryFunc(ctx))
+		}
+	}
+}
+
+func (c *Client) defaultTelemetry(ctx context.Context) protocol.HeartbeatTelemetryPayload {
+	st, err := c.driver.Status(ctx)
+	return protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      int64(time.Since(c.startedAt).Seconds()),
+		SingboxAlive:   err == nil && st.Running,
+		AppliedVersion: c.getAppliedVersion(),
+	}
+}
+
+func (c *Client) trafficLoop(ctx context.Context) {
+	windowStart := time.Now().Unix()
+	ticker := time.NewTicker(c.cfg.TrafficInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			windowEnd := now.Unix()
+			if windowEnd < windowStart {
+				windowEnd = windowStart
+			}
+
+			records, err := c.driver.Stats(ctx)
+			if err == nil && len(records) > 0 {
+				payloadRecords := make([]protocol.TrafficRecordPayload, 0, len(records))
+				for _, r := range records {
+					if r.UpBytes <= 0 && r.DownBytes <= 0 {
+						continue
+					}
+					payloadRecords = append(payloadRecords, protocol.TrafficRecordPayload{
+						UserUUID:   r.UserUUID,
+						InboundTag: r.InboundTag,
+						UpBytes:    r.UpBytes,
+						DownBytes:  r.DownBytes,
+					})
+				}
+				if len(payloadRecords) > 0 {
+					report := protocol.TrafficReportPayload{
+						ReportID:    uuid.NewString(),
+						WindowStart: windowStart,
+						WindowEnd:   windowEnd,
+						Records:     payloadRecords,
+					}
+					c.appendPendingTraffic(report)
+				}
+			}
+			c.flushPendingTraffic()
+			windowStart = windowEnd
+		}
+	}
+}
+
+func (c *Client) appendPendingTraffic(report protocol.TrafficReportPayload) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	c.state.PendingTraffic = append(c.state.PendingTraffic, report)
+	if len(c.state.PendingTraffic) > c.cfg.MaxPendingReports {
+		excess := len(c.state.PendingTraffic) - c.cfg.MaxPendingReports
+		for i := 0; i < excess; i++ {
+			delete(c.inFlight, c.state.PendingTraffic[i].ReportID)
+		}
+		c.state.PendingTraffic = append([]protocol.TrafficReportPayload(nil), c.state.PendingTraffic[excess:]...)
+	}
+	_ = c.persistStateLocked()
+}
+
+func (c *Client) flushPendingTraffic() {
+	c.connMu.Lock()
+	connected := c.sendCh != nil
+	c.connMu.Unlock()
+	if !connected {
+		return
+	}
+
+	c.stateMu.Lock()
+	toSend := make([]protocol.TrafficReportPayload, 0, len(c.state.PendingTraffic))
+	for _, rep := range c.state.PendingTraffic {
+		if _, sent := c.inFlight[rep.ReportID]; sent {
+			continue
+		}
+		c.inFlight[rep.ReportID] = struct{}{}
+		toSend = append(toSend, rep)
+	}
+	c.stateMu.Unlock()
+
+	for _, rep := range toSend {
+		if !c.enqueueEnvelope(protocol.TypeTrafficReport, rep) {
+			c.stateMu.Lock()
+			delete(c.inFlight, rep.ReportID)
+			c.stateMu.Unlock()
+		}
+	}
+}
+
+func (c *Client) handleTrafficAck(ack protocol.TrafficAckPayload) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	delete(c.inFlight, ack.ReportID)
+	if !ack.Accepted {
+		return
+	}
+
+	filtered := c.state.PendingTraffic[:0]
+	removed := false
+	for _, rep := range c.state.PendingTraffic {
+		if rep.ReportID == ack.ReportID {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, rep)
+	}
+	c.state.PendingTraffic = filtered
+	if removed {
+		_ = c.persistStateLocked()
+	}
+}
+
+func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDesiredStatePayload) {
+	curApplied := c.getAppliedVersion()
+	if payload.DesiredVersion > 0 && curApplied > 0 && payload.DesiredVersion < curApplied {
+		return
+	}
+
+	steps := make(map[string]protocol.ApplyStepResult)
+
+	certsSHA := hashDesiredCerts(payload.Certs)
+	c.stateMu.Lock()
+	curCertsSHA := c.state.CertsSHA256
+	c.stateMu.Unlock()
+	certsChanged := len(payload.Certs) > 0 && certsSHA != curCertsSHA
+
+	if len(payload.Certs) > 0 {
+		certStart := time.Now()
+		if err := deployCerts(payload.Certs); err != nil {
+			steps["certs"] = protocol.ApplyStepResult{
+				Status:     "failed",
+				DurationMS: time.Since(certStart).Milliseconds(),
+				Error:      err.Error(),
+			}
+			c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+				DesiredVersion: payload.DesiredVersion,
+				AppliedVersion: c.getAppliedVersion(),
+				Status:         "rolled_back",
+				Steps:          steps,
+				ErrorMessage:   err.Error(),
+			})
+			return
+		}
+		steps["certs"] = protocol.ApplyStepResult{
+			Status:     "ok",
+			DurationMS: time.Since(certStart).Milliseconds(),
+		}
+	}
+
+	if c.firewall != nil {
+		fwStart := time.Now()
+		if err := c.firewall.Reconcile(ctx, payload.PortHops); err != nil {
+			steps["firewall"] = protocol.ApplyStepResult{
+				Status:     "warning",
+				DurationMS: time.Since(fwStart).Milliseconds(),
+				Error:      err.Error(),
+			}
+			c.logf("client: port-hopping firewall reconcile warning: %v", err)
+		} else {
+			steps["firewall"] = protocol.ApplyStepResult{
+				Status:     "ok",
+				DurationMS: time.Since(fwStart).Milliseconds(),
+			}
+		}
+	}
+
+	if payload.Singbox == nil {
+		c.stateMu.Lock()
+		c.state.AppliedVersion = payload.DesiredVersion
+		if certsSHA != "" {
+			c.state.CertsSHA256 = certsSHA
+		}
+		c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
+		_ = c.persistStateLocked()
+		c.stateMu.Unlock()
+
+		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+			DesiredVersion: payload.DesiredVersion,
+			AppliedVersion: payload.DesiredVersion,
+			Status:         "applied",
+			Steps:          steps,
+		})
+		return
+	}
+
+	desiredSHA := strings.ToLower(strings.TrimSpace(payload.Singbox.SHA256))
+	if desiredSHA == "" && len(payload.Singbox.ConfigJSON) > 0 {
+		sum := sha256.Sum256(payload.Singbox.ConfigJSON)
+		desiredSHA = hex.EncodeToString(sum[:])
+	}
+
+	st, stErr := c.driver.Status(ctx)
+	c.stateMu.Lock()
+	curSHA := c.state.SingboxSHA256
+	c.stateMu.Unlock()
+
+	if desiredSHA != "" && desiredSHA == curSHA && stErr == nil && st.Running {
+		if certsChanged {
+			reloadStart := time.Now()
+			if err := c.driver.Reload(ctx); err != nil {
+				steps["singbox"] = protocol.ApplyStepResult{
+					Status:     "failed",
+					DurationMS: time.Since(reloadStart).Milliseconds(),
+					Error:      err.Error(),
+				}
+				c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+					DesiredVersion: payload.DesiredVersion,
+					AppliedVersion: c.getAppliedVersion(),
+					Status:         "rolled_back",
+					Steps:          steps,
+					ErrorMessage:   err.Error(),
+				})
+				return
+			}
+			steps["singbox"] = protocol.ApplyStepResult{
+				Status:     "reloaded",
+				DurationMS: time.Since(reloadStart).Milliseconds(),
+			}
+		} else {
+			steps["singbox"] = protocol.ApplyStepResult{
+				Status:     "skipped",
+				DurationMS: 0,
+			}
+		}
+
+		c.stateMu.Lock()
+		c.state.AppliedVersion = payload.DesiredVersion
+		if certsSHA != "" {
+			c.state.CertsSHA256 = certsSHA
+		}
+		c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
+		_ = c.persistStateLocked()
+		c.stateMu.Unlock()
+
+		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+			DesiredVersion: payload.DesiredVersion,
+			AppliedVersion: payload.DesiredVersion,
+			Status:         "applied",
+			Steps:          steps,
+		})
+		return
+	}
+
+	applyStart := time.Now()
+	err := c.driver.ApplyConfig(ctx, payload.Singbox.ConfigJSON, desiredSHA)
+	dur := time.Since(applyStart).Milliseconds()
+	if err != nil {
+		// Rollback: keep previous AppliedVersion, SingboxSHA256, SingboxConfig, and state.json intact.
+		steps["singbox"] = protocol.ApplyStepResult{
+			Status:     "failed",
+			DurationMS: dur,
+			Error:      err.Error(),
+		}
+		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+			DesiredVersion: payload.DesiredVersion,
+			AppliedVersion: c.getAppliedVersion(),
+			Status:         "rolled_back",
+			Steps:          steps,
+			ErrorMessage:   err.Error(),
+		})
+		return
+	}
+
+	c.stateMu.Lock()
+	c.state.AppliedVersion = payload.DesiredVersion
+	c.state.SingboxSHA256 = desiredSHA
+	if certsSHA != "" {
+		c.state.CertsSHA256 = certsSHA
+	} else if len(payload.Certs) == 0 {
+		c.state.CertsSHA256 = ""
+	}
+	c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
+	c.state.SingboxConfig = append(json.RawMessage(nil), payload.Singbox.ConfigJSON...)
+	persistErr := c.persistStateLocked()
+	c.stateMu.Unlock()
+
+	if persistErr != nil {
+		steps["singbox"] = protocol.ApplyStepResult{
+			Status:     "ok",
+			DurationMS: dur,
+			Error:      fmt.Sprintf("state persist warning: %v", persistErr),
+		}
+	} else {
+		steps["singbox"] = protocol.ApplyStepResult{
+			Status:     "ok",
+			DurationMS: dur,
+		}
+	}
+
+	c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+		DesiredVersion: payload.DesiredVersion,
+		AppliedVersion: payload.DesiredVersion,
+		Status:         "applied",
+		Steps:          steps,
+	})
+}
+
+func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlActionPayload) {
+	ack := protocol.ControlAckPayload{
+		RequestID: act.RequestID,
+		Action:    act.Action,
+	}
+
+	switch act.Action {
+	case "restart_singbox", "reload_singbox":
+		if err := c.driver.Reload(ctx); err != nil {
+			ack.Success = false
+			ack.Message = err.Error()
+		} else {
+			ack.Success = true
+			ack.Message = "reloaded"
+		}
+	case "check_status":
+		st, err := c.driver.Status(ctx)
+		if err != nil {
+			ack.Success = false
+			ack.Message = err.Error()
+		} else {
+			ack.Success = true
+			if b, merr := json.Marshal(st); merr == nil {
+				ack.Data = b
+			}
+		}
+	default:
+		ack.Success = false
+		ack.Message = fmt.Sprintf("unsupported control action %q", act.Action)
+	}
+
+	c.enqueueEnvelope(protocol.TypeControlAck, ack)
+}
+
+func (c *Client) querySingboxVersion(ctx context.Context) string {
+	if vp, ok := c.driver.(versionProvider); ok {
+		if v := vp.Version(ctx); v != "" {
+			return v
+		}
+	}
+	if st, err := c.driver.Status(ctx); err == nil {
+		return st.Version
+	}
+	return ""
+}
+
+func (c *Client) getMachineID() string {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.state.MachineID
+}
+
+func (c *Client) getAppliedVersion() int64 {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.state.AppliedVersion
+}
+
+func (c *Client) loadState() error {
+	data, err := os.ReadFile(c.statePath)
+	if err != nil {
+		return err
+	}
+	var loaded LocalState
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return fmt.Errorf("client: parse state.json: %w", err)
+	}
+	if wantSHA := strings.ToLower(strings.TrimSpace(loaded.SingboxSHA256)); wantSHA != "" && len(loaded.SingboxConfig) > 0 {
+		rawSum := sha256.Sum256(loaded.SingboxConfig)
+		if hex.EncodeToString(rawSum[:]) != wantSHA {
+			var compact bytes.Buffer
+			if json.Compact(&compact, loaded.SingboxConfig) == nil {
+				compactSum := sha256.Sum256(compact.Bytes())
+				if hex.EncodeToString(compactSum[:]) == wantSHA {
+					loaded.SingboxConfig = compact.Bytes()
+				}
+			}
+		}
+	}
+	c.stateMu.Lock()
+	c.state = loaded
+	c.stateMu.Unlock()
+	return nil
+}
+
+type localStateEnvelope struct {
+	MachineID      string                          `json:"machine_id"`
+	AppliedVersion int64                           `json:"applied_version"`
+	SingboxSHA256  string                          `json:"singbox_sha256"`
+	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
+	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
+	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
+}
+
+func (c *Client) persistStateLocked() error {
+	env := localStateEnvelope{
+		MachineID:      c.state.MachineID,
+		AppliedVersion: c.state.AppliedVersion,
+		SingboxSHA256:  c.state.SingboxSHA256,
+		CertsSHA256:    c.state.CertsSHA256,
+		PortHops:       c.state.PortHops,
+		PendingTraffic: c.state.PendingTraffic,
+	}
+	data, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return fmt.Errorf("client: marshal state.json: %w", err)
+	}
+
+	if rawCfg := bytes.TrimSpace(c.state.SingboxConfig); len(rawCfg) > 0 {
+		if !json.Valid(rawCfg) {
+			return fmt.Errorf("client: marshal state.json: singbox_config is not valid json")
+		}
+		// Splice raw SingboxConfig bytes directly before the closing brace so json.MarshalIndent
+		// never re-indents or escapes singbox_config and alters its SHA-256 digest.
+		if bytes.HasSuffix(data, []byte("\n}")) {
+			prefix := data[:len(data)-2]
+			var buf bytes.Buffer
+			buf.Grow(len(prefix) + len(rawCfg) + 32)
+			buf.Write(prefix)
+			buf.WriteString(",\n  \"singbox_config\": ")
+			buf.Write(rawCfg)
+			buf.WriteString("\n}")
+			data = buf.Bytes()
+		} else if bytes.Equal(data, []byte("{}")) {
+			var buf bytes.Buffer
+			buf.Grow(len(rawCfg) + 32)
+			buf.WriteString("{\n  \"singbox_config\": ")
+			buf.Write(rawCfg)
+			buf.WriteString("\n}")
+			data = buf.Bytes()
+		} else {
+			return fmt.Errorf("client: unexpected envelope format")
+		}
+	}
+
+	data = append(data, '\n')
+	return writeAtomicFile(c.statePath, data, 0o600, 0o700)
+}
+
+func hashDesiredCerts(certs []protocol.DesiredCert) string {
+	if len(certs) == 0 {
+		return ""
+	}
+	ordered := make([]protocol.DesiredCert, len(certs))
+	copy(ordered, certs)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].ID != ordered[j].ID {
+			return ordered[i].ID < ordered[j].ID
+		}
+		return ordered[i].PathCert < ordered[j].PathCert
+	})
+	h := sha256.New()
+	for _, cert := range ordered {
+		h.Write([]byte(cert.ID))
+		h.Write([]byte{0})
+		h.Write([]byte(cert.PathCert))
+		h.Write([]byte{0})
+		h.Write([]byte(cert.PathKey))
+		h.Write([]byte{0})
+		h.Write([]byte(cert.CertPEM))
+		h.Write([]byte{0})
+		h.Write([]byte(cert.KeyPEM))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func deployCerts(certs []protocol.DesiredCert) error {
+	for _, cert := range certs {
+		if cert.PathCert != "" && cert.CertPEM != "" {
+			if err := writeAtomicFile(cert.PathCert, []byte(cert.CertPEM), 0o644, 0o755); err != nil {
+				return fmt.Errorf("write cert %s: %w", cert.PathCert, err)
+			}
+		}
+		if cert.PathKey != "" && cert.KeyPEM != "" {
+			if err := writeAtomicFile(cert.PathKey, []byte(cert.KeyPEM), 0o600, 0o700); err != nil {
+				return fmt.Errorf("write key %s: %w", cert.PathKey, err)
+			}
+		}
+	}
+	return nil
+}
+
+func writeAtomicFile(targetPath string, data []byte, filePerm, dirPerm os.FileMode) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".edgelink-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(filePerm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := renameAtomic(tmpName, targetPath); err != nil {
+		return err
+	}
+	keep = true
+	return nil
+}
+
+func renameAtomic(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	for i := 0; i < 6; i++ {
+		time.Sleep(5 * time.Millisecond)
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+func nextBackoff(current, max time.Duration) time.Duration {
+	next := current * 2
+	if next > max {
+		return max
+	}
+	return next
+}
+
+func addJitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	// +/- 20% jitter using crypto/rand.
+	span := int64(d / 5)
+	if span <= 0 {
+		return d
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(span*2+1))
+	if err != nil {
+		return d
+	}
+	return d - time.Duration(span) + time.Duration(n.Int64())
+}

@@ -1,0 +1,36 @@
+FROM golang:1.26-bookworm AS builder
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/edgelink-agent ./cmd/edgelink-agent
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOBIN=/out go install -trimpath \
+    -tags "with_quic,with_wireguard,with_utls,with_acme,with_clash_api,with_v2ray_api,with_gvisor,badlinkname,tfogo_checklinkname0" \
+    -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.6 -checklinkname=0 -s -w -buildid=" \
+    github.com/sagernet/sing-box/cmd/sing-box@v1.14.6
+
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates openssl curl \
+    && mkdir -p /var/lib/edgelink-agent /etc/panel/certs \
+    && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -nodes -keyout /etc/panel/certs/default.key -out /etc/panel/certs/default.crt \
+        -days 3650 -subj "/CN=edgelink.local" >/dev/null 2>&1 \
+    && chmod 600 /etc/panel/certs/default.key \
+    && chmod 644 /etc/panel/certs/default.crt
+
+COPY --from=builder /out/edgelink-agent /usr/local/bin/edgelink-agent
+COPY --from=builder /out/sing-box /usr/local/bin/sing-box
+COPY deploy/docker-test/docker-entrypoint-agent.sh /usr/local/bin/docker-entrypoint-agent.sh
+
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint-agent.sh \
+    && chmod +x /usr/local/bin/docker-entrypoint-agent.sh \
+    && /usr/local/bin/sing-box version
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint-agent.sh"]

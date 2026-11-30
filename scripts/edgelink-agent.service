@@ -1,0 +1,22 @@
+[Unit]
+Description=EdgeLink Edge Node Agent Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/edgelink-agent/agent.env
+WorkingDirectory=/var/lib/edgelink-agent
+ExecStart=/usr/local/bin/edgelink-agent
+Restart=on-failure
+RestartSec=5s
+
+# A proxy edge node holds multiple file descriptors per connection.
+LimitNOFILE=1048576
+
+# Hardening options
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

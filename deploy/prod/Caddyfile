@@ -1,0 +1,7 @@
+{$PANEL_DOMAIN} {
+    encode gzip zstd
+    header -Server
+    reverse_proxy edgelink-server:8080 {
+        header_up X-Real-IP {remote_host}
+    }
+}

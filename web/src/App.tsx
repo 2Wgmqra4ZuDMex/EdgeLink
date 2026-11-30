@@ -1,0 +1,97 @@
+import { lazy, Suspense } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
+import { AppShell } from "@/components/layout/app-shell";
+import { Spinner } from "@/components/ui/spinner";
+import { useAuth } from "@/context/auth-context";
+
+const SetupPage = lazy(() =>
+  import("@/pages/setup-page").then((m) => ({ default: m.SetupPage })),
+);
+const LoginPage = lazy(() =>
+  import("@/pages/login-page").then((m) => ({ default: m.LoginPage })),
+);
+const OverviewPage = lazy(() =>
+  import("@/pages/overview-page").then((m) => ({ default: m.OverviewPage })),
+);
+const MachinesPage = lazy(() =>
+  import("@/pages/machines-page").then((m) => ({ default: m.MachinesPage })),
+);
+const CertificatesPage = lazy(() =>
+  import("@/pages/certificates-page").then((m) => ({ default: m.CertificatesPage })),
+);
+const InboundsPage = lazy(() =>
+  import("@/pages/inbounds-page").then((m) => ({ default: m.InboundsPage })),
+);
+const GroupsPage = lazy(() =>
+  import("@/pages/groups-page").then((m) => ({ default: m.GroupsPage })),
+);
+const UsersPage = lazy(() =>
+  import("@/pages/users-page").then((m) => ({ default: m.UsersPage })),
+);
+const TrafficLogsPage = lazy(() =>
+  import("@/pages/traffic-logs-page").then((m) => ({ default: m.TrafficLogsPage })),
+);
+
+function PageFallback() {
+  return (
+    <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground">
+      <Spinner />
+      <span>正在加载页面...</span>
+    </div>
+  );
+}
+
+export function App() {
+  const { state } = useAuth();
+
+  if (state.status === "loading") {
+    return (
+      <div className="flex min-h-screen items-center justify-center gap-2 text-sm text-muted-foreground">
+        <Spinner />
+        <span>正在连接 EdgeLink 控制平面...</span>
+      </div>
+    );
+  }
+
+  if (state.status === "setup") {
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <Routes>
+          <Route path="/setup" element={<SetupPage />} />
+          <Route path="*" element={<Navigate to="/setup" replace />} />
+        </Routes>
+      </Suspense>
+    );
+  }
+
+  if (state.status === "unauthenticated") {
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="*" element={<Navigate to="/login" replace />} />
+        </Routes>
+      </Suspense>
+    );
+  }
+
+  return (
+    <Suspense fallback={<PageFallback />}>
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route path="/" element={<OverviewPage />} />
+          <Route path="/machines" element={<MachinesPage />} />
+          <Route path="/certificates" element={<CertificatesPage />} />
+          <Route path="/inbounds" element={<InboundsPage />} />
+          <Route path="/nodes-groups" element={<Navigate to="/inbounds" replace />} />
+          <Route path="/users" element={<UsersPage />} />
+          <Route path="/groups" element={<GroupsPage />} />
+          <Route path="/traffic" element={<TrafficLogsPage />} />
+        </Route>
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </Suspense>
+  );
+}
+
+export default App;

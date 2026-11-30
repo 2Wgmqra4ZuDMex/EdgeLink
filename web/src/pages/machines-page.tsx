@@ -1,0 +1,403 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  ActivityIcon,
+  PencilIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  ServerIcon,
+  Trash2Icon,
+} from "lucide-react";
+import { toast } from "sonner";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { Separator } from "@/components/ui/separator";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { MachineFormDialog } from "@/components/machines/machine-form-dialog";
+import { MachineInstallDialog } from "@/components/machines/machine-install-dialog";
+import { ConfirmDialog } from "@/components/shared/confirm-dialog";
+import {
+  MachineStatusBadge,
+  SyncStateBadge,
+} from "@/components/shared/status-badge";
+import { api } from "@/lib/api-client";
+import {
+  formatBytes,
+  formatDateTime,
+  formatUptime,
+  safeJsonParse,
+} from "@/lib/format";
+import type {
+  CreateMachineResponse,
+  Machine,
+  MachineCapabilities,
+  MachineTelemetry,
+} from "@/types/api";
+
+export function MachinesPage() {
+  const [machines, setMachines] = useState<Machine[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<Machine | null>(null);
+  const [createdMachine, setCreatedMachine] = useState<CreateMachineResponse | null>(null);
+  const [inspecting, setInspecting] = useState<Machine | null>(null);
+  const [deleting, setDeleting] = useState<Machine | null>(null);
+  const [deletePending, setDeletePending] = useState(false);
+
+  const loadMachines = useCallback(async () => {
+    setLoading(true);
+    try {
+      const list = await api.machines.list();
+      setMachines(list);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "加载边缘节点失败");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMachines();
+  }, [loadMachines]);
+
+  const handleSync = async (machine: Machine) => {
+    setSyncingId(machine.id);
+    try {
+      const res = await api.machines.sync(machine.id);
+      toast.success(`已向 ${machine.name} 触发配置同步 (v${res.desired_version})`);
+      await loadMachines();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "触发同步失败");
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleting) {
+      return;
+    }
+    setDeletePending(true);
+    try {
+      await api.machines.delete(deleting.id);
+      toast.success(`边缘节点 ${deleting.name} 已删除`);
+      setDeleting(null);
+      await loadMachines();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除边缘节点失败");
+    } finally {
+      setDeletePending(false);
+    }
+  };
+
+  const caps = inspecting
+    ? safeJsonParse<MachineCapabilities>(inspecting.capabilities_json, {})
+    : {};
+  const telemetry = inspecting
+    ? safeJsonParse<MachineTelemetry>(inspecting.telemetry_json, {})
+    : {};
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-xl font-semibold tracking-tight">边缘服务器 (Machines)</h1>
+          <p className="text-sm text-muted-foreground">
+            管理接入中心节点的裸机/容器边缘服务器、443 共存策略、出口 DNS 及配置同步。
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => void loadMachines()}>
+            <RefreshCwIcon data-icon="inline-start" />
+            刷新
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              setEditing(null);
+              setFormOpen(true);
+            }}
+          >
+            <PlusIcon data-icon="inline-start" />
+            新增边缘节点
+          </Button>
+        </div>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>节点列表</CardTitle>
+          <CardDescription>共 {machines.length} 台边缘节点</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {loading ? (
+            <div className="flex flex-col gap-3">
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+            </div>
+          ) : machines.length === 0 ? (
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <ServerIcon />
+                </EmptyMedia>
+                <EmptyTitle>暂无边缘节点</EmptyTitle>
+                <EmptyDescription>
+                  新增边缘节点以获取一次性 Token 和裸机 systemd 安装命令。
+                </EmptyDescription>
+              </EmptyHeader>
+              <EmptyContent>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setEditing(null);
+                    setFormOpen(true);
+                  }}
+                >
+                  <PlusIcon data-icon="inline-start" />
+                  新增边缘节点
+                </Button>
+              </EmptyContent>
+            </Empty>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>名称</TableHead>
+                  <TableHead>区域 / IP</TableHead>
+                  <TableHead>拓扑与模式</TableHead>
+                  <TableHead>在线状态</TableHead>
+                  <TableHead>配置版本</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {machines.map((m) => (
+                  <TableRow key={m.id}>
+                    <TableCell>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="font-medium">{m.name}</span>
+                        <span className="font-mono text-xs text-muted-foreground">
+                          {m.id}
+                        </span>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-col gap-0.5">
+                        <span>{m.region || "—"}</span>
+                        <span className="font-mono text-xs text-muted-foreground">
+                          {m.public_ip || "NAT / 无公网 IP"}
+                        </span>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1">
+                        <Badge variant="outline">{m.network_mode}</Badge>
+                        <Badge variant="outline">{m.edge_443_mode}</Badge>
+                        <Badge variant="secondary">{m.dns_mode}</Badge>
+                        {m.ops_ssh_enabled ? (
+                          <Badge variant="secondary">SSH</Badge>
+                        ) : null}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-col gap-1">
+                        <MachineStatusBadge status={m.status} />
+                        <span className="text-xs text-muted-foreground">
+                          {formatDateTime(m.last_seen_at)}
+                        </span>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <SyncStateBadge
+                        desired={m.desired_version}
+                        applied={m.applied_version}
+                        lastError={m.last_error}
+                      />
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => setInspecting(m)}
+                        >
+                          <ActivityIcon data-icon="inline-start" />
+                          遥测
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          disabled={syncingId === m.id}
+                          onClick={() => void handleSync(m)}
+                        >
+                          {syncingId === m.id ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <RefreshCwIcon data-icon="inline-start" />
+                          )}
+                          同步
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`编辑 ${m.name}`}
+                          onClick={() => {
+                            setEditing(m);
+                            setFormOpen(true);
+                          }}
+                        >
+                          <PencilIcon />
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          size="icon-xs"
+                          aria-label={`删除 ${m.name}`}
+                          onClick={() => setDeleting(m)}
+                        >
+                          <Trash2Icon />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      <MachineFormDialog
+        open={formOpen}
+        onOpenChange={setFormOpen}
+        machine={editing}
+        onCreated={(created) => {
+          setCreatedMachine(created);
+          void loadMachines();
+        }}
+        onUpdated={() => {
+          void loadMachines();
+        }}
+      />
+
+      <MachineInstallDialog
+        created={createdMachine}
+        onClose={() => setCreatedMachine(null)}
+      />
+
+      <Sheet
+        open={inspecting !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setInspecting(null);
+          }
+        }}
+      >
+        <SheetContent>
+          <SheetHeader>
+            <SheetTitle>节点遥测与能力 ({inspecting?.name ?? ""})</SheetTitle>
+            <SheetDescription>
+              由 edgelink-agent 上报的运行状态与系统信息。
+            </SheetDescription>
+          </SheetHeader>
+          {inspecting ? (
+            <div className="flex flex-col gap-4 px-4 pb-6 text-sm">
+              {inspecting.last_error ? (
+                <Alert variant="destructive">
+                  <AlertTitle>最近同步错误</AlertTitle>
+                  <AlertDescription>{inspecting.last_error}</AlertDescription>
+                </Alert>
+              ) : null}
+
+              <div className="flex flex-col gap-2">
+                <h3 className="font-medium">实时遥测</h3>
+                <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
+                  <span className="text-muted-foreground">sing-box 存活</span>
+                  <span>{telemetry.singbox_alive ? "运行中" : "未运行 / 未知"}</span>
+                  <span className="text-muted-foreground">已应用版本</span>
+                  <span>v{telemetry.applied_version ?? inspecting.applied_version}</span>
+                  <span className="text-muted-foreground">运行时长</span>
+                  <span>{formatUptime(telemetry.uptime_sec)}</span>
+                  <span className="text-muted-foreground">活跃连接</span>
+                  <span>{telemetry.active_conns ?? 0}</span>
+                  <span className="text-muted-foreground">内存占用</span>
+                  <span>
+                    {telemetry.mem_used_bytes
+                      ? `${formatBytes(telemetry.mem_used_bytes)} / ${formatBytes(telemetry.mem_total_bytes ?? 0)}`
+                      : "—"}
+                  </span>
+                </div>
+              </div>
+
+              <Separator />
+
+              <div className="flex flex-col gap-2">
+                <h3 className="font-medium">节点能力信息</h3>
+                <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
+                  <span className="text-muted-foreground">主机名</span>
+                  <span className="truncate">{caps.hostname || "—"}</span>
+                  <span className="text-muted-foreground">系统 / 架构</span>
+                  <span>
+                    {caps.os || "—"} / {caps.arch || "—"}
+                  </span>
+                  <span className="text-muted-foreground">Agent 版本</span>
+                  <span>{caps.agent_version || "—"}</span>
+                  <span className="text-muted-foreground">sing-box 版本</span>
+                  <span>{caps.singbox_version || "—"}</span>
+                  <span className="text-muted-foreground">最近心跳</span>
+                  <span>{formatDateTime(inspecting.last_seen_at)}</span>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </SheetContent>
+      </Sheet>
+
+      <ConfirmDialog
+        open={deleting !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleting(null);
+          }
+        }}
+        title="删除边缘节点"
+        description={`确认删除边缘节点「${deleting?.name ?? ""}」吗？该节点关联的入站、节点与 WebSocket 会话将被断开或级联清理。`}
+        confirmLabel="确认删除"
+        pending={deletePending}
+        onConfirm={handleDelete}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,981 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"edgelink/internal/domain"
+	"edgelink/internal/pkg/crypto"
+	"edgelink/internal/pkg/protocol"
+	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/store/sqlite"
+)
+
+type pipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		ch:     make(chan net.Conn, 16),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() {
+		close(l.closed)
+	})
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return pipeAddr{}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "in-memory-pipe" }
+
+type wsHarness struct {
+	dialer *websocket.Dialer
+	url    string
+}
+
+func startInMemoryHubServer(t *testing.T, hub *Hub) *wsHarness {
+	t.Helper()
+	ln := newPipeListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(hub.HandleWS),
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			// Ignore expected shutdown errors.
+		}
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	dialer := &websocket.Dialer{
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			clientConn, serverConn := net.Pipe()
+			select {
+			case ln.ch <- serverConn:
+				return clientConn, nil
+			case <-ln.closed:
+				_ = clientConn.Close()
+				_ = serverConn.Close()
+				return nil, io.EOF
+			case <-ctx.Done():
+				_ = clientConn.Close()
+				_ = serverConn.Close()
+				return nil, ctx.Err()
+			}
+		},
+	}
+	return &wsHarness{
+		dialer: dialer,
+		url:    "ws://in-memory/agent/ws",
+	}
+}
+
+func (h *wsHarness) dial(t *testing.T, hdr http.Header) *websocket.Conn {
+	t.Helper()
+	ws, _, err := h.dialer.Dial(h.url, hdr)
+	if err != nil {
+		t.Fatalf("WS Dial: %v", err)
+	}
+	return ws
+}
+
+func openTestStore(t *testing.T) *sqlite.Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "cluster_test.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	return st
+}
+
+func readEnvelopeTimeout(t *testing.T, ws *websocket.Conn, timeout time.Duration) (*protocol.Envelope, error) {
+	t.Helper()
+	_ = ws.SetReadDeadline(time.Now().Add(timeout))
+	_, raw, err := ws.ReadMessage()
+	if err != nil {
+		return nil, err
+	}
+	return protocol.DecodeEnvelope(raw)
+}
+
+func sendEnvelope(t *testing.T, ws *websocket.Conn, msgType, machineID string, payload any) {
+	t.Helper()
+	env, err := protocol.NewEnvelope(msgType, machineID, payload)
+	if err != nil {
+		t.Fatalf("NewEnvelope(%s): %v", msgType, err)
+	}
+	raw, err := protocol.EncodeEnvelope(env)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope(%s): %v", msgType, err)
+	}
+	if err := ws.WriteMessage(websocket.TextMessage, raw); err != nil {
+		t.Fatalf("WriteMessage(%s): %v", msgType, err)
+	}
+}
+
+func TestUserIsActive_OverflowSafe(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		name string
+		user domain.User
+		want bool
+	}{
+		{
+			name: "unlimited_zero_limit",
+			user: domain.User{TrafficUsedUp: math.MaxInt64, TrafficUsedDown: math.MaxInt64, TrafficLimitBytes: 0},
+			want: true,
+		},
+		{
+			name: "maxint64_plus_1_no_overflow",
+			user: domain.User{TrafficUsedUp: math.MaxInt64, TrafficUsedDown: 1, TrafficLimitBytes: math.MaxInt64},
+			want: false,
+		},
+		{
+			name: "sum_exceeds_maxint64_via_split",
+			user: domain.User{TrafficUsedUp: math.MaxInt64 - 1, TrafficUsedDown: 2, TrafficLimitBytes: math.MaxInt64},
+			want: false,
+		},
+		{
+			name: "exact_limit_boundary_exhausted",
+			user: domain.User{TrafficUsedUp: 400, TrafficUsedDown: 600, TrafficLimitBytes: 1000},
+			want: false,
+		},
+		{
+			name: "under_limit_active",
+			user: domain.User{TrafficUsedUp: 399, TrafficUsedDown: 600, TrafficLimitBytes: 1000},
+			want: true,
+		},
+		{
+			name: "negative_counters_clamped",
+			user: domain.User{TrafficUsedUp: -50, TrafficUsedDown: 500, TrafficLimitBytes: 1000},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.user.IsActive(now); got != tc.want {
+				t.Fatalf("User.IsActive() = %v, want %v (user=%+v)", got, tc.want, tc.user)
+			}
+		})
+	}
+}
+
+func TestHub_StrictAuthHelloGatingAndTokenValidation(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	plainTok := "machine-secret-token-123"
+	m := &domain.Machine{
+		Name:      "edge-auth-test",
+		Region:    "US",
+		TokenHash: crypto.HashToken(plainTok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler(), WithAuthTimeout(2*time.Second))
+	defer hub.Close()
+
+	srv := startInMemoryHubServer(t, hub)
+
+	// 1. Even with valid upgrade headers, traffic.report before auth.hello must be rejected with 1008 ClosePolicyViolation.
+	ws1 := srv.dial(t, http.Header{
+		"Authorization":   []string{"Bearer " + plainTok},
+		"X-Machine-Token": []string{plainTok},
+	})
+	sendEnvelope(t, ws1, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID: "unauth-1",
+	})
+	env, readErr := readEnvelopeTimeout(t, ws1, 2*time.Second)
+	_ = ws1.Close()
+	if readErr == nil {
+		t.Fatalf("unauthenticated traffic.report unexpectedly yielded envelope %q", env.Type)
+	}
+	if !websocket.IsCloseError(readErr, websocket.ClosePolicyViolation) {
+		t.Fatalf("expected ClosePolicyViolation (1008), got err=%v", readErr)
+	}
+
+	// 2. Malformed JSON before auth.hello must be rejected cleanly with 1008 ClosePolicyViolation.
+	ws2 := srv.dial(t, http.Header{
+		"X-Machine-Token": []string{plainTok},
+	})
+	if err := ws2.WriteMessage(websocket.TextMessage, []byte("{not-json")); err != nil {
+		t.Fatalf("WriteMessage malformed: %v", err)
+	}
+	env2, readErr2 := readEnvelopeTimeout(t, ws2, 2*time.Second)
+	_ = ws2.Close()
+	if readErr2 == nil {
+		t.Fatalf("malformed JSON unexpectedly yielded envelope %q", env2.Type)
+	}
+	if !websocket.IsCloseError(readErr2, websocket.ClosePolicyViolation) {
+		t.Fatalf("expected ClosePolicyViolation (1008) for malformed JSON, got err=%v", readErr2)
+	}
+
+	// 3. Invalid token in auth.hello rejected with 1008 ClosePolicyViolation.
+	ws3 := srv.dial(t, nil)
+	sendEnvelope(t, ws3, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken: "wrong-token",
+		AgentVersion: "1.0.0",
+	})
+	env3, readErr3 := readEnvelopeTimeout(t, ws3, 2*time.Second)
+	_ = ws3.Close()
+	if readErr3 == nil {
+		t.Fatalf("wrong token unexpectedly yielded envelope %q", env3.Type)
+	}
+	if !websocket.IsCloseError(readErr3, websocket.ClosePolicyViolation) {
+		t.Fatalf("expected ClosePolicyViolation (1008) for wrong token, got err=%v", readErr3)
+	}
+}
+
+func TestHub_AuthSyncACMEFallback_ApplyResult_Telemetry_TrafficEviction(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	masterKey, err := crypto.DeriveKey("test-master-secret")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
+	hub := NewHub(st, comp)
+	defer hub.Close()
+
+	srv := startInMemoryHubServer(t, hub)
+
+	plainTok := "valid-edge-token-abc"
+	m := &domain.Machine{
+		Name:      "edge-us-1",
+		Region:    "US",
+		DNSMode:   domain.DNSModeUnboundLocal,
+		TokenHash: crypto.HashToken(plainTok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	// Create acme_cert trojan inbound WITHOUT certificate_id or certificate_path/key_path.
+	inb := &domain.Inbound{
+		MachineID:    m.ID,
+		Tag:          "trojan-acme",
+		Protocol:     domain.ProtocolTrojan,
+		Listen:       "0.0.0.0",
+		ListenPort:   9443,
+		TLSMode:      domain.TLSModeACMECert,
+		SettingsJSON: `{"server_name":"edge.example.com"}`,
+		Enabled:      true,
+	}
+	if err := st.CreateInbound(ctx, inb); err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+	node := &domain.Node{
+		Name:       "US-Trojan",
+		InboundID:  inb.ID,
+		ServerAddr: "203.0.113.10",
+		ServerPort: 9443,
+		Rate:       2.0,
+		Visible:    true,
+	}
+	if err := st.CreateNode(ctx, node); err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+	grp := &domain.UserGroup{Name: "vip"}
+	if err := st.CreateUserGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateUserGroup: %v", err)
+	}
+	if err := st.SetGroupNodes(ctx, grp.ID, []string{node.ID}); err != nil {
+		t.Fatalf("SetGroupNodes: %v", err)
+	}
+	usr := &domain.User{
+		Username:          "alice",
+		GroupID:           grp.ID,
+		TrafficLimitBytes: 1000,
+	}
+	if err := st.CreateUser(ctx, usr); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Connect WS and authenticate.
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+
+	sendEnvelope(t, ws, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   plainTok,
+		AgentVersion:   "1.2.3",
+		Hostname:       "edge-01",
+		OS:             "linux",
+		Arch:           "amd64",
+		AppliedVersion: 0,
+	})
+
+	welcomeEnv, err := readEnvelopeTimeout(t, ws, 3*time.Second)
+	if err != nil {
+		t.Fatalf("read auth.welcome: %v", err)
+	}
+	if welcomeEnv.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("first envelope type = %q, want auth.welcome", welcomeEnv.Type)
+	}
+	welcome, err := protocol.DecodePayload[protocol.AuthWelcomePayload](welcomeEnv)
+	if err != nil {
+		t.Fatalf("decode auth.welcome: %v", err)
+	}
+	if !welcome.NeedFullSync || welcome.DesiredVersion != 1 || welcome.MachineID != m.ID {
+		t.Fatalf("unexpected auth.welcome: %+v", welcome)
+	}
+
+	syncEnv, err := readEnvelopeTimeout(t, ws, 3*time.Second)
+	if err != nil {
+		t.Fatalf("read sync.desired_state: %v", err)
+	}
+	if syncEnv.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("second envelope type = %q, want sync.desired_state", syncEnv.Type)
+	}
+	syncPayload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](syncEnv)
+	if err != nil {
+		t.Fatalf("decode sync.desired_state: %v", err)
+	}
+	if syncPayload.Singbox == nil || !strings.Contains(string(syncPayload.Singbox.ConfigJSON), usr.UUID) {
+		t.Fatalf("expected compiled config to include user UUID %q", usr.UUID)
+	}
+	if !strings.Contains(string(syncPayload.Singbox.ConfigJSON), defaultACMECertPath) {
+		t.Fatalf("expected ACME fallback cert path in compiled config: %s", string(syncPayload.Singbox.ConfigJSON))
+	}
+
+	// Verify SQLite inbound SettingsJSON was NOT mutated by ACME fallback.
+	storedInb, err := st.GetInbound(ctx, inb.ID)
+	if err != nil {
+		t.Fatalf("GetInbound: %v", err)
+	}
+	if strings.Contains(storedInb.SettingsJSON, defaultACMECertPath) {
+		t.Fatalf("SQLite inbound SettingsJSON was mutated by fallback: %s", storedInb.SettingsJSON)
+	}
+
+	// Apply result (applied without explicit applied_version field -> uses desired_version).
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: 1,
+		Status:         "applied",
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && cur.AppliedVersion == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	curM, _ := st.GetMachine(ctx, m.ID)
+	if curM.AppliedVersion != 1 {
+		t.Fatalf("AppliedVersion = %d, want 1", curM.AppliedVersion)
+	}
+
+	// Rolled back apply result must preserve applied_version=1 and store last_error.
+	if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion: %v", err)
+	}
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: 2,
+		Status:         "rolled_back",
+		ErrorMessage:   "sing-box check failed: bad config",
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && strings.Contains(cur.LastError, "sing-box check failed") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	curM, _ = st.GetMachine(ctx, m.ID)
+	if curM.AppliedVersion != 1 || !strings.Contains(curM.LastError, "sing-box check failed") {
+		t.Fatalf("rollback corrupted state: applied=%d last_error=%q", curM.AppliedVersion, curM.LastError)
+	}
+
+	// Heartbeat telemetry preserves last_error.
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		CPUPct:         25.5,
+		UptimeSec:      999,
+		SingboxAlive:   true,
+		AppliedVersion: 2,
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && strings.Contains(cur.TelemetryJSON, "999") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	curM, _ = st.GetMachine(ctx, m.ID)
+	if !strings.Contains(curM.LastError, "sing-box check failed") {
+		t.Fatalf("heartbeat overwrote last_error: %q", curM.LastError)
+	}
+
+	// Traffic report hits quota (raw 500 * 2.0 = 1000 >= 1000) -> ack + immediate eviction push!
+	now := time.Now().Unix()
+	sendEnvelope(t, ws, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID:    "rep-evict-1",
+		WindowStart: now - 10,
+		WindowEnd:   now,
+		Records: []protocol.TrafficRecordPayload{
+			{UserUUID: usr.UUID, InboundTag: inb.Tag, UpBytes: 200, DownBytes: 300},
+		},
+	})
+
+	var gotAck, gotEvictSync bool
+	for !(gotAck && gotEvictSync) {
+		ev, err := readEnvelopeTimeout(t, ws, 3*time.Second)
+		if err != nil {
+			t.Fatalf("waiting for ack & eviction sync: %v (gotAck=%v gotEvictSync=%v)", err, gotAck, gotEvictSync)
+		}
+		switch ev.Type {
+		case protocol.TypeTrafficAck:
+			ack, _ := protocol.DecodePayload[protocol.TrafficAckPayload](ev)
+			if ack.ReportID == "rep-evict-1" && ack.Accepted {
+				gotAck = true
+			}
+		case protocol.TypeSyncDesiredState:
+			sp, _ := protocol.DecodePayload[protocol.SyncDesiredStatePayload](ev)
+			if sp.Singbox != nil && !strings.Contains(string(sp.Singbox.ConfigJSON), usr.UUID) {
+				gotEvictSync = true
+			}
+		}
+	}
+}
+
+func TestHub_StaleDisconnectDoesNotMarkOfflineAndDisconnectEvicts(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	plainTok := "reconnect-race-token"
+	m := &domain.Machine{
+		Name:      "edge-race",
+		Region:    "SG",
+		TokenHash: crypto.HashToken(plainTok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler())
+	defer hub.Close()
+
+	srv := startInMemoryHubServer(t, hub)
+
+	// Connect #1
+	ws1 := srv.dial(t, nil)
+	sendEnvelope(t, ws1, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   plainTok,
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws1, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("ws1 welcome failed: err=%v env=%v", err, env)
+	}
+
+	// Connect #2 (replaces ws1 while ws1's cleanup runs).
+	ws2 := srv.dial(t, nil)
+	defer ws2.Close()
+	sendEnvelope(t, ws2, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   plainTok,
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws2, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("ws2 welcome failed: err=%v env=%v", err, env)
+	}
+
+	// Wait briefly for ws1 cleanup to finish; machine must remain online.
+	time.Sleep(150 * time.Millisecond)
+	cur, err := st.GetMachine(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMachine: %v", err)
+	}
+	if cur.Status != domain.MachineStatusOnline {
+		t.Fatalf("stale ws1 disconnect marked machine %q instead of online", cur.Status)
+	}
+
+	// Test concurrent NotifyMachine + traffic ack without race.
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = hub.NotifyMachine(ctx, m.ID)
+		}()
+	}
+	wg.Wait()
+
+	// DisconnectMachine evicts ws2.
+	hub.DisconnectMachine(m.ID)
+	if ids := hub.ConnectedMachineIDs(); len(ids) != 0 {
+		t.Fatalf("expected 0 connected machines after DisconnectMachine, got %v", ids)
+	}
+}
+
+func TestHub_HeartbeatResyncAndCloseWaitsForDetachedGoroutines(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	plainTok := "resync-close-token"
+	m := &domain.Machine{
+		Name:      "edge-resync",
+		Region:    "JP",
+		TokenHash: crypto.HashToken(plainTok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler())
+	srv := startInMemoryHubServer(t, hub)
+
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+	sendEnvelope(t, ws, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   plainTok,
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	// Bump desired_version without NotifyMachine, then send heartbeat with applied_version < desired_version.
+	if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion: %v", err)
+	}
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		SingboxAlive:   true,
+		AppliedVersion: 1,
+	})
+	syncEnv, err := readEnvelopeTimeout(t, ws, 3*time.Second)
+	if err != nil || syncEnv.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("expected sync.desired_state resync after heartbeat, got err=%v env=%v", err, syncEnv)
+	}
+
+	// Close hub cleanly before st.Close() (handled by t.Cleanup); must not race or hang.
+	if err := hub.Close(); err != nil {
+		t.Fatalf("hub.Close: %v", err)
+	}
+}
+
+func TestHub_StaleApplyResultAndOutOfOrderGuard(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	plainTok := "stale-version-token"
+	m := &domain.Machine{
+		Name:           "edge-monotonic",
+		Region:         "US",
+		TokenHash:      crypto.HashToken(plainTok),
+		DesiredVersion: 5,
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler())
+	defer hub.Close()
+	srv := startInMemoryHubServer(t, hub)
+
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+	sendEnvelope(t, ws, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   plainTok,
+		AppliedVersion: 5,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	// Apply v5 cleanly.
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: 5,
+		AppliedVersion: 5,
+		Status:         "applied",
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && cur.AppliedVersion == 5 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Now send stale out-of-order apply.result with DesiredVersion=4, AppliedVersion=4,
+	// followed by a stale rolled_back for DesiredVersion=4.
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: 4,
+		AppliedVersion: 4,
+		Status:         "applied",
+	})
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: 4,
+		AppliedVersion: 4,
+		Status:         "rolled_back",
+		ErrorMessage:   "stale error must not clobber v5",
+	})
+
+	// Send a valid v6 heartbeat so we know the hub read loop processed all preceding frames.
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      42,
+		SingboxAlive:   true,
+		AppliedVersion: 5,
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && strings.Contains(cur.TelemetryJSON, "42") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	got, err := st.GetMachine(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMachine: %v", err)
+	}
+	if got.AppliedVersion != 5 {
+		t.Fatalf("AppliedVersion regressed to %d, want 5", got.AppliedVersion)
+	}
+	if got.LastError != "" {
+		t.Fatalf("stale rolled_back clobbered LastError: %q", got.LastError)
+	}
+}
+
+func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const tok = "hb-zero-tok"
+	m := &domain.Machine{
+		Name:      "edge-hb-zero",
+		TokenHash: crypto.HashToken(tok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler())
+	defer func() { _ = hub.Close() }()
+
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.1.0",
+		AppliedVersion: 0,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("initial sync.desired_state failed: err=%v env=%v", err, env)
+	}
+
+	// First heartbeat while AppliedVersion == 0 < DesiredVersion(2) triggers a resync.
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      10,
+		SingboxAlive:   false,
+		AppliedVersion: 0,
+	})
+	env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+	if err != nil || env.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("expected resync sync.desired_state on AppliedVersion==0 heartbeat, got err=%v env=%v", err, env)
+	}
+	p1, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
+	if err != nil || p1.DesiredVersion != 2 {
+		t.Fatalf("expected DesiredVersion=2 in resync, got %+v err=%v", p1, err)
+	}
+
+	// Immediate repeated heartbeat with AppliedVersion==0 & same DesiredVersion(2) must be suppressed by cooldown.
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      11,
+		SingboxAlive:   false,
+		AppliedVersion: 0,
+	})
+	// Wait briefly to ensure any un-throttled goroutine would have enqueued v2 sync before bumping to v3.
+	time.Sleep(100 * time.Millisecond)
+
+	// Once DesiredVersion advances to 3, cooldown resets and next heartbeat triggers sync immediately.
+	// If the 2nd heartbeat above had flooded a v2 sync, we would read v2 here instead of v3!
+	if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion(3): %v", err)
+	}
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      12,
+		SingboxAlive:   false,
+		AppliedVersion: 0,
+	})
+	env3, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+	if err != nil || env3.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("expected immediate resync for bumped DesiredVersion=3, got err=%v env=%v", err, env3)
+	}
+	p3, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env3)
+	if err != nil || p3.DesiredVersion != 3 {
+		t.Fatalf("expected DesiredVersion=3 (no suppressed v2 in between), got %+v err=%v", p3, err)
+	}
+
+	// Verify exponential cooldown schedule directly on agentConn.
+	ac := &agentConn{}
+	t0 := time.Now().UTC()
+	if !ac.shouldResyncOnHeartbeat(2, 0, t0) {
+		t.Fatal("expected initial mismatch to resync immediately")
+	}
+	if ac.shouldResyncOnHeartbeat(2, 0, t0.Add(10*time.Second)) {
+		t.Fatal("expected resync suppressed within 30s base cooldown")
+	}
+	if !ac.shouldResyncOnHeartbeat(2, 0, t0.Add(31*time.Second)) {
+		t.Fatal("expected resync allowed after 30s base cooldown")
+	}
+	if ac.shouldResyncOnHeartbeat(2, 0, t0.Add(70*time.Second)) {
+		t.Fatal("expected 2nd retry suppressed within doubled 60s backoff")
+	}
+	if !ac.shouldResyncOnHeartbeat(3, 0, t0.Add(71*time.Second)) {
+		t.Fatal("expected desiredVersion bump to reset backoff immediately")
+	}
+}
+
+func TestHub_TrafficReportNoDesiredVersionChurn(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const tok = "churn-tok"
+	m := &domain.Machine{
+		Name:      "edge-churn",
+		TokenHash: crypto.HashToken(tok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	inb := &domain.Inbound{MachineID: m.ID, Tag: "vless-in", Protocol: domain.ProtocolVLESS, ListenPort: 443, Enabled: true}
+	if err := st.CreateInbound(ctx, inb); err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+	node := &domain.Node{InboundID: inb.ID, Name: "n1", ServerAddr: "1.2.3.4", ServerPort: 443, Rate: 1.0, Visible: true}
+	if err := st.CreateNode(ctx, node); err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+	grp := &domain.UserGroup{Name: "grp-churn"}
+	if err := st.CreateUserGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateUserGroup: %v", err)
+	}
+	if err := st.SetGroupNodes(ctx, grp.ID, []string{node.ID}); err != nil {
+		t.Fatalf("SetGroupNodes: %v", err)
+	}
+	u := &domain.User{
+		Username:          "quota-churn",
+		GroupID:           grp.ID,
+		TrafficLimitBytes: 1000,
+	}
+	if err := st.CreateUser(ctx, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	mCur, _ := st.GetMachine(ctx, m.ID)
+	startDesired := mCur.DesiredVersion
+
+	hub := NewHub(st, compiler.NewCompiler())
+	defer func() { _ = hub.Close() }()
+
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.1.0",
+		AppliedVersion: startDesired,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	// Report 1: still under quota -> desired_version stays startDesired.
+	sendEnvelope(t, ws, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID: "rep-c1",
+		Records:  []protocol.TrafficRecordPayload{{UserUUID: u.UUID, InboundTag: inb.Tag, UpBytes: 400, DownBytes: 100}},
+	})
+	if ack, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || ack.Type != protocol.TypeTrafficAck {
+		t.Fatalf("ack1 failed: err=%v ack=%v", err, ack)
+	}
+	m1, _ := st.GetMachine(ctx, m.ID)
+	if m1.DesiredVersion != startDesired {
+		t.Fatalf("expected DesiredVersion=%d under quota, got %d", startDesired, m1.DesiredVersion)
+	}
+
+	// Report 2: pushes user over quota -> DesiredVersion bumps ONCE to startDesired+1.
+	sendEnvelope(t, ws, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID: "rep-c2",
+		Records:  []protocol.TrafficRecordPayload{{UserUUID: u.UUID, InboundTag: inb.Tag, UpBytes: 300, DownBytes: 300}},
+	})
+	gotAck2, gotSync2 := false, false
+	for !gotAck2 || !gotSync2 {
+		env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+		if err != nil {
+			t.Fatalf("waiting for ack2 + sync2: %v", err)
+		}
+		if env.Type == protocol.TypeTrafficAck {
+			gotAck2 = true
+		} else if env.Type == protocol.TypeSyncDesiredState {
+			gotSync2 = true
+		}
+	}
+	m2, _ := st.GetMachine(ctx, m.ID)
+	if m2.DesiredVersion != startDesired+1 {
+		t.Fatalf("expected DesiredVersion=%d on exhaustion transition, got %d", startDesired+1, m2.DesiredVersion)
+	}
+
+	// Duplicate replay of rep-c2 must NOT bump DesiredVersion again.
+	sendEnvelope(t, ws, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID: "rep-c2",
+		Records:  []protocol.TrafficRecordPayload{{UserUUID: u.UUID, InboundTag: inb.Tag, UpBytes: 300, DownBytes: 300}},
+	})
+	if ack, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || ack.Type != protocol.TypeTrafficAck {
+		t.Fatalf("replay ack failed: err=%v ack=%v", err, ack)
+	}
+	m2Dup, _ := st.GetMachine(ctx, m.ID)
+	if m2Dup.DesiredVersion != startDesired+1 {
+		t.Fatalf("duplicate report bumped DesiredVersion to %d, want %d", m2Dup.DesiredVersion, startDesired+1)
+	}
+
+	// Report 3 for already-exhausted user must NOT bump DesiredVersion again.
+	sendEnvelope(t, ws, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID: "rep-c3",
+		Records:  []protocol.TrafficRecordPayload{{UserUUID: u.UUID, InboundTag: inb.Tag, UpBytes: 100, DownBytes: 100}},
+	})
+	if ack, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || ack.Type != protocol.TypeTrafficAck {
+		t.Fatalf("rep-c3 ack failed: err=%v ack=%v", err, ack)
+	}
+	if extra, err := readEnvelopeTimeout(t, ws, 150*time.Millisecond); err == nil {
+		t.Fatalf("expected no sync.desired_state churn for already-inactive user, got %s", extra.Type)
+	}
+	m3, _ := st.GetMachine(ctx, m.ID)
+	if m3.DesiredVersion != startDesired+1 {
+		t.Fatalf("already-inactive report bumped DesiredVersion to %d, want %d", m3.DesiredVersion, startDesired+1)
+	}
+}
+
+func TestHub_HeartbeatAndDisconnectPreserveLastError(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const tok = "err-pres-tok"
+	m := &domain.Machine{
+		Name:      "edge-err-pres",
+		TokenHash: crypto.HashToken(tok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler())
+	defer func() { _ = hub.Close() }()
+
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
+
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.1.0",
+		AppliedVersion: 0,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("sync.desired_state failed: err=%v env=%v", err, env)
+	}
+
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: 2,
+		AppliedVersion: 0,
+		Status:         "rolled_back",
+		ErrorMessage:   "sing-box invalid tls config",
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && cur.LastError == "sing-box invalid tls config" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Send heartbeat telemetry immediately after apply_result error; LastError must remain intact.
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      77,
+		SingboxAlive:   true,
+		AppliedVersion: 0,
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && strings.Contains(cur.TelemetryJSON, "77") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	_ = ws.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && cur.Status == domain.MachineStatusOffline {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	got, err := st.GetMachine(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMachine: %v", err)
+	}
+	if got.LastError != "sing-box invalid tls config" {
+		t.Fatalf("expected LastError preserved across heartbeat & disconnect, got %q", got.LastError)
+	}
+}

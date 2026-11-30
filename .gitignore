@@ -1,0 +1,25 @@
+# Reference repositories (read-only)
+references/
+
+# Local tools & caches
+.codegraph/
+.agents/
+.env
+.env.*
+!.env.example
+*.log
+*.tar.gz
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+
+# Build outputs & dependencies
+dist/
+bin/
+node_modules/
+
+# OS files
+.DS_Store
+Thumbs.db

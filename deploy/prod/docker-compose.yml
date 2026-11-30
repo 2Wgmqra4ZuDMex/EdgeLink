@@ -1,0 +1,42 @@
+services:
+  edgelink-server:
+    image: ghcr.io/${GHCR_OWNER:?GHCR_OWNER is required}/edgelink-server:${EDGELINK_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      LISTEN_ADDR: ":8080"
+      DB_PATH: "/var/lib/edgelink/edgelink.db"
+      ADMIN_PATH: "${ADMIN_PATH:-/admin}"
+      MASTER_SECRET: "${MASTER_SECRET:?MASTER_SECRET is required}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      SUB_PROFILE_TITLE: "${SUB_PROFILE_TITLE:-EdgeLink}"
+    volumes:
+      - edgelink_server_data:/var/lib/edgelink
+    networks:
+      - edgelink_internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      edgelink-server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PANEL_DOMAIN: "${PANEL_DOMAIN:?PANEL_DOMAIN is required}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edgelink_internal
+
+volumes:
+  edgelink_server_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  edgelink_internal:

@@ -1,0 +1,74 @@
+services:
+  edgelink-server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker-test/Dockerfile.server
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      LISTEN_ADDR: ":8080"
+      DB_PATH: "/var/lib/edgelink/edgelink.db"
+      ADMIN_PATH: "/admin"
+      MASTER_SECRET: "${MASTER_SECRET:-edgelink-docker-test-master-secret-32b}"
+    volumes:
+      - edgelink_server_data:/var/lib/edgelink
+    networks:
+      - edge_public_net
+      - edge_nat_internal
+    restart: unless-stopped
+
+  edge-public:
+    build:
+      context: ../..
+      dockerfile: deploy/docker-test/Dockerfile.agent
+    depends_on:
+      edgelink-server:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18443:18443/tcp"
+      - "127.0.0.1:18444:18444/udp"
+      - "127.0.0.1:18445:18445/tcp"
+    environment:
+      SERVER_URL: "http://edgelink-server:8080"
+      STATE_DIR: "/var/lib/edgelink-agent"
+      SINGBOX_BIN: "/usr/local/bin/sing-box"
+      HEARTBEAT_INTERVAL: "5s"
+      MACHINE_TOKEN: "${EDGE_PUBLIC_TOKEN:-}"
+      MACHINE_TOKEN_FILE: "/var/lib/edgelink-agent/machine_token"
+    volumes:
+      - edge_public_state:/var/lib/edgelink-agent
+    networks:
+      - edge_public_net
+    restart: unless-stopped
+
+  edge-nat:
+    build:
+      context: ../..
+      dockerfile: deploy/docker-test/Dockerfile.agent
+    depends_on:
+      edgelink-server:
+        condition: service_healthy
+    environment:
+      SERVER_URL: "http://edgelink-server:8080"
+      STATE_DIR: "/var/lib/edgelink-agent"
+      SINGBOX_BIN: "/usr/local/bin/sing-box"
+      HEARTBEAT_INTERVAL: "5s"
+      MACHINE_TOKEN: "${EDGE_NAT_TOKEN:-}"
+      MACHINE_TOKEN_FILE: "/var/lib/edgelink-agent/machine_token"
+    volumes:
+      - edge_nat_state:/var/lib/edgelink-agent
+    networks:
+      - edge_nat_internal
+    restart: unless-stopped
+
+networks:
+  edge_public_net:
+    driver: bridge
+  edge_nat_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  edgelink_server_data:
+  edge_public_state:
+  edge_nat_state:

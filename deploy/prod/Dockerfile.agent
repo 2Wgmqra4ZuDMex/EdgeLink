@@ -1,0 +1,44 @@
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS go-builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=dev
+ARG SINGBOX_VERSION=1.14.6
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/edgelink-agent ./cmd/edgelink-agent
+
+RUN git clone --depth 1 --branch "v${SINGBOX_VERSION}" https://github.com/SagerNet/sing-box.git /tmp/sing-box \
+    && cd /tmp/sing-box \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+        -tags "with_quic,with_wireguard,with_utls,with_acme,with_clash_api,with_v2ray_api,with_gvisor,badlinkname,tfogo_checklinkname0" \
+        -ldflags "-X github.com/sagernet/sing-box/constant.Version=${SINGBOX_VERSION} -checklinkname=0 -s -w -buildid=" \
+        -o /out/sing-box ./cmd/sing-box \
+    && rm -rf /tmp/sing-box
+
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates tzdata openssl curl nftables iptables ip6tables \
+    && mkdir -p /var/lib/edgelink-agent /etc/panel/certs
+
+COPY --from=go-builder /out/edgelink-agent /usr/local/bin/edgelink-agent
+COPY --from=go-builder /out/sing-box /usr/local/bin/sing-box
+COPY deploy/prod/docker-entrypoint-agent.sh /usr/local/bin/docker-entrypoint-agent.sh
+
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint-agent.sh \
+    && chmod +x /usr/local/bin/docker-entrypoint-agent.sh \
+    && /usr/local/bin/sing-box version
+
+ENV STATE_DIR=/var/lib/edgelink-agent \
+    SINGBOX_BIN=/usr/local/bin/sing-box
+
+VOLUME ["/var/lib/edgelink-agent", "/etc/panel/certs"]
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint-agent.sh"]

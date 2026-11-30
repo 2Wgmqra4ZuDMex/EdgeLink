@@ -184,9 +184,9 @@ func (s *Store) IsJWTRevoked(ctx context.Context, jti string, nowUnix int64) (bo
 // --- Machines ---
 
 const machineSelectCols = `
-	id, name, region, public_ip, network_mode, edge_443_mode, dns_mode, ops_ssh_enabled,
-	token_hash, status, capabilities_json, desired_version, applied_version, last_error,
-	last_seen_at, telemetry_json, created_at, updated_at`
+	id, name, region, public_ip, network_mode, edge_443_mode, dns_mode, dns_settings_json,
+	ops_ssh_enabled, token_hash, status, capabilities_json, desired_version, applied_version,
+	last_error, last_seen_at, telemetry_json, created_at, updated_at`
 
 func scanMachine(sc scanner) (*domain.Machine, error) {
 	var (
@@ -208,6 +208,7 @@ func scanMachine(sc scanner) (*domain.Machine, error) {
 		&networkMode,
 		&edge443Mode,
 		&dnsMode,
+		&m.DNSSettingsJSON,
 		&opsSSH,
 		&m.TokenHash,
 		&status,
@@ -256,6 +257,9 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 	if !m.DNSMode.Valid() {
 		return fmt.Errorf("%w: invalid dns_mode %q", domain.ErrInvalidInput, m.DNSMode)
 	}
+	if strings.TrimSpace(m.DNSSettingsJSON) == "" {
+		m.DNSSettingsJSON = "{}"
+	}
 	if m.Status == "" {
 		m.Status = domain.MachineStatusOffline
 	}
@@ -275,10 +279,10 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 
 	const q = `
 		INSERT INTO machines (
-			id, name, region, public_ip, network_mode, edge_443_mode, dns_mode, ops_ssh_enabled,
-			token_hash, status, capabilities_json, desired_version, applied_version, last_error,
-			last_seen_at, telemetry_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			id, name, region, public_ip, network_mode, edge_443_mode, dns_mode, dns_settings_json,
+			ops_ssh_enabled, token_hash, status, capabilities_json, desired_version, applied_version,
+			last_error, last_seen_at, telemetry_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.writeDB.ExecContext(
 		ctx, q,
 		m.ID,
@@ -288,6 +292,7 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 		string(m.NetworkMode),
 		string(m.Edge443Mode),
 		string(m.DNSMode),
+		m.DNSSettingsJSON,
 		boolToInt(m.OpsSSHEnabled),
 		m.TokenHash,
 		string(m.Status),
@@ -370,6 +375,9 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 	if !m.DNSMode.Valid() {
 		return fmt.Errorf("%w: invalid dns_mode %q", domain.ErrInvalidInput, m.DNSMode)
 	}
+	if strings.TrimSpace(m.DNSSettingsJSON) == "" {
+		m.DNSSettingsJSON = "{}"
+	}
 	if m.Status == "" {
 		m.Status = domain.MachineStatusOffline
 	}
@@ -378,9 +386,9 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 	const q = `
 		UPDATE machines SET
 			name = ?, region = ?, public_ip = ?, network_mode = ?, edge_443_mode = ?,
-			dns_mode = ?, ops_ssh_enabled = ?, token_hash = ?, status = ?, capabilities_json = ?,
-			desired_version = ?, applied_version = ?, last_error = ?, last_seen_at = ?,
-			telemetry_json = ?, updated_at = ?
+			dns_mode = ?, dns_settings_json = ?, ops_ssh_enabled = ?, token_hash = ?, status = ?,
+			capabilities_json = ?, desired_version = ?, applied_version = ?, last_error = ?,
+			last_seen_at = ?, telemetry_json = ?, updated_at = ?
 		WHERE id = ?`
 	res, err := s.writeDB.ExecContext(
 		ctx, q,
@@ -390,6 +398,7 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 		string(m.NetworkMode),
 		string(m.Edge443Mode),
 		string(m.DNSMode),
+		m.DNSSettingsJSON,
 		boolToInt(m.OpsSSHEnabled),
 		m.TokenHash,
 		string(m.Status),
@@ -904,6 +913,30 @@ func (s *Store) ListOutboundsByMachine(ctx context.Context, machineID string) ([
 	return out, nil
 }
 
+func (s *Store) ListOutbounds(ctx context.Context) ([]domain.Outbound, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT `+outboundSelectCols+` FROM outbounds ORDER BY created_at ASC, id ASC`,
+	)
+	if err != nil {
+		return nil, translateErr(err, false)
+	}
+	defer rows.Close()
+
+	out := []domain.Outbound{}
+	for rows.Next() {
+		item, err := scanOutbound(rows)
+		if err != nil {
+			return nil, translateErr(err, false)
+		}
+		out = append(out, *item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateErr(err, false)
+	}
+	return out, nil
+}
+
 func (s *Store) UpdateOutbound(ctx context.Context, out *domain.Outbound) error {
 	if out == nil || out.ID == "" || out.MachineID == "" || strings.TrimSpace(out.Tag) == "" || strings.TrimSpace(string(out.Type)) == "" {
 		return fmt.Errorf("%w: invalid outbound update fields", domain.ErrInvalidInput)
@@ -1027,6 +1060,30 @@ func (s *Store) ListRouteRulesByMachine(ctx context.Context, machineID string) (
 		ctx,
 		`SELECT `+routeRuleSelectCols+` FROM route_rules WHERE machine_id = ? ORDER BY priority ASC, created_at ASC, id ASC`,
 		machineID,
+	)
+	if err != nil {
+		return nil, translateErr(err, false)
+	}
+	defer rows.Close()
+
+	out := []domain.RouteRule{}
+	for rows.Next() {
+		rule, err := scanRouteRule(rows)
+		if err != nil {
+			return nil, translateErr(err, false)
+		}
+		out = append(out, *rule)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateErr(err, false)
+	}
+	return out, nil
+}
+
+func (s *Store) ListRouteRules(ctx context.Context) ([]domain.RouteRule, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT `+routeRuleSelectCols+` FROM route_rules ORDER BY priority ASC, created_at ASC, id ASC`,
 	)
 	if err != nil {
 		return nil, translateErr(err, false)
@@ -1222,6 +1279,30 @@ func (s *Store) ListReverseTunnelsByMachine(ctx context.Context, machineID strin
 	return out, nil
 }
 
+func (s *Store) ListReverseTunnels(ctx context.Context) ([]domain.ReverseTunnel, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT `+reverseTunnelSelectCols+` FROM reverse_tunnels ORDER BY created_at ASC, id ASC`,
+	)
+	if err != nil {
+		return nil, translateErr(err, false)
+	}
+	defer rows.Close()
+
+	out := []domain.ReverseTunnel{}
+	for rows.Next() {
+		tun, err := scanReverseTunnel(rows)
+		if err != nil {
+			return nil, translateErr(err, false)
+		}
+		out = append(out, *tun)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateErr(err, false)
+	}
+	return out, nil
+}
+
 func (s *Store) UpdateReverseTunnel(ctx context.Context, tun *domain.ReverseTunnel) error {
 	if tun == nil || tun.ID == "" || strings.TrimSpace(tun.Name) == "" || tun.EntryMachineID == "" ||
 		tun.TargetMachineID == "" || tun.TargetInboundID == "" || !tun.Transport.Valid() ||
@@ -1253,6 +1334,35 @@ func (s *Store) UpdateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 		boolToInt(tun.Enabled),
 		toUnixNano(tun.UpdatedAt),
 		tun.ID,
+	)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	return checkRowsAffected(res)
+}
+
+func (s *Store) UpdateReverseTunnelStatus(ctx context.Context, id, status string, latencyMS int, lastConnectedAt *time.Time) error {
+	id = strings.TrimSpace(id)
+	status = strings.TrimSpace(status)
+	if id == "" || status == "" {
+		return fmt.Errorf("%w: reverse tunnel id and status are required", domain.ErrInvalidInput)
+	}
+	if latencyMS < 0 {
+		latencyMS = 0
+	}
+	res, err := s.writeDB.ExecContext(
+		ctx,
+		`UPDATE reverse_tunnels
+		 SET status = ?,
+		     latency_ms = ?,
+		     last_connected_at = COALESCE(?, last_connected_at),
+		     updated_at = ?
+		 WHERE id = ?`,
+		status,
+		latencyMS,
+		nullTimeToInt64(lastConnectedAt),
+		toUnixNano(time.Now().UTC()),
+		id,
 	)
 	if err != nil {
 		return translateErr(err, false)

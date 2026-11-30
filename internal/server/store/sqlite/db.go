@@ -244,6 +244,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			name:    "auth_replay_and_revoked_jtis",
 			apply:   applyMigrationV3AuthHardening,
 		},
+		{
+			version: 4,
+			name:    "machine_dns_settings_and_ops_audit",
+			apply:   applyMigrationV4DNSAndOpsAudit,
+		},
 	}
 
 	for _, m := range migrations {
@@ -346,6 +351,40 @@ func applyMigrationV3AuthHardening(ctx context.Context, tx *sql.Tx) error {
 		CREATE INDEX IF NOT EXISTS idx_revoked_jtis_exp ON revoked_jtis(expires_at);
 	`); err != nil {
 		return fmt.Errorf("sqlite: create revoked_jtis: %w", err)
+	}
+	return nil
+}
+
+func applyMigrationV4DNSAndOpsAudit(ctx context.Context, tx *sql.Tx) error {
+	cols, err := tableColumns(ctx, tx, "machines")
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect machines columns for v4: %w", err)
+	}
+	if !cols["dns_settings_json"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE machines ADD COLUMN dns_settings_json TEXT NOT NULL DEFAULT '{}'`); err != nil {
+			return fmt.Errorf("sqlite: add machines.dns_settings_json: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS ops_audit_logs (
+			id           TEXT PRIMARY KEY,
+			session_id   TEXT NOT NULL UNIQUE,
+			machine_id   TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+			operator_id  TEXT NOT NULL DEFAULT '',
+			mode         TEXT NOT NULL,
+			target_addr  TEXT NOT NULL DEFAULT '',
+			ttl_sec      INTEGER NOT NULL,
+			status       TEXT NOT NULL DEFAULT 'active',
+			close_reason TEXT NOT NULL DEFAULT '',
+			bytes_tx     INTEGER NOT NULL DEFAULT 0,
+			bytes_rx     INTEGER NOT NULL DEFAULT 0,
+			opened_at    INTEGER NOT NULL,
+			expires_at   INTEGER NOT NULL,
+			closed_at    INTEGER NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_ops_audit_machine_time ON ops_audit_logs(machine_id, opened_at DESC);
+	`); err != nil {
+		return fmt.Errorf("sqlite: create ops_audit_logs: %w", err)
 	}
 	return nil
 }
@@ -548,6 +587,7 @@ CREATE TABLE IF NOT EXISTS machines (
 	network_mode      TEXT NOT NULL DEFAULT 'public',
 	edge_443_mode     TEXT NOT NULL DEFAULT 'nginx_stream_sni',
 	dns_mode          TEXT NOT NULL DEFAULT 'system',
+	dns_settings_json TEXT NOT NULL DEFAULT '{}',
 	ops_ssh_enabled   INTEGER NOT NULL DEFAULT 0,
 	token_hash        TEXT NOT NULL UNIQUE,
 	status            TEXT NOT NULL DEFAULT 'offline',

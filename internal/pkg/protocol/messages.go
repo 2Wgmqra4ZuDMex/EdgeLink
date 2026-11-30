@@ -77,16 +77,26 @@ type AuthWelcomePayload struct {
 	DesiredVersion       int64  `json:"desired_version,omitempty"`
 }
 
+// TunnelTelemetry reports runtime connectivity and latency for a configured reverse tunnel.
+type TunnelTelemetry struct {
+	ID        string `json:"id"`
+	Status    string `json:"status"`
+	LatencyMS int    `json:"latency_ms"`
+	LastError string `json:"last_error,omitempty"`
+}
+
 // HeartbeatTelemetryPayload carries periodic machine health and applied state version metrics.
 type HeartbeatTelemetryPayload struct {
-	CPUPct         float64 `json:"cpu_pct"`
-	MemUsedBytes   uint64  `json:"mem_used_bytes"`
-	MemTotalBytes  uint64  `json:"mem_total_bytes"`
-	UptimeSec      int64   `json:"uptime_sec"`
-	NginxAlive     bool    `json:"nginx_alive"`
-	SingboxAlive   bool    `json:"singbox_alive"`
-	ActiveConns    int     `json:"active_conns"`
-	AppliedVersion int64   `json:"applied_version"`
+	CPUPct         float64           `json:"cpu_pct"`
+	MemUsedBytes   uint64            `json:"mem_used_bytes"`
+	MemTotalBytes  uint64            `json:"mem_total_bytes"`
+	UptimeSec      int64             `json:"uptime_sec"`
+	NginxAlive     bool              `json:"nginx_alive"`
+	SingboxAlive   bool              `json:"singbox_alive"`
+	DNSAlive       bool              `json:"dns_alive,omitempty"`
+	ActiveConns    int               `json:"active_conns"`
+	AppliedVersion int64             `json:"applied_version"`
+	Tunnels        []TunnelTelemetry `json:"tunnels,omitempty"`
 }
 
 // DesiredCert describes a TLS certificate bundle synced to an edge node.
@@ -214,11 +224,12 @@ type ControlAckPayload struct {
 
 // OpsSessionOpenPayload initiates a TTL-limited ephemeral operations session.
 type OpsSessionOpenPayload struct {
-	SessionID  string `json:"session_id"`
-	Mode       string `json:"mode"`
-	TargetAddr string `json:"target_addr"`
-	TTLSec     int    `json:"ttl_sec"`
-	OperatorID string `json:"operator_id"`
+	SessionID    string `json:"session_id"`
+	Mode         string `json:"mode"`
+	TargetAddr   string `json:"target_addr"`
+	TTLSec       int    `json:"ttl_sec"`
+	OperatorID   string `json:"operator_id"`
+	SessionToken string `json:"session_token,omitempty"`
 }
 
 // OpsSessionClosePayload terminates an ephemeral operations session.

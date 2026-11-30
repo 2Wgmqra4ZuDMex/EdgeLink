@@ -61,16 +61,27 @@ func TestEnvelopeRoundtripAll11Types(t *testing.T) {
 				UptimeSec:      3600,
 				NginxAlive:     true,
 				SingboxAlive:   true,
+				DNSAlive:       true,
 				ActiveConns:    42,
 				AppliedVersion: 4,
+				Tunnels: []TunnelTelemetry{
+					{ID: "tun-1", Status: "connected", LatencyMS: 23},
+					{ID: "tun-2", Status: "error", LatencyMS: 0, LastError: "dial timeout"},
+				},
 			},
 			verify: func(t *testing.T, env *Envelope) {
 				got, err := DecodePayload[HeartbeatTelemetryPayload](env)
 				if err != nil {
 					t.Fatalf("DecodePayload HeartbeatTelemetry failed: %v", err)
 				}
-				if got.ActiveConns != 42 || !got.SingboxAlive {
+				if got.ActiveConns != 42 || !got.SingboxAlive || !got.DNSAlive || len(got.Tunnels) != 2 {
 					t.Fatalf("unexpected HeartbeatTelemetryPayload: %+v", got)
+				}
+				if got.Tunnels[0].ID != "tun-1" || got.Tunnels[0].Status != "connected" || got.Tunnels[0].LatencyMS != 23 {
+					t.Fatalf("unexpected Tunnels[0]: %+v", got.Tunnels[0])
+				}
+				if got.Tunnels[1].LastError != "dial timeout" {
+					t.Fatalf("unexpected Tunnels[1]: %+v", got.Tunnels[1])
 				}
 			},
 		},
@@ -201,18 +212,19 @@ func TestEnvelopeRoundtripAll11Types(t *testing.T) {
 		{
 			msgType: TypeOpsSessionOpen,
 			payload: OpsSessionOpenPayload{
-				SessionID:  "ops-1",
-				Mode:       "reverse_ssh_tcp",
-				TargetAddr: "127.0.0.1:22",
-				TTLSec:     300,
-				OperatorID: "admin-1",
+				SessionID:    "ops-1",
+				Mode:         "reverse_ssh_tcp",
+				TargetAddr:   "127.0.0.1:22",
+				TTLSec:       300,
+				OperatorID:   "admin-1",
+				SessionToken: "ops-tok-secret",
 			},
 			verify: func(t *testing.T, env *Envelope) {
 				got, err := DecodePayload[OpsSessionOpenPayload](env)
 				if err != nil {
 					t.Fatalf("DecodePayload OpsSessionOpen failed: %v", err)
 				}
-				if got.TargetAddr != "127.0.0.1:22" || got.TTLSec != 300 {
+				if got.TargetAddr != "127.0.0.1:22" || got.TTLSec != 300 || got.SessionToken != "ops-tok-secret" {
 					t.Fatalf("unexpected OpsSessionOpenPayload: %+v", got)
 				}
 			},
@@ -336,5 +348,51 @@ func TestIsValidMessageType(t *testing.T) {
 		if IsValidMessageType(invalid) {
 			t.Fatalf("expected IsValidMessageType(%q) == false", invalid)
 		}
+	}
+}
+
+func TestAdditiveFieldsBackwardsCompatibility(t *testing.T) {
+	// Legacy heartbeat without dns_alive or tunnels decodes cleanly.
+	legacyHB := `{"proto_version":1,"id":"e1","type":"heartbeat.telemetry","ts":1700000000,"machine_id":"m1","payload":{"cpu_pct":10.0,"mem_used_bytes":100,"mem_total_bytes":200,"uptime_sec":60,"nginx_alive":true,"singbox_alive":true,"active_conns":5,"applied_version":2}}`
+	env, err := DecodeEnvelope([]byte(legacyHB))
+	if err != nil {
+		t.Fatalf("DecodeEnvelope legacy heartbeat failed: %v", err)
+	}
+	hb, err := DecodePayload[HeartbeatTelemetryPayload](env)
+	if err != nil {
+		t.Fatalf("DecodePayload legacy heartbeat failed: %v", err)
+	}
+	if hb.DNSAlive || len(hb.Tunnels) != 0 || hb.ActiveConns != 5 {
+		t.Fatalf("unexpected legacy heartbeat decoded: %+v", hb)
+	}
+
+	// Zero-valued DNSAlive / Tunnels omit optional keys.
+	hbBytes, err := json.Marshal(HeartbeatTelemetryPayload{ActiveConns: 1})
+	if err != nil {
+		t.Fatalf("json.Marshal heartbeat failed: %v", err)
+	}
+	var hbMap map[string]any
+	if err := json.Unmarshal(hbBytes, &hbMap); err != nil {
+		t.Fatalf("json.Unmarshal heartbeat map failed: %v", err)
+	}
+	if _, ok := hbMap["dns_alive"]; ok {
+		t.Fatalf("expected dns_alive omitted when false, got %s", string(hbBytes))
+	}
+	if _, ok := hbMap["tunnels"]; ok {
+		t.Fatalf("expected tunnels omitted when nil, got %s", string(hbBytes))
+	}
+
+	// Legacy ops.session_open without session_token decodes cleanly.
+	legacyOpen := `{"proto_version":1,"id":"e2","type":"ops.session_open","ts":1700000000,"machine_id":"m1","payload":{"session_id":"s1","mode":"web_pty","target_addr":"","ttl_sec":300,"operator_id":"admin"}}`
+	envOpen, err := DecodeEnvelope([]byte(legacyOpen))
+	if err != nil {
+		t.Fatalf("DecodeEnvelope legacy ops_open failed: %v", err)
+	}
+	openP, err := DecodePayload[OpsSessionOpenPayload](envOpen)
+	if err != nil {
+		t.Fatalf("DecodePayload legacy ops_open failed: %v", err)
+	}
+	if openP.SessionToken != "" || openP.SessionID != "s1" {
+		t.Fatalf("unexpected legacy OpsSessionOpenPayload: %+v", openP)
 	}
 }

@@ -41,6 +41,7 @@ type Store interface {
 	CreateOutbound(ctx context.Context, out *Outbound) error
 	GetOutbound(ctx context.Context, id string) (*Outbound, error)
 	ListOutboundsByMachine(ctx context.Context, machineID string) ([]Outbound, error)
+	ListOutbounds(ctx context.Context) ([]Outbound, error)
 	UpdateOutbound(ctx context.Context, out *Outbound) error
 	DeleteOutbound(ctx context.Context, id string) error
 
@@ -48,6 +49,7 @@ type Store interface {
 	CreateRouteRule(ctx context.Context, rule *RouteRule) error
 	GetRouteRule(ctx context.Context, id string) (*RouteRule, error)
 	ListRouteRulesByMachine(ctx context.Context, machineID string) ([]RouteRule, error)
+	ListRouteRules(ctx context.Context) ([]RouteRule, error)
 	UpdateRouteRule(ctx context.Context, rule *RouteRule) error
 	DeleteRouteRule(ctx context.Context, id string) error
 
@@ -55,8 +57,16 @@ type Store interface {
 	CreateReverseTunnel(ctx context.Context, tun *ReverseTunnel) error
 	GetReverseTunnel(ctx context.Context, id string) (*ReverseTunnel, error)
 	ListReverseTunnelsByMachine(ctx context.Context, machineID string) ([]ReverseTunnel, error)
+	ListReverseTunnels(ctx context.Context) ([]ReverseTunnel, error)
 	UpdateReverseTunnel(ctx context.Context, tun *ReverseTunnel) error
+	UpdateReverseTunnelStatus(ctx context.Context, id, status string, latencyMS int, lastConnectedAt *time.Time) error
 	DeleteReverseTunnel(ctx context.Context, id string) error
+
+	// OpsAuditLogs
+	CreateOpsAuditLog(ctx context.Context, entry *OpsAuditLog) error
+	GetOpsAuditLogBySessionID(ctx context.Context, sessionID string) (*OpsAuditLog, error)
+	ListOpsAuditLogs(ctx context.Context, machineID string, limit int) ([]OpsAuditLog, error)
+	CloseOpsAuditLog(ctx context.Context, sessionID, status, closeReason string, bytesTX, bytesRX int64, closedAt time.Time) error
 
 	// Nodes & UserGroups
 	CreateNode(ctx context.Context, n *Node) error

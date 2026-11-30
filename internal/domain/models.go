@@ -49,6 +49,17 @@ func (m DNSMode) Valid() bool {
 	return m == DNSModeSystem || m == DNSModeUnboundLocal || m == DNSModeKnotLocal
 }
 
+type OpsSessionMode string
+
+const (
+	OpsSessionModeWebPTY        OpsSessionMode = "web_pty"
+	OpsSessionModeReverseSSHTCP OpsSessionMode = "reverse_ssh_tcp"
+)
+
+func (m OpsSessionMode) Valid() bool {
+	return m == OpsSessionModeWebPTY || m == OpsSessionModeReverseSSHTCP
+}
+
 type MachineStatus string
 
 const (
@@ -179,6 +190,7 @@ type Machine struct {
 	NetworkMode      NetworkMode   `json:"network_mode"`
 	Edge443Mode      Edge443Mode   `json:"edge_443_mode"`
 	DNSMode          DNSMode       `json:"dns_mode"`
+	DNSSettingsJSON  string        `json:"dns_settings_json"`
 	OpsSSHEnabled    bool          `json:"ops_ssh_enabled"`
 	TokenHash        string        `json:"-"`
 	Status           MachineStatus `json:"status"`
@@ -190,6 +202,24 @@ type Machine struct {
 	TelemetryJSON    string        `json:"telemetry_json"`
 	CreatedAt        time.Time     `json:"created_at"`
 	UpdatedAt        time.Time     `json:"updated_at"`
+}
+
+// OpsAuditLog records the lifecycle and byte accounting of an ephemeral operations session.
+type OpsAuditLog struct {
+	ID          string         `json:"id"`
+	SessionID   string         `json:"session_id"`
+	MachineID   string         `json:"machine_id"`
+	OperatorID  string         `json:"operator_id"`
+	Mode        OpsSessionMode `json:"mode"`
+	TargetAddr  string         `json:"target_addr"`
+	TTLSec      int            `json:"ttl_sec"`
+	Status      string         `json:"status"`
+	CloseReason string         `json:"close_reason"`
+	BytesTX     int64          `json:"bytes_tx"`
+	BytesRX     int64          `json:"bytes_rx"`
+	OpenedAt    time.Time      `json:"opened_at"`
+	ExpiresAt   time.Time      `json:"expires_at"`
+	ClosedAt    *time.Time     `json:"closed_at,omitempty"`
 }
 
 // AccessCredential holds encrypted external DNS or deployment provider credentials.

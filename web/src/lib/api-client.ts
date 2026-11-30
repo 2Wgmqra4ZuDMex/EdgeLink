@@ -9,6 +9,7 @@ import type {
   ControlActionResponse,
   CreateMachineResponse,
   DNSMode,
+  DNSPreviewResponse,
   Edge443Mode,
   Inbound,
   Machine,
@@ -19,8 +20,17 @@ import type {
   NginxPreviewResponse,
   NginxTemplateID,
   Node,
+  OpsAuditLog,
+  OpsSessionCreateRequest,
+  OpsSessionInfo,
+  Outbound,
+  OutboundPayload,
   RealityKeypairResponse,
   ResetStrategy,
+  ReverseTunnel,
+  ReverseTunnelPayload,
+  RouteRule,
+  RouteRulePayload,
   TLSMode,
   TrafficBucket,
   TrafficLog,
@@ -144,6 +154,7 @@ export interface MachinePayload {
   network_mode?: NetworkMode;
   edge_443_mode?: Edge443Mode;
   dns_mode?: DNSMode;
+  dns_settings_json?: string;
   ops_ssh_enabled?: boolean;
 }
 
@@ -311,6 +322,94 @@ export const api = {
       request<ControlActionResponse>(`/machines/${encodeURIComponent(id)}/control`, {
         method: "POST",
         body: JSON.stringify(params ? { action, params } : { action }),
+      }),
+    previewDNS: (
+      id: string,
+      data?: { dns_mode?: DNSMode; dns_settings_json?: string },
+    ) =>
+      request<DNSPreviewResponse>(`/machines/${encodeURIComponent(id)}/dns/preview`, {
+        method: "POST",
+        body: data ? JSON.stringify(data) : undefined,
+      }),
+  },
+  ops: {
+    createSession: (machineId: string, payload: OpsSessionCreateRequest) =>
+      request<OpsSessionInfo>(`/machines/${encodeURIComponent(machineId)}/ops/sessions`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    listSessions: (machineId: string) =>
+      request<OpsSessionInfo[]>(`/machines/${encodeURIComponent(machineId)}/ops/sessions`),
+    closeSession: (machineId: string, sessionId: string) =>
+      request<{ ok: boolean; session_id: string }>(
+        `/machines/${encodeURIComponent(machineId)}/ops/sessions/${encodeURIComponent(sessionId)}`,
+        {
+          method: "DELETE",
+        },
+      ),
+    listAudit: (machineId: string, limit = 50) =>
+      request<OpsAuditLog[]>(
+        `/machines/${encodeURIComponent(machineId)}/ops/audit?limit=${encodeURIComponent(String(limit))}`,
+      ),
+  },
+  outbounds: {
+    list: (machineId?: string) => {
+      const qs = machineId ? `?machine_id=${encodeURIComponent(machineId)}` : "";
+      return request<Outbound[]>(`/outbounds${qs}`);
+    },
+    create: (payload: OutboundPayload) =>
+      request<Outbound>("/outbounds", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    update: (id: string, payload: Partial<OutboundPayload>) =>
+      request<Outbound>(`/outbounds/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+    delete: (id: string) =>
+      request<{ deleted: boolean }>(`/outbounds/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  },
+  routeRules: {
+    list: (machineId?: string) => {
+      const qs = machineId ? `?machine_id=${encodeURIComponent(machineId)}` : "";
+      return request<RouteRule[]>(`/route-rules${qs}`);
+    },
+    create: (payload: RouteRulePayload) =>
+      request<RouteRule>("/route-rules", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    update: (id: string, payload: Partial<RouteRulePayload>) =>
+      request<RouteRule>(`/route-rules/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+    delete: (id: string) =>
+      request<{ deleted: boolean }>(`/route-rules/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  },
+  reverseTunnels: {
+    list: (machineId?: string) => {
+      const qs = machineId ? `?machine_id=${encodeURIComponent(machineId)}` : "";
+      return request<ReverseTunnel[]>(`/reverse-tunnels${qs}`);
+    },
+    create: (payload: ReverseTunnelPayload) =>
+      request<ReverseTunnel>("/reverse-tunnels", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    update: (id: string, payload: Partial<ReverseTunnelPayload>) =>
+      request<ReverseTunnel>(`/reverse-tunnels/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+    delete: (id: string) =>
+      request<{ deleted: boolean }>(`/reverse-tunnels/${encodeURIComponent(id)}`, {
+        method: "DELETE",
       }),
   },
   inbounds: {

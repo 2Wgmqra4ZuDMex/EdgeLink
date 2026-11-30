@@ -2,6 +2,7 @@ import type { ComponentType } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import {
   ActivityIcon,
+  GitForkIcon,
   GlobeIcon,
   LayersIcon,
   LayoutDashboardIcon,
@@ -65,7 +66,10 @@ const NAV_SECTIONS: NavSection[] = [
   },
   {
     label: "代理与订阅",
-    items: [{ path: "/inbounds", label: "协议与线路", icon: RadioIcon }],
+    items: [
+      { path: "/inbounds", label: "协议与线路", icon: RadioIcon },
+      { path: "/tunnels", label: "反向隧道与路由", icon: GitForkIcon },
+    ],
   },
   {
     label: "用户与观测",

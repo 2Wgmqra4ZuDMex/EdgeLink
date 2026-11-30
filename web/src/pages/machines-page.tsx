@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ActivityIcon,
+  KeyRoundIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
   RotateCwIcon,
   ServerIcon,
+  SquareTerminalIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -27,6 +29,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import {
   Sheet,
@@ -45,8 +48,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MachineFormDialog } from "@/components/machines/machine-form-dialog";
 import { MachineInstallDialog } from "@/components/machines/machine-install-dialog";
+import { ReverseSSHDialog } from "@/components/ops/reverse-ssh-dialog";
+import { WebTerminalDialog } from "@/components/ops/web-terminal-dialog";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import {
   MachineStatusBadge,
@@ -64,6 +70,7 @@ import type {
   Machine,
   MachineCapabilities,
   MachineTelemetry,
+  OpsAuditLog,
 } from "@/types/api";
 
 export function MachinesPage() {
@@ -71,10 +78,16 @@ export function MachinesPage() {
   const [loading, setLoading] = useState(true);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [reloadingNginxId, setReloadingNginxId] = useState<string | null>(null);
+  const [reloadingDnsId, setReloadingDnsId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Machine | null>(null);
   const [createdMachine, setCreatedMachine] = useState<CreateMachineResponse | null>(null);
   const [inspectingId, setInspectingId] = useState<string | null>(null);
+  const [sheetTab, setSheetTab] = useState<"telemetry" | "audit">("telemetry");
+  const [auditLogs, setAuditLogs] = useState<OpsAuditLog[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [terminalMachine, setTerminalMachine] = useState<Machine | null>(null);
+  const [reverseSSHMachine, setReverseSSHMachine] = useState<Machine | null>(null);
   const [deleting, setDeleting] = useState<Machine | null>(null);
   const [deletePending, setDeletePending] = useState(false);
 
@@ -84,7 +97,7 @@ export function MachinesPage() {
       const list = await api.machines.list();
       setMachines(list);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "加载边缘节点失败");
+      toast.error(err instanceof Error ? err.message : "加载边缘服务器失败");
     } finally {
       setLoading(false);
     }
@@ -93,6 +106,24 @@ export function MachinesPage() {
   useEffect(() => {
     void loadMachines();
   }, [loadMachines]);
+
+  const loadAuditLogs = useCallback(async (machineId: string) => {
+    setAuditLoading(true);
+    try {
+      const logs = await api.ops.listAudit(machineId, 50);
+      setAuditLogs(logs);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "加载运维审计日志失败");
+    } finally {
+      setAuditLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (inspectingId && sheetTab === "audit") {
+      void loadAuditLogs(inspectingId);
+    }
+  }, [inspectingId, sheetTab, loadAuditLogs]);
 
   const handleSync = async (machine: Machine) => {
     setSyncingId(machine.id);
@@ -114,11 +145,11 @@ export function MachinesPage() {
     setDeletePending(true);
     try {
       await api.machines.delete(deleting.id);
-      toast.success(`边缘节点 ${deleting.name} 已删除`);
+      toast.success(`边缘服务器 ${deleting.name} 已删除`);
       setDeleting(null);
       await loadMachines();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除边缘节点失败");
+      toast.error(err instanceof Error ? err.message : "删除边缘服务器失败");
     } finally {
       setDeletePending(false);
     }
@@ -141,6 +172,23 @@ export function MachinesPage() {
     }
   };
 
+  const handleReloadDNS = async (machine: Machine) => {
+    setReloadingDnsId(machine.id);
+    try {
+      const res = await api.machines.control(machine.id, "reload_dns");
+      if (res.success) {
+        toast.success(res.message || `${machine.name} DNS 重载成功`);
+      } else {
+        toast.error(res.message || `${machine.name} DNS 重载失败`);
+      }
+      await loadMachines();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "发送重载 DNS 指令失败");
+    } finally {
+      setReloadingDnsId(null);
+    }
+  };
+
   const inspecting = inspectingId
     ? machines.find((m) => m.id === inspectingId) ?? null
     : null;
@@ -158,7 +206,7 @@ export function MachinesPage() {
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">边缘服务器 (Machines)</h1>
           <p className="text-sm text-muted-foreground">
-            管理接入中心节点的裸机/容器边缘服务器、443 共存策略、出口 DNS 及配置同步。
+            管理接入中心节点的裸机/容器边缘服务器、443 共存策略、出口 DNS、受控远程运维与配置同步。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -182,7 +230,7 @@ export function MachinesPage() {
       <Card>
         <CardHeader>
           <CardTitle>节点列表</CardTitle>
-          <CardDescription>共 {machines.length} 台边缘节点</CardDescription>
+          <CardDescription>共 {machines.length} 台边缘服务器</CardDescription>
         </CardHeader>
         <CardContent>
           {loading ? (
@@ -227,95 +275,129 @@ export function MachinesPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {machines.map((m) => (
-                  <TableRow key={m.id}>
-                    <TableCell>
-                      <div className="flex flex-col gap-0.5">
-                        <span className="font-medium">{m.name}</span>
-                        <span className="font-mono text-xs text-muted-foreground">
-                          {m.id}
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex flex-col gap-0.5">
-                        <span>{m.region || "—"}</span>
-                        <span className="font-mono text-xs text-muted-foreground">
-                          {m.public_ip || "NAT / 无公网 IP"}
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex flex-wrap gap-1">
-                        <Badge variant="outline">{m.network_mode}</Badge>
-                        <Badge variant="outline">{m.edge_443_mode}</Badge>
-                        <Badge variant="secondary">{m.dns_mode}</Badge>
-                        {m.ops_ssh_enabled ? (
-                          <Badge variant="secondary">SSH</Badge>
-                        ) : null}
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex flex-col gap-1">
-                        <MachineStatusBadge status={m.status} />
-                        <span className="text-xs text-muted-foreground">
-                          {formatDateTime(m.last_seen_at)}
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <SyncStateBadge
-                        desired={m.desired_version}
-                        applied={m.applied_version}
-                        lastError={m.last_error}
-                      />
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() => setInspectingId(m.id)}
-                        >
-                          <ActivityIcon data-icon="inline-start" />
-                          遥测
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={syncingId === m.id}
-                          onClick={() => void handleSync(m)}
-                        >
-                          {syncingId === m.id ? (
-                            <Spinner data-icon="inline-start" />
-                          ) : (
-                            <RefreshCwIcon data-icon="inline-start" />
-                          )}
-                          同步
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`编辑 ${m.name}`}
-                          onClick={() => {
-                            setEditing(m);
-                            setFormOpen(true);
-                          }}
-                        >
-                          <PencilIcon />
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="icon-xs"
-                          aria-label={`删除 ${m.name}`}
-                          onClick={() => setDeleting(m)}
-                        >
-                          <Trash2Icon />
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {machines.map((m) => {
+                  const opsReady = m.status === "online" && m.ops_ssh_enabled;
+                  return (
+                    <TableRow key={m.id}>
+                      <TableCell>
+                        <div className="flex flex-col gap-0.5">
+                          <span className="font-medium">{m.name}</span>
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {m.id}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-0.5">
+                          <span>{m.region || "—"}</span>
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {m.public_ip || "NAT / 无公网 IP"}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap gap-1">
+                          <Badge variant="outline">{m.network_mode}</Badge>
+                          <Badge variant="outline">{m.edge_443_mode}</Badge>
+                          <Badge variant="secondary">{m.dns_mode}</Badge>
+                          {m.ops_ssh_enabled ? (
+                            <Badge variant="secondary">Ops SSH</Badge>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-1">
+                          <MachineStatusBadge status={m.status} />
+                          <span className="text-xs text-muted-foreground">
+                            {formatDateTime(m.last_seen_at)}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <SyncStateBadge
+                          desired={m.desired_version}
+                          applied={m.applied_version}
+                          lastError={m.last_error}
+                        />
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={!opsReady}
+                            title={
+                              opsReady
+                                ? "打开网页运维终端"
+                                : "需要节点在线且开启按需反向运维 SSH"
+                            }
+                            onClick={() => setTerminalMachine(m)}
+                          >
+                            <SquareTerminalIcon data-icon="inline-start" />
+                            网页终端
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={!opsReady}
+                            title={
+                              opsReady
+                                ? "创建临时反向 SSH 隧道"
+                                : "需要节点在线且开启按需反向运维 SSH"
+                            }
+                            onClick={() => setReverseSSHMachine(m)}
+                          >
+                            <KeyRoundIcon data-icon="inline-start" />
+                            临时 SSH
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            onClick={() => {
+                              setSheetTab("telemetry");
+                              setInspectingId(m.id);
+                            }}
+                          >
+                            <ActivityIcon data-icon="inline-start" />
+                            遥测
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={syncingId === m.id}
+                            onClick={() => void handleSync(m)}
+                          >
+                            {syncingId === m.id ? (
+                              <Spinner data-icon="inline-start" />
+                            ) : (
+                              <RefreshCwIcon data-icon="inline-start" />
+                            )}
+                            同步
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`编辑 ${m.name}`}
+                            onClick={() => {
+                              setEditing(m);
+                              setFormOpen(true);
+                            }}
+                          >
+                            <PencilIcon />
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            size="icon-xs"
+                            aria-label={`删除 ${m.name}`}
+                            onClick={() => setDeleting(m)}
+                          >
+                            <Trash2Icon />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}
@@ -340,6 +422,26 @@ export function MachinesPage() {
         onClose={() => setCreatedMachine(null)}
       />
 
+      <WebTerminalDialog
+        open={terminalMachine !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setTerminalMachine(null);
+          }
+        }}
+        machine={terminalMachine}
+      />
+
+      <ReverseSSHDialog
+        open={reverseSSHMachine !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setReverseSSHMachine(null);
+          }
+        }}
+        machine={reverseSSHMachine}
+      />
+
       <Sheet
         open={inspecting !== null}
         onOpenChange={(open) => {
@@ -348,89 +450,278 @@ export function MachinesPage() {
           }
         }}
       >
-        <SheetContent>
+        <SheetContent className="sm:max-w-lg">
           <SheetHeader>
-            <SheetTitle>节点遥测与能力 ({inspecting?.name ?? ""})</SheetTitle>
+            <SheetTitle>节点遥测与运维 ({inspecting?.name ?? ""})</SheetTitle>
             <SheetDescription>
-              由 edgelink-agent 上报的运行状态与系统信息。
+              由 edgelink-agent 上报的运行状态、本地 DNS / 隧道状态与运维审计日志。
             </SheetDescription>
           </SheetHeader>
           {inspecting ? (
-            <div className="flex flex-col gap-4 px-4 pb-6 text-sm">
-              {inspecting.last_error ? (
-                <Alert variant="destructive">
-                  <AlertTitle>最近同步错误</AlertTitle>
-                  <AlertDescription>{inspecting.last_error}</AlertDescription>
-                </Alert>
-              ) : null}
+            <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-4 pb-6 text-sm">
+              <Tabs
+                value={sheetTab}
+                onValueChange={(v) => {
+                  if (v === "telemetry" || v === "audit") {
+                    setSheetTab(v);
+                  }
+                }}
+              >
+                <TabsList className="w-full">
+                  <TabsTrigger value="telemetry">遥测与控制</TabsTrigger>
+                  <TabsTrigger value="audit">运维审计日志</TabsTrigger>
+                </TabsList>
 
-              <div className="flex flex-col gap-2">
-                <h3 className="font-medium">实时遥测</h3>
-                <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
-                  <span className="text-muted-foreground">sing-box 存活</span>
-                  <span>{telemetry.singbox_alive ? "运行中" : "未运行 / 未知"}</span>
-                  <span className="text-muted-foreground">Nginx 存活</span>
-                  <span>{telemetry.nginx_alive ? "运行中" : "未运行 / 未知"}</span>
-                  <span className="text-muted-foreground">已应用版本</span>
-                  <span>v{telemetry.applied_version ?? inspecting.applied_version}</span>
-                  <span className="text-muted-foreground">运行时长</span>
-                  <span>{formatUptime(telemetry.uptime_sec)}</span>
-                  <span className="text-muted-foreground">活跃连接</span>
-                  <span>{telemetry.active_conns ?? 0}</span>
-                  <span className="text-muted-foreground">内存占用</span>
-                  <span>
-                    {telemetry.mem_used_bytes
-                      ? `${formatBytes(telemetry.mem_used_bytes)} / ${formatBytes(telemetry.mem_total_bytes ?? 0)}`
-                      : "—"}
-                  </span>
-                </div>
-              </div>
+                <TabsContent value="telemetry" className="flex flex-col gap-4 pt-3">
+                  {inspecting.last_error ? (
+                    <Alert variant="destructive">
+                      <AlertTitle>最近同步错误</AlertTitle>
+                      <AlertDescription>{inspecting.last_error}</AlertDescription>
+                    </Alert>
+                  ) : null}
 
-              <Separator />
+                  <div className="flex flex-col gap-2">
+                    <h3 className="font-medium">实时遥测</h3>
+                    <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
+                      <span className="text-muted-foreground">sing-box 存活</span>
+                      <span>{telemetry.singbox_alive ? "运行中" : "未运行 / 未知"}</span>
+                      <span className="text-muted-foreground">Nginx 存活</span>
+                      <span>{telemetry.nginx_alive ? "运行中" : "未运行 / 未知"}</span>
+                      <span className="text-muted-foreground">本地 DNS 存活</span>
+                      <span>
+                        {telemetry.dns_alive
+                          ? "运行中 (127.0.0.1:53)"
+                          : inspecting.dns_mode === "system"
+                            ? "系统默认 (未启用)"
+                            : "未运行 / 未知"}
+                      </span>
+                      <span className="text-muted-foreground">已应用版本</span>
+                      <span>v{telemetry.applied_version ?? inspecting.applied_version}</span>
+                      <span className="text-muted-foreground">运行时长</span>
+                      <span>{formatUptime(telemetry.uptime_sec)}</span>
+                      <span className="text-muted-foreground">活跃连接</span>
+                      <span>{telemetry.active_conns ?? 0}</span>
+                      <span className="text-muted-foreground">内存占用</span>
+                      <span>
+                        {telemetry.mem_used_bytes
+                          ? `${formatBytes(telemetry.mem_used_bytes)} / ${formatBytes(telemetry.mem_total_bytes ?? 0)}`
+                          : "—"}
+                      </span>
+                    </div>
+                  </div>
 
-              <div className="flex flex-col gap-2">
-                <h3 className="font-medium">节点能力信息</h3>
-                <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
-                  <span className="text-muted-foreground">主机名</span>
-                  <span className="truncate">{caps.hostname || "—"}</span>
-                  <span className="text-muted-foreground">系统 / 架构</span>
-                  <span>
-                    {caps.os || "—"} / {caps.arch || "—"}
-                  </span>
-                  <span className="text-muted-foreground">Agent 版本</span>
-                  <span>{caps.agent_version || "—"}</span>
-                  <span className="text-muted-foreground">sing-box 版本</span>
-                  <span>{caps.singbox_version || "—"}</span>
-                  <span className="text-muted-foreground">Nginx 版本</span>
-                  <span>{caps.nginx_version || "未安装 / —"}</span>
-                  <span className="text-muted-foreground">最近心跳</span>
-                  <span>{formatDateTime(inspecting.last_seen_at)}</span>
-                </div>
-              </div>
+                  {telemetry.tunnels && telemetry.tunnels.length > 0 ? (
+                    <>
+                      <Separator />
+                      <div className="flex flex-col gap-2">
+                        <h3 className="font-medium">隧道运行状态</h3>
+                        <div className="flex flex-col gap-2">
+                          {telemetry.tunnels.map((t) => (
+                            <div
+                              key={t.id}
+                              className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs"
+                            >
+                              <span className="font-mono truncate">{t.id}</span>
+                              <div className="flex items-center gap-2">
+                                <Badge
+                                  variant={
+                                    t.status === "connected" ? "default" : "secondary"
+                                  }
+                                >
+                                  {t.status}
+                                </Badge>
+                                <span className="font-mono text-muted-foreground">
+                                  {t.latency_ms} ms
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  ) : null}
 
-              <Separator />
+                  <Separator />
 
-              <div className="flex flex-col gap-2">
-                <h3 className="font-medium">远程服务控制</h3>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={
-                      reloadingNginxId === inspecting.id ||
-                      inspecting.status !== "online"
-                    }
-                    onClick={() => void handleReloadNginx(inspecting)}
-                  >
-                    {reloadingNginxId === inspecting.id ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <RotateCwIcon data-icon="inline-start" />
-                    )}
-                    重载 Nginx
-                  </Button>
-                </div>
-              </div>
+                  <div className="flex flex-col gap-2">
+                    <h3 className="font-medium">节点能力信息</h3>
+                    <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
+                      <span className="text-muted-foreground">主机名</span>
+                      <span className="truncate">{caps.hostname || "—"}</span>
+                      <span className="text-muted-foreground">系统 / 架构</span>
+                      <span>
+                        {caps.os || "—"} / {caps.arch || "—"}
+                      </span>
+                      <span className="text-muted-foreground">Agent 版本</span>
+                      <span>{caps.agent_version || "—"}</span>
+                      <span className="text-muted-foreground">sing-box 版本</span>
+                      <span>{caps.singbox_version || "—"}</span>
+                      <span className="text-muted-foreground">Nginx 版本</span>
+                      <span>{caps.nginx_version || "未安装 / —"}</span>
+                      <span className="text-muted-foreground">Unbound 版本</span>
+                      <span>{caps.unbound_version || "未安装 / —"}</span>
+                      <span className="text-muted-foreground">最近心跳</span>
+                      <span>{formatDateTime(inspecting.last_seen_at)}</span>
+                    </div>
+                  </div>
+
+                  <Separator />
+
+                  <div className="flex flex-col gap-2">
+                    <h3 className="font-medium">远程服务控制</h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          reloadingNginxId === inspecting.id ||
+                          inspecting.status !== "online"
+                        }
+                        onClick={() => void handleReloadNginx(inspecting)}
+                      >
+                        {reloadingNginxId === inspecting.id ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <RotateCwIcon data-icon="inline-start" />
+                        )}
+                        重载 Nginx
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          reloadingDnsId === inspecting.id ||
+                          inspecting.status !== "online"
+                        }
+                        onClick={() => void handleReloadDNS(inspecting)}
+                      >
+                        {reloadingDnsId === inspecting.id ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <RotateCwIcon data-icon="inline-start" />
+                        )}
+                        重载 DNS
+                      </Button>
+                    </div>
+                  </div>
+
+                  <Separator />
+
+                  <div className="flex flex-col gap-2">
+                    <h3 className="font-medium">按需远程运维通道</h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          inspecting.status !== "online" ||
+                          !inspecting.ops_ssh_enabled
+                        }
+                        onClick={() => setTerminalMachine(inspecting)}
+                      >
+                        <SquareTerminalIcon data-icon="inline-start" />
+                        网页终端 (Web PTY)
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          inspecting.status !== "online" ||
+                          !inspecting.ops_ssh_enabled
+                        }
+                        onClick={() => setReverseSSHMachine(inspecting)}
+                      >
+                        <KeyRoundIcon data-icon="inline-start" />
+                        临时 SSH
+                      </Button>
+                    </div>
+                    {!inspecting.ops_ssh_enabled ? (
+                      <p className="text-xs text-muted-foreground">
+                        当前节点未开启「允许按需反向运维 SSH」，请在编辑节点中开启后再发起会话。
+                      </p>
+                    ) : null}
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="audit" className="flex flex-col gap-3 pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">
+                      最近 50 条 Ops 运维会话记录
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={auditLoading}
+                      onClick={() => void loadAuditLogs(inspecting.id)}
+                    >
+                      <RefreshCwIcon data-icon="inline-start" />
+                      刷新日志
+                    </Button>
+                  </div>
+
+                  {auditLoading ? (
+                    <div className="flex flex-col gap-2">
+                      <Skeleton className="h-12 w-full" />
+                      <Skeleton className="h-12 w-full" />
+                    </div>
+                  ) : auditLogs.length === 0 ? (
+                    <div className="rounded-lg border p-6 text-center text-xs text-muted-foreground">
+                      该边缘服务器暂无运维会话审计记录。
+                    </div>
+                  ) : (
+                    <ScrollArea className="max-h-[60vh]">
+                      <div className="flex flex-col gap-2">
+                        {auditLogs.map((log) => (
+                          <div
+                            key={log.id}
+                            className="flex flex-col gap-1.5 rounded-lg border p-3 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <Badge variant="outline">
+                                  {log.mode === "web_pty"
+                                    ? "Web PTY"
+                                    : "Reverse SSH"}
+                                </Badge>
+                                <Badge
+                                  variant={
+                                    log.status === "active"
+                                      ? "default"
+                                      : log.status === "failed"
+                                        ? "destructive"
+                                        : "secondary"
+                                  }
+                                >
+                                  {log.status}
+                                </Badge>
+                              </div>
+                              <span className="font-mono text-muted-foreground">
+                                TTL {log.ttl_sec}s
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                              <span>
+                                操作员: {log.operator_id || "admin"} · 目标:{" "}
+                                {log.target_addr}
+                              </span>
+                              <span>
+                                流量: ↑{formatBytes(log.bytes_tx)} / ↓
+                                {formatBytes(log.bytes_rx)}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                              <span>开启: {formatDateTime(log.opened_at)}</span>
+                              {log.close_reason ? (
+                                <span>原因: {log.close_reason}</span>
+                              ) : null}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </ScrollArea>
+                  )}
+                </TabsContent>
+              </Tabs>
             </div>
           ) : null}
         </SheetContent>
@@ -443,8 +734,8 @@ export function MachinesPage() {
             setDeleting(null);
           }
         }}
-        title="删除边缘节点"
-        description={`确认删除边缘节点「${deleting?.name ?? ""}」吗？该节点关联的入站、节点与 WebSocket 会话将被断开或级联清理。`}
+        title="删除边缘服务器"
+        description={`确认删除边缘服务器「${deleting?.name ?? ""}」吗？该节点关联的入站、逻辑节点与 WebSocket 会话将被断开或级联清理。`}
         confirmLabel="确认删除"
         pending={deletePending}
         onConfirm={handleDelete}

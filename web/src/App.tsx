@@ -25,6 +25,9 @@ const NginxPage = lazy(() =>
 const InboundsPage = lazy(() =>
   import("@/pages/inbounds-page").then((m) => ({ default: m.InboundsPage })),
 );
+const TunnelsPage = lazy(() =>
+  import("@/pages/tunnels-page").then((m) => ({ default: m.TunnelsPage })),
+);
 const GroupsPage = lazy(() =>
   import("@/pages/groups-page").then((m) => ({ default: m.GroupsPage })),
 );
@@ -87,6 +90,7 @@ export function App() {
           <Route path="/certificates" element={<CertificatesPage />} />
           <Route path="/nginx" element={<NginxPage />} />
           <Route path="/inbounds" element={<InboundsPage />} />
+          <Route path="/tunnels" element={<TunnelsPage />} />
           <Route path="/nodes-groups" element={<Navigate to="/inbounds" replace />} />
           <Route path="/users" element={<UsersPage />} />
           <Route path="/groups" element={<GroupsPage />} />

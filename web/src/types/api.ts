@@ -18,6 +18,7 @@ export interface Machine {
   network_mode: NetworkMode;
   edge_443_mode: Edge443Mode;
   dns_mode: DNSMode;
+  dns_settings_json?: string;
   ops_ssh_enabled: boolean;
   status: MachineStatus;
   capabilities_json: string;
@@ -45,6 +46,13 @@ export interface MachineCapabilities {
   unbound_version?: string;
 }
 
+export interface TunnelTelemetry {
+  id: string;
+  status: string;
+  latency_ms: number;
+  last_error?: string;
+}
+
 export interface MachineTelemetry {
   cpu_pct?: number;
   mem_used_bytes?: number;
@@ -52,8 +60,26 @@ export interface MachineTelemetry {
   uptime_sec?: number;
   nginx_alive?: boolean;
   singbox_alive?: boolean;
+  dns_alive?: boolean;
   active_conns?: number;
   applied_version?: number;
+  tunnels?: TunnelTelemetry[];
+}
+
+export interface DNSSettings {
+  cache_limit_mb: number;
+  do_ip6: boolean;
+  qname_minimisation: boolean;
+  prefetch: boolean;
+  edns_buffer_size: number;
+  custom_conf: string;
+}
+
+export interface DNSPreviewResponse {
+  mode: DNSMode | string;
+  listen_addr: string;
+  config_text: string;
+  sha256: string;
 }
 
 export interface Inbound {
@@ -331,6 +357,7 @@ export interface NginxPreviewResponse {
 
 export type MachineControlAction =
   | "reload_nginx"
+  | "reload_dns"
   | "restart_singbox"
   | "reload_singbox"
   | "check_status";
@@ -341,4 +368,123 @@ export interface ControlActionResponse {
   success: boolean;
   message?: string;
   data?: unknown;
+}
+
+export type OpsSessionMode = "web_pty" | "reverse_ssh_tcp";
+
+export interface OpsSessionCreateRequest {
+  mode: OpsSessionMode;
+  target_addr?: string;
+  ttl_sec?: number;
+  bind_local_tcp?: boolean;
+}
+
+export interface OpsSessionInfo {
+  session_id: string;
+  machine_id: string;
+  operator_id?: string;
+  mode: OpsSessionMode;
+  target_addr: string;
+  ttl_sec: number;
+  opened_at: string;
+  expires_at: string;
+  ws_url?: string;
+  tcp_ws_url?: string;
+  ticket?: string;
+  local_tcp_addr?: string;
+}
+
+export interface OpsAuditLog {
+  id: string;
+  session_id: string;
+  machine_id: string;
+  operator_id: string;
+  mode: OpsSessionMode;
+  target_addr: string;
+  ttl_sec: number;
+  status: string;
+  close_reason: string;
+  bytes_tx: number;
+  bytes_rx: number;
+  opened_at: string;
+  expires_at: string;
+  closed_at?: string;
+}
+
+export type OutboundType =
+  | "direct"
+  | "block"
+  | "socks"
+  | "vless"
+  | "wireguard"
+  | "selector";
+
+export interface Outbound {
+  id: string;
+  machine_id: string;
+  tag: string;
+  type: OutboundType;
+  detour_outbound_id?: string | null;
+  settings_json: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OutboundPayload {
+  machine_id: string;
+  tag: string;
+  type: OutboundType;
+  detour_outbound_id?: string | null;
+  settings_json?: string;
+  enabled?: boolean;
+}
+
+export interface RouteRule {
+  id: string;
+  machine_id: string;
+  priority: number;
+  match_json: string;
+  outbound_tag: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RouteRulePayload {
+  machine_id: string;
+  priority: number;
+  match_json?: string;
+  outbound_tag: string;
+  enabled?: boolean;
+}
+
+export type TunnelTransport = "wireguard" | "wss_yamux";
+
+export interface ReverseTunnel {
+  id: string;
+  name: string;
+  entry_machine_id: string;
+  target_machine_id: string;
+  transport: TunnelTransport;
+  entry_listen_endpoint: string;
+  entry_local_port: number;
+  target_inbound_id: string;
+  status: string;
+  latency_ms: number;
+  last_connected_at?: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReverseTunnelPayload {
+  name: string;
+  entry_machine_id: string;
+  target_machine_id: string;
+  transport: TunnelTransport;
+  entry_listen_endpoint: string;
+  entry_local_port: number;
+  target_inbound_id: string;
+  enabled?: boolean;
 }

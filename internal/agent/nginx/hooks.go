@@ -92,6 +92,10 @@ func (m *HostManager) httpBridgePath() string {
 	return filepath.Join(m.cfg.ConfDDir, httpBridgeFilename)
 }
 
+func isNginxTempFile(name string) bool {
+	return strings.HasPrefix(name, ".edgelink-nginx-") && strings.HasSuffix(name, ".tmp")
+}
+
 func (m *HostManager) hasManagedArtifacts() bool {
 	for _, sub := range managedSubdirs {
 		dir := filepath.Join(m.cfg.ManagedDir, sub)
@@ -100,7 +104,7 @@ func (m *HostManager) hasManagedArtifacts() bool {
 			if err != nil {
 				return nil
 			}
-			if !d.IsDir() {
+			if !d.IsDir() && !isNginxTempFile(d.Name()) {
 				found = true
 				return fs.SkipAll
 			}
@@ -258,7 +262,7 @@ func (m *HostManager) takeSnapshot() (*hostSnapshot, error) {
 			if werr != nil {
 				return werr
 			}
-			if d.IsDir() {
+			if d.IsDir() || isNginxTempFile(d.Name()) {
 				return nil
 			}
 			fsnap, rerr := readFileSnapshot(path)

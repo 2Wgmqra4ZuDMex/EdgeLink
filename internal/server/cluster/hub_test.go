@@ -1174,3 +1174,89 @@ func TestHub_SendControlAction_RoundTripAndOffline(t *testing.T) {
 		t.Fatalf("pendingCtrl not cleaned up after disconnect: len=%d", pendingLen)
 	}
 }
+
+func TestHub_NotifyMachineAndRollbackSuppressImmediateHeartbeatResync(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const tok = "suppress-resync-tok"
+	m := &domain.Machine{
+		Name:      "edge-suppress-resync",
+		TokenHash: crypto.HashToken(tok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler())
+	defer func() { _ = hub.Close() }()
+
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.1.0",
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	// 1. Bump DesiredVersion to 2 and push via NotifyMachine.
+	if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion(2): %v", err)
+	}
+	if err := hub.NotifyMachine(ctx, m.ID); err != nil {
+		t.Fatalf("NotifyMachine(2): %v", err)
+	}
+	env2, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+	if err != nil || env2.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("expected NotifyMachine sync.desired_state(2), got err=%v env=%v", err, env2)
+	}
+
+	// Immediate heartbeat with AppliedVersion=1 < DesiredVersion=2 must NOT trigger a duplicate v2 push.
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      5,
+		AppliedVersion: 1,
+	})
+	// Also report rolled_back for v2 and send another heartbeat; still must NOT re-push v2 within cooldown.
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: 2,
+		AppliedVersion: 1,
+		Status:         "rolled_back",
+		ErrorMessage:   "nginx -t failed",
+	})
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      6,
+		AppliedVersion: 1,
+	})
+
+	//Wait briefly for hub read loop to process those frames, then bump to v3 without NotifyMachine.
+	// If any duplicate v2 had been enqueued, we would read DesiredVersion=2 before DesiredVersion=3.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetMachine(ctx, m.ID)
+		if cur != nil && cur.LastError == "nginx -t failed" && strings.Contains(cur.TelemetryJSON, `"uptime_sec":6`) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion(3): %v", err)
+	}
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      7,
+		AppliedVersion: 1,
+	})
+	env3, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+	if err != nil || env3.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("expected sync.desired_state(3) after missed push, got err=%v env=%v", err, env3)
+	}
+	p3, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env3)
+	if err != nil || p3.DesiredVersion != 3 {
+		t.Fatalf("expected DesiredVersion=3 (no duplicate v2 in between), got %+v err=%v", p3, err)
+	}
+}

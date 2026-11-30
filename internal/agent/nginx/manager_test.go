@@ -1287,3 +1287,46 @@ http {
 		t.Fatalf("expected quoted \"include\" keyword not to be treated as active directive")
 	}
 }
+
+func TestHostManager_TempFilesNotSnapshottedAndCleanedUp(t *testing.T) {
+	cfg, _, _, managed := newTestConfig(t)
+	failTest := false
+	mgr := NewHostManager(cfg)
+	mgr.goos = "linux"
+	mgr.lookPath = func(file string) (string, error) {
+		if file == "nginx" {
+			return "/usr/sbin/nginx", nil
+		}
+		return "", errors.New("not found")
+	}
+	mgr.runCmd = func(_ context.Context, _ []string, _ string, args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		if failTest && (joined == "-t" || strings.HasSuffix(joined, " -t")) {
+			return "nginx: [emerg] bad directive", errors.New("exit status 1")
+		}
+		return "", nil
+	}
+	mgr.aliveProbe = func(context.Context) bool { return true }
+
+	// Seed an orphaned temp file inside ManagedDir/http before Apply.
+	httpDir := filepath.Join(managed, "http")
+	if err := os.MkdirAll(httpDir, 0o755); err != nil {
+		t.Fatalf("mkdir httpDir: %v", err)
+	}
+	orphanTmp := filepath.Join(httpDir, ".edgelink-nginx-orphan.tmp")
+	if err := os.WriteFile(orphanTmp, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("write orphan tmp: %v", err)
+	}
+
+	// Failing apply must NOT snapshot or restore the orphan temp file on rollback.
+	failTest = true
+	_, err := mgr.Apply(context.Background(), &protocol.DesiredNginx{
+		Sites: []protocol.DesiredNginxFile{makeNginxFile("bad.conf", "bad")},
+	}, false)
+	if err == nil {
+		t.Fatal("expected rollback error")
+	}
+	if _, statErr := os.Stat(orphanTmp); !os.IsNotExist(statErr) {
+		t.Fatalf("expected orphan temp file removed and NOT restored on rollback, stat err=%v", statErr)
+	}
+}

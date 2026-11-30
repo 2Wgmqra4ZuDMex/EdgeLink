@@ -191,6 +191,30 @@ type agentConn struct {
 	heartbeatResyncStreak      int
 }
 
+func (c *agentConn) recordPush(desiredVer int64, now time.Time) {
+	c.pushMu.Lock()
+	defer c.pushMu.Unlock()
+	c.recordPushLocked(desiredVer, now)
+}
+
+func (c *agentConn) recordPushLocked(desiredVer int64, now time.Time) {
+	if desiredVer <= 0 {
+		return
+	}
+	if desiredVer != c.lastHeartbeatResyncDesired {
+		c.lastHeartbeatResyncDesired = desiredVer
+		c.lastHeartbeatResyncAt = now
+		c.heartbeatResyncStreak = 1
+		return
+	}
+	if c.lastHeartbeatResyncAt.IsZero() {
+		c.lastHeartbeatResyncAt = now
+	}
+	if c.heartbeatResyncStreak <= 0 {
+		c.heartbeatResyncStreak = 1
+	}
+}
+
 func (c *agentConn) shouldResyncOnHeartbeat(desiredVer, appliedVer int64, now time.Time) bool {
 	c.pushMu.Lock()
 	defer c.pushMu.Unlock()
@@ -410,7 +434,7 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 
 	if needFullSync {
 		opCtx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
-		if err := h.pushDesiredStateLocked(opCtx, ac); err != nil {
+		if _, err := h.pushDesiredStateLocked(opCtx, ac); err != nil {
 			h.logger.Printf("hub: initial sync compile failed for machine %s: %v", machine.ID, err)
 		}
 		cancel()
@@ -609,6 +633,9 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			if gErr == nil && cur != nil {
 				if payload.DesiredVersion > 0 && cur.AppliedVersion > 0 && payload.DesiredVersion <= cur.AppliedVersion {
 					return
+				}
+				if payload.DesiredVersion > 0 {
+					ac.recordPush(payload.DesiredVersion, time.Now().UTC())
 				}
 				_ = h.store.MarkMachineAppliedVersion(ctx, machineID, cur.AppliedVersion, payload.ErrorMessage)
 			}
@@ -1009,24 +1036,28 @@ func (h *Hub) withACMECertFallback(in domain.Inbound, certPaths map[string]compi
 func (h *Hub) pushDesiredStateToConn(ctx context.Context, ac *agentConn) error {
 	ac.pushMu.Lock()
 	defer ac.pushMu.Unlock()
-	return h.pushDesiredStateLocked(ctx, ac)
+	pushedVer, err := h.pushDesiredStateLocked(ctx, ac)
+	if err == nil && pushedVer > 0 {
+		ac.recordPushLocked(pushedVer, time.Now().UTC())
+	}
+	return err
 }
 
-func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) error {
+func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64, error) {
 	desired, err := h.CompileDesiredState(ctx, ac.machineID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if desired.DesiredVersion > 0 && ac.lastPushedVersion > 0 && desired.DesiredVersion < ac.lastPushedVersion {
-		return nil
+		return 0, nil
 	}
 	if err := h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired); err != nil {
-		return err
+		return 0, err
 	}
 	if desired.DesiredVersion > ac.lastPushedVersion {
 		ac.lastPushedVersion = desired.DesiredVersion
 	}
-	return nil
+	return desired.DesiredVersion, nil
 }
 
 func (h *Hub) sendEnvelope(ac *agentConn, msgType, machineID string, payload any) error {

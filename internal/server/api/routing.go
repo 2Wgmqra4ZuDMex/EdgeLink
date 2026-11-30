@@ -1,0 +1,1383 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"edgelink/internal/domain"
+	"edgelink/internal/pkg/crypto"
+	"edgelink/internal/server/compiler"
+)
+
+// ============================================================================
+// Outbounds CRUD (/api/outbounds)
+// ============================================================================
+
+type outboundCreateRequest struct {
+	MachineID        string              `json:"machine_id"`
+	Tag              string              `json:"tag"`
+	Type             domain.OutboundType `json:"type"`
+	DetourOutboundID *string             `json:"detour_outbound_id"`
+	SettingsJSON     string              `json:"settings_json"`
+	Enabled          *bool               `json:"enabled"`
+}
+
+type outboundUpdateRequest struct {
+	MachineID        *string              `json:"machine_id"`
+	Tag              *string              `json:"tag"`
+	Type             *domain.OutboundType `json:"type"`
+	DetourOutboundID nullableString       `json:"detour_outbound_id"`
+	SettingsJSON     *string              `json:"settings_json"`
+	Enabled          *bool                `json:"enabled"`
+}
+
+func isValidOutboundType(t domain.OutboundType) bool {
+	switch t {
+	case domain.OutboundTypeDirect,
+		domain.OutboundTypeBlock,
+		domain.OutboundTypeSocks,
+		domain.OutboundTypeVLESS,
+		domain.OutboundTypeWireGuard,
+		domain.OutboundTypeSelector:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) routeOutbounds(w http.ResponseWriter, r *http.Request, rest []string) {
+	switch len(rest) {
+	case 0:
+		switch r.Method {
+		case http.MethodGet:
+			s.handleListOutbounds(w, r)
+		case http.MethodPost:
+			s.handleCreateOutbound(w, r)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	case 1:
+		id := rest[0]
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGetOutbound(w, r, id)
+		case http.MethodPut, http.MethodPatch:
+			s.handleUpdateOutbound(w, r, id)
+		case http.MethodDelete:
+			s.handleDeleteOutbound(w, r, id)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	default:
+		writeJSONError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func (s *Server) handleListOutbounds(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	machineID := strings.TrimSpace(r.URL.Query().Get("machine_id"))
+	var (
+		items []domain.Outbound
+		err   error
+	)
+	if machineID != "" {
+		items, err = s.store.ListOutboundsByMachine(ctx, machineID)
+	} else {
+		items, err = s.store.ListOutbounds(ctx)
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if items == nil {
+		items = []domain.Outbound{}
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetOutbound(w http.ResponseWriter, r *http.Request, id string) {
+	out, err := s.store.GetOutbound(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req outboundCreateRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	machineID := strings.TrimSpace(req.MachineID)
+	if machineID == "" {
+		writeJSONError(w, http.StatusBadRequest, "machine_id is required")
+		return
+	}
+	if _, err := s.store.GetMachine(ctx, machineID); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	tag := strings.TrimSpace(req.Tag)
+	if tag == "" {
+		writeJSONError(w, http.StatusBadRequest, "tag is required")
+		return
+	}
+	if !isValidOutboundType(req.Type) {
+		writeJSONError(w, http.StatusBadRequest, "invalid outbound type")
+		return
+	}
+	settingsJSON, err := normalizeJSONObjectString(req.SettingsJSON)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid settings_json")
+		return
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	var detourID *string
+	if req.DetourOutboundID != nil {
+		if trimmed := strings.TrimSpace(*req.DetourOutboundID); trimmed != "" {
+			detourID = &trimmed
+		}
+	}
+
+	existing, err := s.store.ListOutboundsByMachine(ctx, machineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	for _, item := range existing {
+		if strings.TrimSpace(item.Tag) == tag {
+			writeDomainError(w, fmt.Errorf("%w: outbound tag %q already exists on machine %s", domain.ErrConflict, tag, machineID))
+			return
+		}
+	}
+
+	candidate := &domain.Outbound{
+		ID:               uuid.NewString(),
+		MachineID:        machineID,
+		Tag:              tag,
+		Type:             req.Type,
+		DetourOutboundID: detourID,
+		SettingsJSON:     settingsJSON,
+		Enabled:          enabled,
+	}
+
+	merged := append(append([]domain.Outbound(nil), existing...), *candidate)
+	if err := s.validateOutboundDetour(ctx, candidate, merged); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.dryRunCompileMachine(ctx, machineID, machineCompileOverrides{outbounds: merged}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	if err := s.store.CreateOutbound(ctx, candidate); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, candidate.MachineID)
+	writeJSON(w, http.StatusCreated, candidate)
+}
+
+func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
+	cur, err := s.store.GetOutbound(ctx, id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	oldMachineID := cur.MachineID
+
+	var req outboundUpdateRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	if req.MachineID != nil {
+		mid := strings.TrimSpace(*req.MachineID)
+		if mid == "" {
+			writeJSONError(w, http.StatusBadRequest, "machine_id must not be empty")
+			return
+		}
+		if _, err := s.store.GetMachine(ctx, mid); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		cur.MachineID = mid
+	}
+	if req.Tag != nil {
+		tag := strings.TrimSpace(*req.Tag)
+		if tag == "" {
+			writeJSONError(w, http.StatusBadRequest, "tag must not be empty")
+			return
+		}
+		cur.Tag = tag
+	}
+	if req.Type != nil {
+		if !isValidOutboundType(*req.Type) {
+			writeJSONError(w, http.StatusBadRequest, "invalid outbound type")
+			return
+		}
+		cur.Type = *req.Type
+	}
+	if req.DetourOutboundID.Set {
+		if req.DetourOutboundID.Value == nil || strings.TrimSpace(*req.DetourOutboundID.Value) == "" {
+			cur.DetourOutboundID = nil
+		} else {
+			trimmed := strings.TrimSpace(*req.DetourOutboundID.Value)
+			cur.DetourOutboundID = &trimmed
+		}
+	}
+	if req.SettingsJSON != nil {
+		sj, err := normalizeJSONObjectString(*req.SettingsJSON)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid settings_json")
+			return
+		}
+		cur.SettingsJSON = sj
+	} else if strings.TrimSpace(cur.SettingsJSON) == "" {
+		cur.SettingsJSON = "{}"
+	}
+	if req.Enabled != nil {
+		cur.Enabled = *req.Enabled
+	}
+
+	existingTarget, err := s.store.ListOutboundsByMachine(ctx, cur.MachineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	mergedTarget := make([]domain.Outbound, 0, len(existingTarget)+1)
+	replaced := false
+	for _, item := range existingTarget {
+		if item.ID == cur.ID {
+			mergedTarget = append(mergedTarget, *cur)
+			replaced = true
+			continue
+		}
+		if strings.TrimSpace(item.Tag) == cur.Tag {
+			writeDomainError(w, fmt.Errorf("%w: outbound tag %q already exists on machine %s", domain.ErrConflict, cur.Tag, cur.MachineID))
+			return
+		}
+		mergedTarget = append(mergedTarget, item)
+	}
+	if !replaced {
+		mergedTarget = append(mergedTarget, *cur)
+	}
+
+	if err := s.validateOutboundDetour(ctx, cur, mergedTarget); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.dryRunCompileMachine(ctx, cur.MachineID, machineCompileOverrides{outbounds: mergedTarget}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if oldMachineID != cur.MachineID {
+		oldOutbounds, err := s.store.ListOutboundsByMachine(ctx, oldMachineID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		remainingOld := make([]domain.Outbound, 0, len(oldOutbounds))
+		for _, item := range oldOutbounds {
+			if item.ID == cur.ID {
+				continue
+			}
+			if item.DetourOutboundID != nil && *item.DetourOutboundID == cur.ID {
+				writeDomainError(w, fmt.Errorf("%w: outbound %q is still referenced as detour by outbound %q on machine %s", domain.ErrConflict, cur.ID, item.Tag, oldMachineID))
+				return
+			}
+			remainingOld = append(remainingOld, item)
+		}
+		if err := s.dryRunCompileMachine(ctx, oldMachineID, machineCompileOverrides{outbounds: remainingOld}); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+
+	if err := s.store.UpdateOutbound(ctx, cur); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, oldMachineID, cur.MachineID)
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handleDeleteOutbound(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
+	cur, err := s.store.GetOutbound(ctx, id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	outbounds, err := s.store.ListOutboundsByMachine(ctx, cur.MachineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	for _, item := range outbounds {
+		if item.ID == cur.ID || !item.Enabled {
+			continue
+		}
+		if item.DetourOutboundID != nil && strings.TrimSpace(*item.DetourOutboundID) == cur.ID {
+			writeDomainError(w, fmt.Errorf("%w: outbound %q is referenced as detour by enabled outbound %q", domain.ErrConflict, cur.Tag, item.Tag))
+			return
+		}
+	}
+
+	tag := strings.TrimSpace(cur.Tag)
+	if tag != "direct" && tag != "block" && tag != "reject" {
+		rules, err := s.store.ListRouteRulesByMachine(ctx, cur.MachineID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		for _, rule := range rules {
+			if !rule.Enabled {
+				continue
+			}
+			if strings.TrimSpace(rule.OutboundTag) == tag {
+				writeDomainError(w, fmt.Errorf("%w: outbound %q is referenced by enabled route rule %q", domain.ErrConflict, tag, rule.ID))
+				return
+			}
+		}
+	}
+
+	if err := s.store.DeleteOutbound(ctx, id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, cur.MachineID)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) validateOutboundDetour(ctx context.Context, candidate *domain.Outbound, machineOutbounds []domain.Outbound) error {
+	if candidate.DetourOutboundID != nil && strings.TrimSpace(*candidate.DetourOutboundID) != "" {
+		detourID := strings.TrimSpace(*candidate.DetourOutboundID)
+		if detourID == candidate.ID {
+			return fmt.Errorf("%w: outbound %q cannot detour to itself", domain.ErrInvalidInput, candidate.Tag)
+		}
+		target, err := s.store.GetOutbound(ctx, detourID)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return fmt.Errorf("%w: detour_outbound_id %q not found", domain.ErrInvalidInput, detourID)
+			}
+			return err
+		}
+		if target.MachineID != candidate.MachineID {
+			return fmt.Errorf("%w: detour_outbound_id %q belongs to machine %q, not %q", domain.ErrInvalidInput, detourID, target.MachineID, candidate.MachineID)
+		}
+		if target.Type == domain.OutboundTypeBlock {
+			return fmt.Errorf("%w: outbound %q cannot detour through block outbound %q", domain.ErrInvalidInput, candidate.Tag, target.Tag)
+		}
+	}
+	return validateAllOutboundDetourDAG(machineOutbounds)
+}
+
+func validateAllOutboundDetourDAG(outbounds []domain.Outbound) error {
+	detourByID := make(map[string]string, len(outbounds))
+	tagByID := make(map[string]string, len(outbounds))
+	for _, out := range outbounds {
+		if out.ID == "" {
+			continue
+		}
+		tagByID[out.ID] = out.Tag
+		if out.DetourOutboundID != nil && strings.TrimSpace(*out.DetourOutboundID) != "" {
+			detourByID[out.ID] = strings.TrimSpace(*out.DetourOutboundID)
+		}
+	}
+	if len(detourByID) == 0 {
+		return nil
+	}
+
+	ids := make([]string, 0, len(detourByID))
+	for id := range detourByID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	state := make(map[string]uint8, len(outbounds)) // 0=unvisited, 1=visiting, 2=done
+	for _, start := range ids {
+		if state[start] == 2 {
+			continue
+		}
+		var path []string
+		curr := start
+		for curr != "" {
+			switch state[curr] {
+			case 2:
+				curr = ""
+			case 1:
+				return fmt.Errorf("%w: outbound detour cycle detected involving %q", domain.ErrInvalidInput, tagByID[curr])
+			default:
+				state[curr] = 1
+				path = append(path, curr)
+				curr = detourByID[curr]
+			}
+		}
+		for _, id := range path {
+			state[id] = 2
+		}
+	}
+	return nil
+}
+
+// ============================================================================
+// Route Rules CRUD (/api/route-rules)
+// ============================================================================
+
+type routeRuleCreateRequest struct {
+	MachineID   string `json:"machine_id"`
+	Priority    int    `json:"priority"`
+	MatchJSON   string `json:"match_json"`
+	OutboundTag string `json:"outbound_tag"`
+	Enabled     *bool  `json:"enabled"`
+}
+
+type routeRuleUpdateRequest struct {
+	MachineID   *string `json:"machine_id"`
+	Priority    *int    `json:"priority"`
+	MatchJSON   *string `json:"match_json"`
+	OutboundTag *string `json:"outbound_tag"`
+	Enabled     *bool   `json:"enabled"`
+}
+
+func (s *Server) routeRouteRules(w http.ResponseWriter, r *http.Request, rest []string) {
+	switch len(rest) {
+	case 0:
+		switch r.Method {
+		case http.MethodGet:
+			s.handleListRouteRules(w, r)
+		case http.MethodPost:
+			s.handleCreateRouteRule(w, r)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	case 1:
+		id := rest[0]
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGetRouteRule(w, r, id)
+		case http.MethodPut, http.MethodPatch:
+			s.handleUpdateRouteRule(w, r, id)
+		case http.MethodDelete:
+			s.handleDeleteRouteRule(w, r, id)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	default:
+		writeJSONError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func (s *Server) handleListRouteRules(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	machineID := strings.TrimSpace(r.URL.Query().Get("machine_id"))
+	var (
+		items []domain.RouteRule
+		err   error
+	)
+	if machineID != "" {
+		items, err = s.store.ListRouteRulesByMachine(ctx, machineID)
+	} else {
+		items, err = s.store.ListRouteRules(ctx)
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if items == nil {
+		items = []domain.RouteRule{}
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetRouteRule(w http.ResponseWriter, r *http.Request, id string) {
+	rule, err := s.store.GetRouteRule(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rule)
+}
+
+func (s *Server) handleCreateRouteRule(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req routeRuleCreateRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	machineID := strings.TrimSpace(req.MachineID)
+	if machineID == "" {
+		writeJSONError(w, http.StatusBadRequest, "machine_id is required")
+		return
+	}
+	if _, err := s.store.GetMachine(ctx, machineID); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if req.Priority < 0 {
+		writeJSONError(w, http.StatusBadRequest, "priority must be >= 0")
+		return
+	}
+	outboundTag := strings.TrimSpace(req.OutboundTag)
+	if outboundTag == "" {
+		writeJSONError(w, http.StatusBadRequest, "outbound_tag is required")
+		return
+	}
+	matchJSON, err := normalizeJSONObjectString(req.MatchJSON)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid match_json")
+		return
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	candidate := &domain.RouteRule{
+		ID:          uuid.NewString(),
+		MachineID:   machineID,
+		Priority:    req.Priority,
+		MatchJSON:   matchJSON,
+		OutboundTag: outboundTag,
+		Enabled:     enabled,
+	}
+
+	if err := s.validateRouteRuleCandidate(ctx, candidate); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	existingRules, err := s.store.ListRouteRulesByMachine(ctx, machineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	merged := append(append([]domain.RouteRule(nil), existingRules...), *candidate)
+	if err := s.dryRunCompileMachine(ctx, machineID, machineCompileOverrides{routeRules: merged}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	if err := s.store.CreateRouteRule(ctx, candidate); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, candidate.MachineID)
+	writeJSON(w, http.StatusCreated, candidate)
+}
+
+func (s *Server) handleUpdateRouteRule(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
+	cur, err := s.store.GetRouteRule(ctx, id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	oldMachineID := cur.MachineID
+
+	var req routeRuleUpdateRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	if req.MachineID != nil {
+		mid := strings.TrimSpace(*req.MachineID)
+		if mid == "" {
+			writeJSONError(w, http.StatusBadRequest, "machine_id must not be empty")
+			return
+		}
+		if _, err := s.store.GetMachine(ctx, mid); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		cur.MachineID = mid
+	}
+	if req.Priority != nil {
+		if *req.Priority < 0 {
+			writeJSONError(w, http.StatusBadRequest, "priority must be >= 0")
+			return
+		}
+		cur.Priority = *req.Priority
+	}
+	if req.MatchJSON != nil {
+		mj, err := normalizeJSONObjectString(*req.MatchJSON)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid match_json")
+			return
+		}
+		cur.MatchJSON = mj
+	} else if strings.TrimSpace(cur.MatchJSON) == "" {
+		cur.MatchJSON = "{}"
+	}
+	if req.OutboundTag != nil {
+		tag := strings.TrimSpace(*req.OutboundTag)
+		if tag == "" {
+			writeJSONError(w, http.StatusBadRequest, "outbound_tag must not be empty")
+			return
+		}
+		cur.OutboundTag = tag
+	}
+	if req.Enabled != nil {
+		cur.Enabled = *req.Enabled
+	}
+
+	if err := s.validateRouteRuleCandidate(ctx, cur); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	existingRules, err := s.store.ListRouteRulesByMachine(ctx, cur.MachineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	merged := make([]domain.RouteRule, 0, len(existingRules)+1)
+	replaced := false
+	for _, item := range existingRules {
+		if item.ID == cur.ID {
+			merged = append(merged, *cur)
+			replaced = true
+			continue
+		}
+		merged = append(merged, item)
+	}
+	if !replaced {
+		merged = append(merged, *cur)
+	}
+
+	if err := s.dryRunCompileMachine(ctx, cur.MachineID, machineCompileOverrides{routeRules: merged}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	if err := s.store.UpdateRouteRule(ctx, cur); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, oldMachineID, cur.MachineID)
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handleDeleteRouteRule(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
+	cur, err := s.store.GetRouteRule(ctx, id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.store.DeleteRouteRule(ctx, id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, cur.MachineID)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+// validateRouteRuleCandidate validates match_json syntax, outbound_tag existence,
+// and explicitly blocks "action": "resolve" or non-empty "domain_strategy" toward
+// any non-direct outbound even when the route rule is disabled.
+func (s *Server) validateRouteRuleCandidate(ctx context.Context, rule *domain.RouteRule) error {
+	var matchObj map[string]any
+	if err := json.Unmarshal([]byte(rule.MatchJSON), &matchObj); err != nil || matchObj == nil {
+		return fmt.Errorf("%w: match_json must be a JSON object", domain.ErrInvalidInput)
+	}
+
+	outbounds, err := s.store.ListOutboundsByMachine(ctx, rule.MachineID)
+	if err != nil {
+		return err
+	}
+
+	targetTag := strings.TrimSpace(rule.OutboundTag)
+	var (
+		matched    *domain.Outbound
+		isDirect   bool
+		knownTag   bool
+		isDisabled bool
+	)
+	for i := range outbounds {
+		if strings.TrimSpace(outbounds[i].Tag) == targetTag {
+			matched = &outbounds[i]
+			break
+		}
+	}
+	if matched != nil {
+		knownTag = true
+		isDirect = matched.Type == domain.OutboundTypeDirect
+		isDisabled = !matched.Enabled
+	} else {
+		switch targetTag {
+		case "direct":
+			knownTag = true
+			isDirect = true
+		case "block", "reject":
+			knownTag = true
+			isDirect = false
+		}
+	}
+
+	if !knownTag {
+		return fmt.Errorf("%w: route rule references unknown outbound_tag %q on machine %s", domain.ErrInvalidInput, targetTag, rule.MachineID)
+	}
+	if rule.Enabled && isDisabled && targetTag != "direct" && targetTag != "block" && targetTag != "reject" {
+		return fmt.Errorf("%w: route rule references disabled outbound_tag %q on machine %s", domain.ErrInvalidInput, targetTag, rule.MachineID)
+	}
+
+	if !isDirect {
+		if rawAction, hasAction := matchObj["action"]; hasAction && rawAction != nil {
+			if actionStr, ok := rawAction.(string); ok && strings.EqualFold(strings.TrimSpace(actionStr), "resolve") {
+				return fmt.Errorf("%w: route rule cannot set action \"resolve\" on non-direct outbound %q", domain.ErrInvalidInput, targetTag)
+			}
+		}
+		if rawStrategy, hasStrategy := matchObj["domain_strategy"]; hasStrategy && rawStrategy != nil {
+			if stratStr, ok := rawStrategy.(string); !ok || strings.TrimSpace(stratStr) != "" {
+				return fmt.Errorf("%w: route rule cannot set domain_strategy on non-direct outbound %q", domain.ErrInvalidInput, targetTag)
+			}
+		}
+	}
+	return nil
+}
+
+// ============================================================================
+// Reverse Tunnels CRUD (/api/reverse-tunnels)
+// ============================================================================
+
+type reverseTunnelCreateRequest struct {
+	Name                string                 `json:"name"`
+	EntryMachineID      string                 `json:"entry_machine_id"`
+	TargetMachineID     string                 `json:"target_machine_id"`
+	Transport           domain.TunnelTransport `json:"transport"`
+	EntryListenEndpoint string                 `json:"entry_listen_endpoint"`
+	EntryLocalPort      int                    `json:"entry_local_port"`
+	TargetInboundID     string                 `json:"target_inbound_id"`
+	Enabled             *bool                  `json:"enabled"`
+}
+
+type reverseTunnelUpdateRequest struct {
+	Name                *string                 `json:"name"`
+	EntryMachineID      *string                 `json:"entry_machine_id"`
+	TargetMachineID     *string                 `json:"target_machine_id"`
+	Transport           *domain.TunnelTransport `json:"transport"`
+	EntryListenEndpoint *string                 `json:"entry_listen_endpoint"`
+	EntryLocalPort      *int                    `json:"entry_local_port"`
+	TargetInboundID     *string                 `json:"target_inbound_id"`
+	Enabled             *bool                   `json:"enabled"`
+}
+
+func (s *Server) routeReverseTunnels(w http.ResponseWriter, r *http.Request, rest []string) {
+	switch len(rest) {
+	case 0:
+		switch r.Method {
+		case http.MethodGet:
+			s.handleListReverseTunnels(w, r)
+		case http.MethodPost:
+			s.handleCreateReverseTunnel(w, r)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	case 1:
+		id := rest[0]
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGetReverseTunnel(w, r, id)
+		case http.MethodPut, http.MethodPatch:
+			s.handleUpdateReverseTunnel(w, r, id)
+		case http.MethodDelete:
+			s.handleDeleteReverseTunnel(w, r, id)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	default:
+		writeJSONError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func (s *Server) handleListReverseTunnels(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	machineID := strings.TrimSpace(r.URL.Query().Get("machine_id"))
+	var (
+		items []domain.ReverseTunnel
+		err   error
+	)
+	if machineID != "" {
+		items, err = s.store.ListReverseTunnelsByMachine(ctx, machineID)
+	} else {
+		items, err = s.store.ListReverseTunnels(ctx)
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if items == nil {
+		items = []domain.ReverseTunnel{}
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleGetReverseTunnel(w http.ResponseWriter, r *http.Request, id string) {
+	tun, err := s.store.GetReverseTunnel(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tun)
+}
+
+func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req reverseTunnelCreateRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	tun := &domain.ReverseTunnel{
+		ID:                  uuid.NewString(),
+		Name:                strings.TrimSpace(req.Name),
+		EntryMachineID:      strings.TrimSpace(req.EntryMachineID),
+		TargetMachineID:     strings.TrimSpace(req.TargetMachineID),
+		Transport:           domain.TunnelTransport(strings.TrimSpace(string(req.Transport))),
+		EntryListenEndpoint: strings.TrimSpace(req.EntryListenEndpoint),
+		EntryLocalPort:      req.EntryLocalPort,
+		TargetInboundID:     strings.TrimSpace(req.TargetInboundID),
+		Status:              "pending",
+		Enabled:             enabled,
+	}
+
+	targetInb, err := s.validateReverseTunnelCandidate(ctx, tun, "")
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	secretEnc, err := s.generateEncryptedTunnelSecretBundle(ctx, tun.ID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	tun.SecretEnc = secretEnc
+
+	if err := s.dryRunCompileTunnelPair(ctx, tun, targetInb, "", ""); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	if err := s.store.CreateReverseTunnel(ctx, tun); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, tun.EntryMachineID, tun.TargetMachineID)
+	writeJSON(w, http.StatusCreated, tun)
+}
+
+func (s *Server) handleUpdateReverseTunnel(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
+	cur, err := s.store.GetReverseTunnel(ctx, id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	oldEntryID := cur.EntryMachineID
+	oldTargetID := cur.TargetMachineID
+
+	var req reverseTunnelUpdateRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	if req.Name != nil {
+		cur.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.EntryMachineID != nil {
+		cur.EntryMachineID = strings.TrimSpace(*req.EntryMachineID)
+	}
+	if req.TargetMachineID != nil {
+		cur.TargetMachineID = strings.TrimSpace(*req.TargetMachineID)
+	}
+	if req.Transport != nil {
+		cur.Transport = domain.TunnelTransport(strings.TrimSpace(string(*req.Transport)))
+	}
+	if req.EntryListenEndpoint != nil {
+		cur.EntryListenEndpoint = strings.TrimSpace(*req.EntryListenEndpoint)
+	}
+	if req.EntryLocalPort != nil {
+		cur.EntryLocalPort = *req.EntryLocalPort
+	}
+	if req.TargetInboundID != nil {
+		cur.TargetInboundID = strings.TrimSpace(*req.TargetInboundID)
+	}
+	if req.Enabled != nil {
+		cur.Enabled = *req.Enabled
+	}
+
+	targetInb, err := s.validateReverseTunnelCandidate(ctx, cur, cur.ID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	if strings.TrimSpace(cur.SecretEnc) == "" {
+		secretEnc, err := s.generateEncryptedTunnelSecretBundle(ctx, cur.ID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		cur.SecretEnc = secretEnc
+	}
+
+	if err := s.dryRunCompileTunnelPair(ctx, cur, targetInb, oldEntryID, oldTargetID); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	if err := s.store.UpdateReverseTunnel(ctx, cur); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, oldEntryID, oldTargetID, cur.EntryMachineID, cur.TargetMachineID)
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handleDeleteReverseTunnel(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
+	cur, err := s.store.GetReverseTunnel(ctx, id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.store.DeleteReverseTunnel(ctx, id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.bumpAndNotifyMachines(ctx, cur.EntryMachineID, cur.TargetMachineID)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain.ReverseTunnel, excludeID string) (*domain.Inbound, error) {
+	if tun.Name == "" {
+		return nil, fmt.Errorf("%w: name is required", domain.ErrInvalidInput)
+	}
+	if tun.EntryMachineID == "" || tun.TargetMachineID == "" {
+		return nil, fmt.Errorf("%w: entry_machine_id and target_machine_id are required", domain.ErrInvalidInput)
+	}
+	if tun.EntryMachineID == tun.TargetMachineID {
+		return nil, fmt.Errorf("%w: entry_machine_id and target_machine_id must differ", domain.ErrInvalidInput)
+	}
+	if _, err := s.store.GetMachine(ctx, tun.EntryMachineID); err != nil {
+		return nil, err
+	}
+	if _, err := s.store.GetMachine(ctx, tun.TargetMachineID); err != nil {
+		return nil, err
+	}
+	if !tun.Transport.Valid() {
+		return nil, fmt.Errorf("%w: invalid transport %q (expected wireguard or wss_yamux)", domain.ErrInvalidInput, tun.Transport)
+	}
+	if tun.EntryLocalPort < 1 || tun.EntryLocalPort > 65535 {
+		return nil, fmt.Errorf("%w: entry_local_port must be between 1 and 65535", domain.ErrInvalidInput)
+	}
+	if err := validateReverseTunnelEndpoint(tun.Transport, tun.EntryListenEndpoint); err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
+	}
+	if tun.TargetInboundID == "" {
+		return nil, fmt.Errorf("%w: target_inbound_id is required", domain.ErrInvalidInput)
+	}
+
+	targetInb, err := s.store.GetInbound(ctx, tun.TargetInboundID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, fmt.Errorf("%w: target_inbound_id %q not found", domain.ErrInvalidInput, tun.TargetInboundID)
+		}
+		return nil, err
+	}
+	if targetInb.MachineID != tun.TargetMachineID {
+		return nil, fmt.Errorf("%w: target_inbound_id %q belongs to machine %q, not target_machine_id %q",
+			domain.ErrInvalidInput, tun.TargetInboundID, targetInb.MachineID, tun.TargetMachineID)
+	}
+	if targetInb.ListenPort < 1 || targetInb.ListenPort > 65535 {
+		return nil, fmt.Errorf("%w: target inbound %q has invalid listen_port %d", domain.ErrInvalidInput, targetInb.ID, targetInb.ListenPort)
+	}
+
+	entryTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, tun.EntryMachineID)
+	if err != nil {
+		return nil, err
+	}
+	for _, existing := range entryTunnels {
+		if excludeID != "" && existing.ID == excludeID {
+			continue
+		}
+		if existing.EntryMachineID == tun.EntryMachineID && existing.EntryLocalPort == tun.EntryLocalPort {
+			return nil, fmt.Errorf("%w: entry_local_port %d is already used by tunnel %q on machine %s",
+				domain.ErrConflict, tun.EntryLocalPort, existing.Name, tun.EntryMachineID)
+		}
+	}
+
+	return targetInb, nil
+}
+
+func validateReverseTunnelEndpoint(transport domain.TunnelTransport, endpoint string) error {
+	raw := strings.TrimSpace(endpoint)
+	if raw == "" {
+		return errors.New("entry_listen_endpoint is required")
+	}
+	switch transport {
+	case domain.TunnelTransportWireGuard:
+		if idx := strings.Index(raw, "://"); idx >= 0 {
+			scheme := strings.ToLower(raw[:idx])
+			if scheme != "wg" && scheme != "udp" {
+				return fmt.Errorf("unsupported wireguard endpoint scheme %q", scheme)
+			}
+			raw = raw[idx+3:]
+		}
+		if strings.ContainsAny(raw, "/?#") {
+			return fmt.Errorf("invalid wireguard entry_listen_endpoint %q", endpoint)
+		}
+		host, portStr, err := net.SplitHostPort(raw)
+		if err != nil || strings.TrimSpace(host) == "" {
+			return fmt.Errorf("wireguard entry_listen_endpoint %q must be host:port or wg://host:port", endpoint)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("wireguard entry_listen_endpoint %q has invalid port %q", endpoint, portStr)
+		}
+		return nil
+
+	case domain.TunnelTransportWSSYamux:
+		u, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("invalid wss_yamux entry_listen_endpoint %q: %v", endpoint, err)
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if scheme != "ws" && scheme != "wss" {
+			return fmt.Errorf("wss_yamux entry_listen_endpoint %q must use ws:// or wss:// scheme", endpoint)
+		}
+		if strings.TrimSpace(u.Hostname()) == "" {
+			return fmt.Errorf("wss_yamux entry_listen_endpoint %q missing host", endpoint)
+		}
+		if portStr := strings.TrimSpace(u.Port()); portStr != "" {
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return fmt.Errorf("wss_yamux entry_listen_endpoint %q has invalid port %q", endpoint, portStr)
+			}
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported transport %q", transport)
+	}
+}
+
+func (s *Server) generateEncryptedTunnelSecretBundle(ctx context.Context, tunnelID string) (string, error) {
+	existing, err := s.store.ListReverseTunnels(ctx)
+	if err != nil {
+		return "", err
+	}
+	usedSubnets := make(map[string]struct{}, len(existing)*2)
+	for _, tun := range existing {
+		if strings.TrimSpace(tun.SecretEnc) == "" {
+			continue
+		}
+		bundle, dErr := compiler.DecryptTunnelSecrets(s.cfg.MasterKey, tun.SecretEnc)
+		if dErr != nil {
+			continue
+		}
+		if ip := strings.TrimSpace(bundle.EntryTunnelIP); ip != "" {
+			usedSubnets[ip] = struct{}{}
+		}
+		if ip := strings.TrimSpace(bundle.TargetTunnelIP); ip != "" {
+			usedSubnets[ip] = struct{}{}
+		}
+	}
+
+	entryIP, targetIP := compiler.AllocateTunnelSubnet(tunnelID, usedSubnets)
+	entryPriv, entryPub, err := crypto.GenerateWireGuardKeypair()
+	if err != nil {
+		return "", fmt.Errorf("generate entry wireguard keypair: %w", err)
+	}
+	targetPriv, targetPub, err := crypto.GenerateWireGuardKeypair()
+	if err != nil {
+		return "", fmt.Errorf("generate target wireguard keypair: %w", err)
+	}
+	sharedToken, err := crypto.RandomToken(32)
+	if err != nil {
+		return "", fmt.Errorf("generate tunnel shared token: %w", err)
+	}
+
+	bundle := compiler.TunnelSecretBundle{
+		EntryPrivateKey:  entryPriv,
+		EntryPublicKey:   entryPub,
+		TargetPrivateKey: targetPriv,
+		TargetPublicKey:  targetPub,
+		EntryTunnelIP:    entryIP,
+		TargetTunnelIP:   targetIP,
+		SharedToken:      sharedToken,
+	}
+	return compiler.EncryptTunnelSecrets(s.cfg.MasterKey, bundle)
+}
+
+func (s *Server) dryRunCompileTunnelPair(ctx context.Context, tun *domain.ReverseTunnel, targetInb *domain.Inbound, oldEntryID, oldTargetID string) error {
+	extraInbounds := map[string]domain.Inbound{}
+	if targetInb != nil {
+		extraInbounds[targetInb.ID] = *targetInb
+	}
+
+	// Dry-run compile entry and target machines with the candidate tunnel included.
+	for _, mid := range []string{tun.EntryMachineID, tun.TargetMachineID} {
+		existing, err := s.store.ListReverseTunnelsByMachine(ctx, mid)
+		if err != nil {
+			return err
+		}
+		merged := make([]domain.ReverseTunnel, 0, len(existing)+1)
+		replaced := false
+		for _, item := range existing {
+			if item.ID == tun.ID {
+				merged = append(merged, *tun)
+				replaced = true
+				continue
+			}
+			merged = append(merged, item)
+		}
+		if !replaced {
+			merged = append(merged, *tun)
+		}
+		if err := s.dryRunCompileMachine(ctx, mid, machineCompileOverrides{
+			reverseTunnels: merged,
+			extraInbounds:  extraInbounds,
+		}); err != nil {
+			return err
+		}
+	}
+
+	// If entry or target machine changed during an update, verify old machines still compile without this tunnel.
+	for _, oldID := range []string{oldEntryID, oldTargetID} {
+		if oldID == "" || oldID == tun.EntryMachineID || oldID == tun.TargetMachineID {
+			continue
+		}
+		existing, err := s.store.ListReverseTunnelsByMachine(ctx, oldID)
+		if err != nil {
+			return err
+		}
+		remaining := make([]domain.ReverseTunnel, 0, len(existing))
+		for _, item := range existing {
+			if item.ID != tun.ID {
+				remaining = append(remaining, item)
+			}
+		}
+		if err := s.dryRunCompileMachine(ctx, oldID, machineCompileOverrides{
+			reverseTunnels: remaining,
+		}); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ============================================================================
+// Shared Dry-Run Compile & Multi-Machine Sync Helpers
+// ============================================================================
+
+type machineCompileOverrides struct {
+	outbounds      []domain.Outbound
+	routeRules     []domain.RouteRule
+	reverseTunnels []domain.ReverseTunnel
+	extraInbounds  map[string]domain.Inbound
+}
+
+func (s *Server) dryRunCompiler() *compiler.Compiler {
+	if s.comp != nil {
+		return s.comp
+	}
+	return compiler.NewCompiler(compiler.WithDecryptKey(s.cfg.MasterKey))
+}
+
+func (s *Server) dryRunCompileMachine(ctx context.Context, machineID string, ov machineCompileOverrides) error {
+	machine, err := s.store.GetMachine(ctx, machineID)
+	if err != nil {
+		return err
+	}
+	inbounds, err := s.store.ListInboundsByMachine(ctx, machineID)
+	if err != nil {
+		return err
+	}
+
+	outbounds := ov.outbounds
+	if outbounds == nil {
+		outbounds, err = s.store.ListOutboundsByMachine(ctx, machineID)
+		if err != nil {
+			return err
+		}
+	}
+
+	rules := ov.routeRules
+	if rules == nil {
+		rules, err = s.store.ListRouteRulesByMachine(ctx, machineID)
+		if err != nil {
+			return err
+		}
+	}
+
+	tunnels := ov.reverseTunnels
+	if tunnels == nil {
+		tunnels, err = s.store.ListReverseTunnelsByMachine(ctx, machineID)
+		if err != nil {
+			return err
+		}
+	}
+
+	certPaths, err := s.buildValidationCertPaths(ctx, machineID, nil)
+	if err != nil {
+		return err
+	}
+
+	inboundsByID := make(map[string]domain.Inbound, len(inbounds)+len(ov.extraInbounds)+len(tunnels))
+	for _, in := range inbounds {
+		inboundsByID[in.ID] = in
+	}
+	for id, in := range ov.extraInbounds {
+		inboundsByID[id] = in
+	}
+	for _, tun := range tunnels {
+		if !tun.Enabled || strings.TrimSpace(tun.TargetInboundID) == "" {
+			continue
+		}
+		if _, exists := inboundsByID[tun.TargetInboundID]; exists {
+			continue
+		}
+		targetInb, gErr := s.store.GetInbound(ctx, tun.TargetInboundID)
+		if gErr == nil && targetInb != nil {
+			inboundsByID[targetInb.ID] = *targetInb
+		} else if gErr != nil && !errors.Is(gErr, domain.ErrNotFound) {
+			return gErr
+		}
+	}
+
+	compiledTunnels, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+		Machine:      *machine,
+		Tunnels:      tunnels,
+		InboundsByID: inboundsByID,
+		DecryptKey:   s.cfg.MasterKey,
+	})
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().UTC()
+	inboundInputs := make([]compiler.InboundInput, 0, len(inbounds))
+	for _, in := range inbounds {
+		inCopy := dryRunACMECertFallback(in, certPaths)
+		var users []domain.User
+		if inCopy.Enabled {
+			users, err = s.store.ListActiveUsersForInbound(ctx, inCopy.ID, now)
+			if err != nil {
+				return err
+			}
+		}
+		inboundInputs = append(inboundInputs, compiler.InboundInput{
+			Inbound: inCopy,
+			Users:   users,
+		})
+	}
+
+	_, err = s.dryRunCompiler().Compile(ctx, compiler.CompileInput{
+		Machine:             *machine,
+		Inbounds:            inboundInputs,
+		Outbounds:           outbounds,
+		RouteRules:          rules,
+		CertPaths:           certPaths,
+		DecryptKey:          s.cfg.MasterKey,
+		SyntheticInbounds:   compiledTunnels.SyntheticInbounds,
+		SyntheticOutbounds:  compiledTunnels.SyntheticOutbounds,
+		SyntheticEndpoints:  compiledTunnels.SyntheticEndpoints,
+		SyntheticRouteRules: compiledTunnels.SyntheticRouteRules,
+		Now:                 now,
+	})
+	return err
+}
+
+func dryRunACMECertFallback(in domain.Inbound, certPaths map[string]compiler.CertPaths) domain.Inbound {
+	if !in.Enabled || in.TLSMode != domain.TLSModeACMECert {
+		return in
+	}
+	if in.CertificateID != nil && *in.CertificateID != "" {
+		if _, ok := certPaths[*in.CertificateID]; ok {
+			return in
+		}
+	}
+	settings := map[string]any{}
+	if strings.TrimSpace(in.SettingsJSON) != "" {
+		if err := json.Unmarshal([]byte(in.SettingsJSON), &settings); err != nil {
+			return in
+		}
+	}
+	changed := false
+	if v, _ := settings["certificate_path"].(string); strings.TrimSpace(v) == "" {
+		settings["certificate_path"] = "/etc/edgelink/certs/server.crt"
+		changed = true
+	}
+	if v, _ := settings["key_path"].(string); strings.TrimSpace(v) == "" {
+		settings["key_path"] = "/etc/edgelink/certs/server.key"
+		changed = true
+	}
+	if !changed {
+		return in
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return in
+	}
+	in.SettingsJSON = string(raw)
+	return in
+}
+
+func (s *Server) bumpAndNotifyMachines(ctx context.Context, machineIDs ...string) {
+	seen := make(map[string]struct{}, len(machineIDs))
+	unique := make([]string, 0, len(machineIDs))
+	for _, mid := range machineIDs {
+		mid = strings.TrimSpace(mid)
+		if mid == "" {
+			continue
+		}
+		if _, ok := seen[mid]; ok {
+			continue
+		}
+		seen[mid] = struct{}{}
+		_, _ = s.store.BumpMachineDesiredVersion(ctx, mid)
+		unique = append(unique, mid)
+	}
+	s.notifyMachines(ctx, unique...)
+}

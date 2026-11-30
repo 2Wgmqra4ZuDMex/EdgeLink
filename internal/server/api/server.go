@@ -68,6 +68,7 @@ type Server struct {
 	store     domain.Store
 	hub       *cluster.Hub
 	certSvc   *cert.Service
+	comp      *compiler.Compiler
 	cfg       Config
 	adminPath string
 
@@ -137,6 +138,7 @@ func NewServer(store domain.Store, hub *cluster.Hub, cfg Config) (*Server, error
 		store:         store,
 		hub:           hub,
 		certSvc:       certSvc,
+		comp:          compiler.NewCompiler(compiler.WithDecryptKey(cfg.MasterKey)),
 		cfg:           cfg,
 		adminPath:     adminPath,
 		revokedJTIs:   make(map[string]int64),
@@ -514,6 +516,12 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 		s.routeCertDeployments(w, r, segs[1:])
 	case "nginx-configs":
 		s.routeNginxConfigs(w, r, segs[1:])
+	case "outbounds":
+		s.routeOutbounds(w, r, segs[1:])
+	case "route-rules":
+		s.routeRouteRules(w, r, segs[1:])
+	case "reverse-tunnels":
+		s.routeReverseTunnels(w, r, segs[1:])
 	case "traffic":
 		if len(segs) == 2 && segs[1] == "summary" && r.Method == http.MethodGet {
 			s.handleTrafficSummary(w, r)

@@ -89,4 +89,7 @@ func TestEnumValidators(t *testing.T) {
 	if !GrantSourceOrder.Valid() || !GrantSourceManual.Valid() || !GrantSourceGiftcard.Valid() || GrantSourceType("promo").Valid() {
 		t.Fatal("unexpected GrantSourceType.Valid() result")
 	}
+	if !IsValidNginxKind(NginxKindHTTPSite) || !IsValidNginxKind(NginxKindStreamSNI) || !IsValidNginxKind(NginxKindSnippet) || IsValidNginxKind("invalid") || IsValidNginxKind("") {
+		t.Fatal("unexpected IsValidNginxKind() result")
+	}
 }

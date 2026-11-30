@@ -130,6 +130,15 @@ type Store interface {
 	ListMachinesUsingCertificate(ctx context.Context, certID string) ([]string, error)
 	ListInboundsByCertificate(ctx context.Context, certID string) ([]Inbound, error)
 
+	// NginxConfigs
+	CreateNginxConfig(ctx context.Context, cfg *NginxConfig) error
+	GetNginxConfig(ctx context.Context, id string) (*NginxConfig, error)
+	ListNginxConfigs(ctx context.Context) ([]NginxConfig, error)
+	ListNginxConfigsByMachine(ctx context.Context, machineID string) ([]NginxConfig, error)
+	ListNginxConfigsByCertificate(ctx context.Context, certID string) ([]NginxConfig, error)
+	UpdateNginxConfig(ctx context.Context, cfg *NginxConfig) error
+	DeleteNginxConfig(ctx context.Context, id string) error
+
 	Close() error
 }
 

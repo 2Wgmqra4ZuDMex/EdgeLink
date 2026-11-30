@@ -238,6 +238,22 @@ type CertDeployment struct {
 	UpdatedAt           time.Time `json:"updated_at"`
 }
 
+const (
+	NginxKindHTTPSite  = "http_site"
+	NginxKindStreamSNI = "stream_sni"
+	NginxKindSnippet   = "snippet"
+)
+
+// IsValidNginxKind reports whether kind is a supported NginxConfig kind.
+func IsValidNginxKind(kind string) bool {
+	switch kind {
+	case NginxKindHTTPSite, NginxKindStreamSNI, NginxKindSnippet:
+		return true
+	default:
+		return false
+	}
+}
+
 // NginxConfig stores managed HTTP site, stream SNI, or snippet definitions for a machine.
 type NginxConfig struct {
 	ID               string    `json:"id"`

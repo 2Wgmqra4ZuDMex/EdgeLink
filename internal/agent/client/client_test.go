@@ -1871,3 +1871,238 @@ func TestClient_OpsDispatchAndCloseAll(t *testing.T) {
 		t.Fatalf("expected CloseAll called once, got %d", closeAll)
 	}
 }
+
+type mockTunnelManager struct {
+	mu             sync.Mutex
+	reconcileCalls int
+	closeCalls     int
+	lastDesired    []protocol.DesiredTunnel
+	reconcileErr   error
+	reconcileFn    func(ctx context.Context, desired []protocol.DesiredTunnel) error
+	telemetry      []protocol.TunnelTelemetry
+}
+
+func (m *mockTunnelManager) Reconcile(ctx context.Context, desired []protocol.DesiredTunnel) error {
+	m.mu.Lock()
+	m.reconcileCalls++
+	m.lastDesired = append([]protocol.DesiredTunnel(nil), desired...)
+	fn := m.reconcileFn
+	err := m.reconcileErr
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, desired)
+	}
+	return err
+}
+
+func (m *mockTunnelManager) Telemetry() []protocol.TunnelTelemetry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]protocol.TunnelTelemetry, len(m.telemetry))
+	copy(out, m.telemetry)
+	return out
+}
+
+func (m *mockTunnelManager) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closeCalls++
+	return nil
+}
+
+type orderRecordingFirewall struct {
+	mu     sync.Mutex
+	events *[]string
+}
+
+func (f *orderRecordingFirewall) Reconcile(_ context.Context, _ []protocol.DesiredPortHop) error {
+	f.mu.Lock()
+	*f.events = append(*f.events, "firewall")
+	f.mu.Unlock()
+	return nil
+}
+
+type orderRecordingDNS struct {
+	mockDNSManager
+	eventsMu *sync.Mutex
+	events   *[]string
+}
+
+func (d *orderRecordingDNS) Apply(ctx context.Context, desired *protocol.DesiredDNS) (dnsmgr.ApplyOutcome, error) {
+	d.eventsMu.Lock()
+	*d.events = append(*d.events, "dns")
+	d.eventsMu.Unlock()
+	return d.mockDNSManager.Apply(ctx, desired)
+}
+
+func TestClient_TunnelReconcileOrderTelemetryAndClose(t *testing.T) {
+	hub := newMockHub(t)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+
+	var eventsMu sync.Mutex
+	var events []string
+
+	drv := &mockDriver{}
+	dnsMock := &orderRecordingDNS{
+		mockDNSManager: mockDNSManager{version: "1.17.1", alive: true},
+		eventsMu:       &eventsMu,
+		events:         &events,
+	}
+	fwMock := &orderRecordingFirewall{events: &events}
+	tunMock := &mockTunnelManager{
+		telemetry: []protocol.TunnelTelemetry{
+			{ID: "tun-e2e-1", Status: "connected", LatencyMS: 12},
+		},
+		reconcileFn: func(_ context.Context, _ []protocol.DesiredTunnel) error {
+			eventsMu.Lock()
+			events = append(events, "tunnels")
+			eventsMu.Unlock()
+			return nil
+		},
+	}
+
+	cl, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-tunnel-client",
+		StatePath:         stateFile,
+		HeartbeatInterval: 80 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		DNS:               dnsMock,
+		Firewall:          fwMock,
+		Tunnel:            tunMock,
+	}, drv)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- cl.Run(context.Background()) }()
+
+	// 1. Heartbeat telemetry carries TunnelTelemetry.
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeHeartbeatTelemetry)) >= 1
+	}, "heartbeat.telemetry with tunnels")
+	hb, err := protocol.DecodePayload[protocol.HeartbeatTelemetryPayload](hub.findEnvelopes(protocol.TypeHeartbeatTelemetry)[0])
+	if err != nil || len(hb.Tunnels) != 1 || hb.Tunnels[0].ID != "tun-e2e-1" || hb.Tunnels[0].Status != "connected" || hb.Tunnels[0].LatencyMS != 12 {
+		t.Fatalf("unexpected heartbeat tunnels telemetry: %+v (err=%v)", hb.Tunnels, err)
+	}
+
+	// 2. Push v1 with DNS + Tunnel + PortHops + Singbox -> order dns -> tunnels -> firewall, steps["tunnels"] == ok.
+	cfgBytes := []byte(`{"inbounds":[{"tag":"vless-tun-1"}]}`)
+	cfgSHA := shaHex(cfgBytes)
+	desiredDNS := &protocol.DesiredDNS{
+		Mode:       "unbound_local",
+		ListenAddr: "127.0.0.1:53",
+		ConfigText: "server:\n  port: 53\n",
+		SHA256:     shaHex([]byte("server:\n  port: 53\n")),
+	}
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		DNS:            desiredDNS,
+		Tunnels: []protocol.DesiredTunnel{
+			{
+				ID:         "tun-e2e-1",
+				Role:       "client",
+				Transport:  "wss_yamux",
+				Endpoint:   "wss://entry.example.com:8443/tunnel",
+				TargetAddr: "127.0.0.1:10001",
+				Secret:     "sec-1",
+			},
+		},
+		PortHops: []protocol.DesiredPortHop{{Tag: "hy2", TargetPort: 8443, PortRanges: []string{"20000:20010"}}},
+		Singbox:  &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+	}, "apply.result v1")
+
+	res1, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[0])
+	if res1.Status != "applied" || res1.Steps["tunnels"].Status != "ok" {
+		t.Fatalf("expected v1 applied with tunnels=ok, got %+v", res1)
+	}
+	eventsMu.Lock()
+	gotOrder := append([]string(nil), events...)
+	eventsMu.Unlock()
+	if len(gotOrder) != 3 || gotOrder[0] != "dns" || gotOrder[1] != "tunnels" || gotOrder[2] != "firewall" {
+		t.Fatalf("expected reconcile order [dns tunnels firewall], got %v", gotOrder)
+	}
+
+	// 3. Push v2 with unchanged Singbox SHA and updated Tunnels -> tunnels MUST still reconcile before singbox early-return!
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 2,
+		DNS:            desiredDNS,
+		Tunnels: []protocol.DesiredTunnel{
+			{
+				ID:         "tun-e2e-1",
+				Role:       "client",
+				Transport:  "wss_yamux",
+				Endpoint:   "wss://entry.example.com:8443/tunnel",
+				TargetAddr: "127.0.0.1:10002",
+				Secret:     "sec-1",
+			},
+		},
+		Singbox: &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+	}, "apply.result v2")
+
+	res2, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[1])
+	if res2.Status != "applied" || res2.Steps["tunnels"].Status != "ok" || res2.Steps["singbox"].Status != "skipped" {
+		t.Fatalf("expected v2 applied with tunnels=ok singbox=skipped, got %+v", res2)
+	}
+	tunMock.mu.Lock()
+	rc2 := tunMock.reconcileCalls
+	lastTarget := tunMock.lastDesired[0].TargetAddr
+	tunMock.mu.Unlock()
+	if rc2 != 2 || lastTarget != "127.0.0.1:10002" {
+		t.Fatalf("expected 2 tunnel reconciles with TargetAddr 127.0.0.1:10002, got calls=%d addr=%q", rc2, lastTarget)
+	}
+
+	// 4. Tunnel reconcile error aborts singbox apply and returns rolled_back.
+	tunMock.mu.Lock()
+	tunMock.reconcileFn = func(_ context.Context, _ []protocol.DesiredTunnel) error {
+		return errors.New("forbidden target_addr host")
+	}
+	tunMock.mu.Unlock()
+
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 3,
+		DNS:            desiredDNS,
+		Tunnels: []protocol.DesiredTunnel{
+			{
+				ID:         "tun-e2e-1",
+				Role:       "client",
+				Transport:  "wss_yamux",
+				Endpoint:   "wss://entry.example.com:8443/tunnel",
+				TargetAddr: "10.0.0.5:80",
+				Secret:     "sec-1",
+			},
+		},
+		Singbox: nil,
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 3
+	}, "apply.result v3 failure")
+
+	res3, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[2])
+	if res3.Status != "rolled_back" || res3.AppliedVersion != 2 || res3.Steps["tunnels"].Status != "failed" {
+		t.Fatalf("expected v3 rolled_back at AppliedVersion=2 with tunnels=failed, got %+v", res3)
+	}
+
+	// 5. Client.Close() closes Tunnel manager.
+	if err := cl.Close(); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+	<-done
+	tunMock.mu.Lock()
+	cc := tunMock.closeCalls
+	tunMock.mu.Unlock()
+	if cc != 1 {
+		t.Fatalf("expected tunnelMgr.Close called once, got %d", cc)
+	}
+}

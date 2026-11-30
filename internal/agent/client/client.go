@@ -28,6 +28,7 @@ import (
 	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/firewall"
 	"edgelink/internal/agent/nginx"
+	"edgelink/internal/agent/tunnel"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/protocol"
 )
@@ -80,6 +81,7 @@ type Config struct {
 	Firewall           firewall.PortHopManager
 	Nginx              nginx.Manager
 	DNS                dnsmgr.Manager
+	Tunnel             tunnel.Manager
 	Ops                OpsExecutor
 	TelemetryCollector func(context.Context) protocol.HeartbeatTelemetryPayload
 	Logger             *log.Logger
@@ -100,6 +102,7 @@ type Client struct {
 	firewall      firewall.PortHopManager
 	nginx         nginx.Manager
 	dnsMgr        dnsmgr.Manager
+	tunnelMgr     tunnel.Manager
 	ops           OpsExecutor
 	logger        *log.Logger
 	startedAt     time.Time
@@ -261,6 +264,7 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 		firewall:   cfg.Firewall,
 		nginx:      cfg.Nginx,
 		dnsMgr:     cfg.DNS,
+		tunnelMgr:  cfg.Tunnel,
 		ops:        cfg.Ops,
 		logger:     logger,
 		startedAt:  time.Now(),
@@ -364,6 +368,9 @@ func (c *Client) Close() error {
 	}
 	if c.ops != nil {
 		c.ops.CloseAll()
+	}
+	if c.tunnelMgr != nil {
+		_ = c.tunnelMgr.Close()
 	}
 
 	c.connMu.Lock()
@@ -674,12 +681,17 @@ func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration) {
 
 func (c *Client) defaultTelemetry(ctx context.Context) protocol.HeartbeatTelemetryPayload {
 	st, err := c.driver.Status(ctx)
+	var tunnels []protocol.TunnelTelemetry
+	if c.tunnelMgr != nil {
+		tunnels = c.tunnelMgr.Telemetry()
+	}
 	return protocol.HeartbeatTelemetryPayload{
 		UptimeSec:      int64(time.Since(c.startedAt).Seconds()),
 		NginxAlive:     c.queryNginxAlive(ctx),
 		SingboxAlive:   err == nil && st.Running,
 		DNSAlive:       c.queryDNSAlive(ctx),
 		AppliedVersion: c.getAppliedVersion(),
+		Tunnels:        tunnels,
 	}
 }
 
@@ -940,7 +952,28 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
-	// Placeholder for Phase 2.4 reverse tunnels reconciliation (tunnels step).
+	if c.tunnelMgr != nil {
+		tunStart := time.Now()
+		if err := c.tunnelMgr.Reconcile(ctx, payload.Tunnels); err != nil {
+			steps["tunnels"] = protocol.ApplyStepResult{
+				Status:     "failed",
+				DurationMS: time.Since(tunStart).Milliseconds(),
+				Error:      err.Error(),
+			}
+			c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+				DesiredVersion: payload.DesiredVersion,
+				AppliedVersion: c.getAppliedVersion(),
+				Status:         "rolled_back",
+				Steps:          steps,
+				ErrorMessage:   err.Error(),
+			})
+			return
+		}
+		steps["tunnels"] = protocol.ApplyStepResult{
+			Status:     "ok",
+			DurationMS: time.Since(tunStart).Milliseconds(),
+		}
+	}
 
 	if c.firewall != nil {
 		fwStart := time.Now()

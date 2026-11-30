@@ -27,6 +27,7 @@ import (
 	"edgelink/internal/agent/firewall"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/agent/ops"
+	"edgelink/internal/agent/tunnel"
 	"edgelink/internal/pkg/protocol"
 )
 
@@ -151,6 +152,8 @@ func main() {
 		AllowOpsSSH:  allowOpsSSHFlag,
 	})
 
+	tunnelMgr := tunnel.NewWSSYamuxManager(tunnel.Config{})
+
 	agClient, err := client.NewClient(client.Config{
 		ServerURL:         serverURL,
 		MachineToken:      machineToken,
@@ -162,6 +165,7 @@ func main() {
 		Firewall:          firewall.NewLinuxPortHopManager(),
 		Nginx:             nginxMgr,
 		DNS:               dnsMgr,
+		Tunnel:            tunnelMgr,
 		Ops:               opsExec,
 	}, driver)
 	if err != nil {
@@ -184,6 +188,7 @@ func main() {
 	}
 
 	_ = agClient.Close()
+	_ = tunnelMgr.Close()
 	stopCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	if err := driver.Stop(stopCtx); err != nil {

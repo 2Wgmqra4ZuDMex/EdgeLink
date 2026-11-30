@@ -31,8 +31,11 @@ import (
 	"edgelink/internal/agent/coredriver"
 	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/nginx"
+	"edgelink/internal/agent/ops"
+	"edgelink/internal/agent/tunnel"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
+	"edgelink/internal/pkg/protocol"
 	"edgelink/internal/server/api"
 	"edgelink/internal/server/cert"
 	"edgelink/internal/server/cluster"
@@ -568,6 +571,7 @@ type agentHandle struct {
 	dnsManagedConf string
 	dnsMainConf    string
 	dnsLogPath     string
+	tunnelMgr      tunnel.Manager
 }
 
 func (e *e2eEnv) startAgent(machineToken string) *agentHandle {
@@ -891,6 +895,108 @@ func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Con
 		dnsManagedConf: managedConf,
 		dnsMainConf:    mainConf,
 		dnsLogPath:     filepath.Join(binDir, "unbound-calls.log"),
+	}
+}
+
+func (e *e2eEnv) startAgentWithPhase24(
+	machineToken string,
+	allowOpsSSH bool,
+	ptyFactory ops.PTYFactory,
+	sshTCPDialer func(context.Context, string, string) (net.Conn, error),
+) *agentHandle {
+	e.t.Helper()
+
+	exe, err := os.Executable()
+	if err != nil {
+		e.t.Fatalf("os.Executable: %v", err)
+	}
+
+	dir := e.t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	cfgPath := filepath.Join(dir, "sing-box.json")
+
+	drv := coredriver.NewProcessDriver(coredriver.Config{
+		BinaryPath:       exe,
+		ConfigPath:       cfgPath,
+		WorkDir:          dir,
+		StatsAddr:        "127.0.0.1:10085",
+		CheckTimeout:     15 * time.Second,
+		StopTimeout:      15 * time.Second,
+		DebounceInterval: -1,
+		DialContext:      e.statsSrv.pipe.DialContext,
+		ExtraEnv:         []string{"GO_WANT_HELPER_PROCESS=1"},
+	})
+
+	wsDialer := &websocket.Dialer{
+		NetDialContext: e.controlPipe.DialContext,
+	}
+	opsExec := ops.NewExecutor(ops.Config{
+		ServerURL:    e.baseURL,
+		MachineToken: machineToken,
+		AllowOpsSSH:  allowOpsSSH,
+		Dialer:       wsDialer,
+		TCPDialer:    sshTCPDialer,
+		PTYFactory:   ptyFactory,
+	})
+	tunMgr := tunnel.NewWSSYamuxManager(tunnel.Config{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 250 * time.Millisecond,
+	})
+
+	cl, err := client.NewClient(client.Config{
+		ServerURL:         e.baseURL,
+		MachineToken:      machineToken,
+		StatePath:         statePath,
+		DataDir:           dir,
+		HeartbeatInterval: 100 * time.Millisecond,
+		TrafficInterval:   60 * time.Millisecond,
+		ReconnectMin:      50 * time.Millisecond,
+		ReconnectMax:      200 * time.Millisecond,
+		Dialer:            wsDialer,
+		Ops:               opsExec,
+		Tunnel:            tunMgr,
+	}, drv)
+	if err != nil {
+		_ = tunMgr.Close()
+		_ = drv.Stop(context.Background())
+		e.t.Fatalf("client.NewClient: %v", err)
+	}
+	opsExec.SetControlSender(func(payload protocol.OpsSessionClosePayload) error {
+		if !cl.SendOpsClose(payload) {
+			return errors.New("control ws unavailable")
+		}
+		return nil
+	})
+
+	agentCtx, cancelAgent := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- cl.Run(agentCtx)
+	}()
+
+	e.t.Cleanup(func() {
+		cancelAgent()
+		_ = cl.Close()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			e.t.Errorf("agent client Run did not exit in time")
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := drv.Stop(stopCtx); err != nil {
+			e.t.Errorf("ProcessDriver.Stop: %v", err)
+		}
+	})
+
+	return &agentHandle{
+		dir:       dir,
+		statePath: statePath,
+		cfgPath:   cfgPath,
+		driver:    drv,
+		client:    cl,
+		tunnelMgr: tunMgr,
 	}
 }
 
@@ -2167,4 +2273,426 @@ func TestE2E_DNSApplyRollbackAndReloadControl(t *testing.T) {
 		sbBytes, serr := os.ReadFile(agent.cfgPath)
 		return serr == nil && strings.Contains(string(sbBytes), "trojan-blocked-by-dns")
 	}, "machine converged and applied sing-box after clearing broken dns custom_conf")
+}
+
+type e2eMockPTYFactory struct {
+	mu      sync.Mutex
+	resizes [][2]uint16
+	inputs  [][]byte
+}
+
+func (f *e2eMockPTYFactory) Start(_ context.Context, _ string, cols, rows uint16) (ops.PTYSession, error) {
+	pr, pw := io.Pipe()
+	return &e2eMockPTYSession{
+		factory: f,
+		pr:      pr,
+		pw:      pw,
+		cols:    cols,
+		rows:    rows,
+	}, nil
+}
+
+type e2eMockPTYSession struct {
+	factory *e2eMockPTYFactory
+	pr      *io.PipeReader
+	pw      *io.PipeWriter
+	cols    uint16
+	rows    uint16
+	once    sync.Once
+}
+
+func (s *e2eMockPTYSession) Read(p []byte) (int, error) {
+	return s.pr.Read(p)
+}
+
+func (s *e2eMockPTYSession) Write(p []byte) (int, error) {
+	s.factory.mu.Lock()
+	s.factory.inputs = append(s.factory.inputs, append([]byte(nil), p...))
+	s.factory.mu.Unlock()
+	reply := append([]byte("pty-out:"), p...)
+	_, err := s.pw.Write(reply)
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (s *e2eMockPTYSession) Resize(cols, rows uint16) error {
+	s.factory.mu.Lock()
+	s.factory.resizes = append(s.factory.resizes, [2]uint16{cols, rows})
+	s.factory.mu.Unlock()
+	return nil
+}
+
+func (s *e2eMockPTYSession) Close() error {
+	s.once.Do(func() {
+		_ = s.pw.Close()
+		_ = s.pr.Close()
+	})
+	return nil
+}
+
+func (s *e2eMockPTYSession) Wait() error {
+	return nil
+}
+
+func e2eFreeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(127.0.0.1:0): %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func e2eStartEchoServer(t *testing.T) (addr string, port int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("start echo server: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), ln.Addr().(*net.TCPAddr).Port
+}
+
+func TestE2E_Phase24_OpsAndPeerToPeerTunnel(t *testing.T) {
+	env := newE2EEnv(t)
+
+	// 1. Setup admin & login.
+	var setupResp struct {
+		TOTPSecret string `json:"totp_secret"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/setup", map[string]any{
+		"username": "rootadmin",
+		"password": "SuperSecretPassword123!",
+	}, false, http.StatusOK, &setupResp)
+
+	totpCode, err := crypto.GenerateTOTPCode(setupResp.TOTPSecret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode: %v", err)
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/login", map[string]any{
+		"username":  "rootadmin",
+		"password":  "SuperSecretPassword123!",
+		"totp_code": totpCode,
+	}, false, http.StatusOK, &loginResp)
+	env.bearerToken = loginResp.Token
+
+	// 2. Create Entry (ops_ssh_enabled=false) and NAT Target (ops_ssh_enabled=true) machines.
+	var entryMach struct {
+		domain.Machine
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines", map[string]any{
+		"name":            "entry-public-p24",
+		"region":          "US",
+		"public_ip":       "203.0.113.50",
+		"network_mode":    "public",
+		"ops_ssh_enabled": false,
+	}, true, http.StatusCreated, &entryMach)
+
+	var targetMach struct {
+		domain.Machine
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines", map[string]any{
+		"name":            "nat-target-p24",
+		"region":          "CN",
+		"public_ip":       "",
+		"network_mode":    "nat_reverse",
+		"ops_ssh_enabled": true,
+	}, true, http.StatusCreated, &targetMach)
+
+	// Mock 127.0.0.1:22 SSH echo server for Target agent's TCPDialer.
+	mockSSHAddr, _ := e2eStartEchoServer(t)
+	ptyFactory := &e2eMockPTYFactory{}
+
+	entryAgent := env.startAgentWithPhase24(entryMach.Token, false, nil, nil)
+	targetAgent := env.startAgentWithPhase24(targetMach.Token, true, ptyFactory, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "127.0.0.1:22" {
+			return nil, fmt.Errorf("unexpected ssh dial target: %s", addr)
+		}
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, mockSSHAddr)
+	})
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var mE, mT domain.Machine
+		s1, _, b1 := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+entryMach.ID, nil, true)
+		s2, _, b2 := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+targetMach.ID, nil, true)
+		if s1 != http.StatusOK || s2 != http.StatusOK {
+			return false
+		}
+		if json.Unmarshal(b1, &mE) != nil || json.Unmarshal(b2, &mT) != nil {
+			return false
+		}
+		return mE.Status == domain.MachineStatusOnline && mT.Status == domain.MachineStatusOnline
+	}, "entry and target machines online")
+
+	// 3. Part A: Ops Web PTY session + resize + stdin/stdout + close + ops_audit_logs verification.
+	var ptySessResp struct {
+		SessionID string `json:"session_id"`
+		WSURL     string `json:"ws_url"`
+		Ticket    string `json:"ticket"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/sessions", map[string]any{
+		"mode":    "web_pty",
+		"ttl_sec": 120,
+	}, true, http.StatusCreated, &ptySessResp)
+
+	wsDialer := &websocket.Dialer{
+		NetDialContext: env.controlPipe.DialContext,
+	}
+	ptyWS, _, err := wsDialer.Dial("ws://in-memory"+ptySessResp.WSURL, http.Header{
+		"Authorization": []string{"Bearer " + env.bearerToken},
+	})
+	if err != nil {
+		t.Fatalf("dial web_pty ws: %v", err)
+	}
+	if err := ptyWS.WriteMessage(websocket.TextMessage, []byte(`{"type":"resize","cols":108,"rows":36}`)); err != nil {
+		t.Fatalf("write resize: %v", err)
+	}
+	if err := ptyWS.WriteMessage(websocket.BinaryMessage, []byte("uname -a\n")); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+
+	_ = ptyWS.SetReadDeadline(time.Now().Add(5 * time.Second))
+	mt, gotPTYOut, err := ptyWS.ReadMessage()
+	if err != nil || mt != websocket.BinaryMessage || string(gotPTYOut) != "pty-out:uname -a\n" {
+		t.Fatalf("web_pty read = (%d, %q, %v), want binary %q", mt, string(gotPTYOut), err, "pty-out:uname -a\n")
+	}
+	_ = ptyWS.Close()
+
+	ptyFactory.mu.Lock()
+	gotResizes := append([][2]uint16(nil), ptyFactory.resizes...)
+	ptyFactory.mu.Unlock()
+	if len(gotResizes) != 1 || gotResizes[0] != [2]uint16{108, 36} {
+		t.Fatalf("expected mock PTY resize (108,36), got %v", gotResizes)
+	}
+
+	env.doJSON(http.MethodDelete, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/sessions/"+ptySessResp.SessionID, nil, true, http.StatusOK, nil)
+
+	waitUntil(t, 5*time.Second, func() bool {
+		var logs []domain.OpsAuditLog
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/audit?limit=10", nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &logs) != nil {
+			return false
+		}
+		for _, l := range logs {
+			if l.SessionID == ptySessResp.SessionID && l.Status == "closed" && l.BytesTX > 0 && l.BytesRX > 0 {
+				return true
+			}
+		}
+		return false
+	}, "web_pty ops_audit_logs finalized with bytes")
+
+	// 4. Part B: Ops Reverse SSH (127.0.0.1:22 allowlist, bind_local_tcp, and /tcp-ws).
+	stForbidden, _, _ := env.doReq(http.MethodPost, "/ops_e2e/api/machines/"+entryMach.ID+"/ops/sessions", map[string]any{
+		"mode":    "reverse_ssh_tcp",
+		"ttl_sec": 120,
+	}, true)
+	if stForbidden != http.StatusForbidden {
+		t.Fatalf("expected 403 for ops_ssh_enabled=false machine, got %d", stForbidden)
+	}
+
+	for _, badTarget := range []string{"10.0.0.2:22", "127.0.0.1:2222", "localhost:22"} {
+		stBad, _, _ := env.doReq(http.MethodPost, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/sessions", map[string]any{
+			"mode":        "reverse_ssh_tcp",
+			"target_addr": badTarget,
+			"ttl_sec":     120,
+		}, true)
+		if stBad != http.StatusBadRequest {
+			t.Fatalf("expected 400 for non-127.0.0.1:22 target %q, got %d", badTarget, stBad)
+		}
+	}
+
+	var localSSHSess struct {
+		SessionID    string `json:"session_id"`
+		TargetAddr   string `json:"target_addr"`
+		LocalTCPAddr string `json:"local_tcp_addr"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/sessions", map[string]any{
+		"mode":           "reverse_ssh_tcp",
+		"target_addr":    "127.0.0.1:22",
+		"ttl_sec":        120,
+		"bind_local_tcp": true,
+	}, true, http.StatusCreated, &localSSHSess)
+	if localSSHSess.TargetAddr != "127.0.0.1:22" || !strings.HasPrefix(localSSHSess.LocalTCPAddr, "127.0.0.1:") {
+		t.Fatalf("unexpected local ssh session: %+v", localSSHSess)
+	}
+
+	sshConn, err := net.DialTimeout("tcp", localSSHSess.LocalTCPAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial bind_local_tcp %s: %v", localSSHSess.LocalTCPAddr, err)
+	}
+	_ = sshConn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := sshConn.Write([]byte("SSH-2.0-LocalTCP\r\n")); err != nil {
+		t.Fatalf("write local ssh tcp: %v", err)
+	}
+	sshBuf := make([]byte, len("SSH-2.0-LocalTCP\r\n"))
+	if _, err := io.ReadFull(sshConn, sshBuf); err != nil {
+		t.Fatalf("read local ssh tcp echo: %v", err)
+	}
+	if string(sshBuf) != "SSH-2.0-LocalTCP\r\n" {
+		t.Fatalf("local ssh tcp echo mismatch: %q", string(sshBuf))
+	}
+	_ = sshConn.Close()
+	env.doJSON(http.MethodDelete, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/sessions/"+localSSHSess.SessionID, nil, true, http.StatusOK, nil)
+
+	// Verify /tcp-ws endpoint via single-use ticket.
+	var tcpWSSess struct {
+		SessionID string `json:"session_id"`
+		TCPWSURL  string `json:"tcp_ws_url"`
+		Ticket    string `json:"ticket"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/sessions", map[string]any{
+		"mode":    "reverse_ssh_tcp",
+		"ttl_sec": 120,
+	}, true, http.StatusCreated, &tcpWSSess)
+
+	tcpWS, _, err := wsDialer.Dial("ws://in-memory"+tcpWSSess.TCPWSURL, http.Header{
+		"X-Ops-Ticket": []string{tcpWSSess.Ticket},
+	})
+	if err != nil {
+		t.Fatalf("dial /tcp-ws: %v", err)
+	}
+	if err := tcpWS.WriteMessage(websocket.BinaryMessage, []byte("SSH-2.0-TicketWS\r\n")); err != nil {
+		t.Fatalf("write /tcp-ws: %v", err)
+	}
+	_ = tcpWS.SetReadDeadline(time.Now().Add(3 * time.Second))
+	mt, gotTCPWS, err := tcpWS.ReadMessage()
+	if err != nil || mt != websocket.BinaryMessage || string(gotTCPWS) != "SSH-2.0-TicketWS\r\n" {
+		t.Fatalf("/tcp-ws read = (%d, %q, %v)", mt, string(gotTCPWS), err)
+	}
+	_ = tcpWS.Close()
+	env.doJSON(http.MethodDelete, "/ops_e2e/api/machines/"+targetMach.ID+"/ops/sessions/"+tcpWSSess.SessionID, nil, true, http.StatusOK, nil)
+
+	// 5. Part C: Peer-to-peer wss_yamux reverse tunnel (Entry <-> Target direct, telemetry, and reconnect).
+	_, targetInboundPort := e2eStartEchoServer(t)
+
+	var targetInb domain.Inbound
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
+		"machine_id":  targetMach.ID,
+		"tag":         "nat-local-in",
+		"protocol":    "vless",
+		"listen":      "127.0.0.1",
+		"listen_port": targetInboundPort,
+		"tls_mode":    "none",
+	}, true, http.StatusCreated, &targetInb)
+
+	entryWSPort := e2eFreeLoopbackPort(t)
+	entryLocalPort := e2eFreeLoopbackPort(t)
+	secEnc, err := compiler.EncryptTunnelSecrets(env.masterKey, compiler.TunnelSecretBundle{
+		SharedToken: "e2e-p2p-shared-secret",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets: %v", err)
+	}
+
+	ctx := context.Background()
+	p2pTun := &domain.ReverseTunnel{
+		Name:                "e2e-wss-yamux",
+		EntryMachineID:      entryMach.ID,
+		TargetMachineID:     targetMach.ID,
+		Transport:           domain.TunnelTransportWSSYamux,
+		EntryListenEndpoint: fmt.Sprintf("wss://127.0.0.1:%d/tunnel/e2e", entryWSPort),
+		EntryLocalPort:      entryLocalPort,
+		TargetInboundID:     targetInb.ID,
+		SecretEnc:           secEnc,
+		Enabled:             true,
+	}
+	if err := env.store.CreateReverseTunnel(ctx, p2pTun); err != nil {
+		t.Fatalf("CreateReverseTunnel: %v", err)
+	}
+	if _, err := env.store.BumpMachineDesiredVersion(ctx, entryMach.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion(entry): %v", err)
+	}
+	if _, err := env.store.BumpMachineDesiredVersion(ctx, targetMach.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion(target): %v", err)
+	}
+	if err := env.hub.NotifyMachine(ctx, entryMach.ID); err != nil {
+		t.Fatalf("NotifyMachine(entry): %v", err)
+	}
+	if err := env.hub.NotifyMachine(ctx, targetMach.ID); err != nil {
+		t.Fatalf("NotifyMachine(target): %v", err)
+	}
+
+	waitUntil(t, 20*time.Second, func() bool {
+		tun, gErr := env.store.GetReverseTunnel(ctx, p2pTun.ID)
+		if gErr != nil || tun.Status != "connected" || tun.LatencyMS < 0 || tun.LastConnectedAt == nil {
+			return false
+		}
+		eTel := entryAgent.tunnelMgr.Telemetry()
+		tTel := targetAgent.tunnelMgr.Telemetry()
+		return len(eTel) == 1 && eTel[0].Status == "connected" &&
+			len(tTel) == 1 && tTel[0].Status == "connected"
+	}, "p2p wss_yamux tunnel connected and reported to Center")
+
+	entryLocalAddr := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
+	assertDirectTCPEcho := func(msg string) {
+		t.Helper()
+		c, dErr := net.DialTimeout("tcp", entryLocalAddr, 3*time.Second)
+		if dErr != nil {
+			t.Fatalf("dial entry local %s: %v", entryLocalAddr, dErr)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, wErr := c.Write([]byte(msg)); wErr != nil {
+			t.Fatalf("write entry local: %v", wErr)
+		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		got, rErr := io.ReadAll(c)
+		if rErr != nil {
+			t.Fatalf("read entry local: %v", rErr)
+		}
+		if string(got) != msg {
+			t.Fatalf("p2p echo mismatch: got %q, want %q", string(got), msg)
+		}
+	}
+
+	assertDirectTCPEcho("p2p-direct-entry-to-target-1")
+
+	// Simulate Entry tunnel restart: tear down Entry listener, wait for Target disconnect,
+	// then re-push Entry desired state from Center and confirm auto-reconnect & forwarding!
+	if err := entryAgent.tunnelMgr.Reconcile(ctx, nil); err != nil {
+		t.Fatalf("entry tunnelMgr.Reconcile(nil): %v", err)
+	}
+	waitUntil(t, 5*time.Second, func() bool {
+		tTel := targetAgent.tunnelMgr.Telemetry()
+		return len(tTel) == 1 && tTel[0].Status != "connected"
+	}, "target tunnel disconnected after entry restart")
+
+	if _, err := env.store.BumpMachineDesiredVersion(ctx, entryMach.ID); err != nil {
+		t.Fatalf("BumpMachineDesiredVersion(entry restore): %v", err)
+	}
+	if err := env.hub.NotifyMachine(ctx, entryMach.ID); err != nil {
+		t.Fatalf("NotifyMachine(entry restore): %v", err)
+	}
+
+	waitUntil(t, 10*time.Second, func() bool {
+		eTel := entryAgent.tunnelMgr.Telemetry()
+		tTel := targetAgent.tunnelMgr.Telemetry()
+		return len(eTel) == 1 && eTel[0].Status == "connected" &&
+			len(tTel) == 1 && tTel[0].Status == "connected"
+	}, "target auto-reconnected after entry tunnel restart")
+
+	assertDirectTCPEcho("p2p-direct-after-entry-restart")
 }

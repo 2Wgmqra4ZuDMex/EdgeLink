@@ -271,6 +271,25 @@ func GenerateRealityKeypair() (privateKey, publicKey string, err error) {
 	return privateKey, publicKey, nil
 }
 
+// GenerateWireGuardKeypair generates an X25519 keypair encoded with standard Base64
+// (32-byte keys) matching WireGuard and sing-box WireGuard endpoint formats.
+func GenerateWireGuardKeypair() (privateKey, publicKey string, err error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", fmt.Errorf("crypto: generate WireGuard X25519 keypair: %w", err)
+	}
+	privateKey = base64.StdEncoding.EncodeToString(priv.Bytes())
+	publicKey = base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
+	return privateKey, publicKey, nil
+}
+
+// ComputeHMACSHA256Hex returns the lowercase hex HMAC-SHA256 digest of msg keyed with secret.
+func ComputeHMACSHA256Hex(secret, msg string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(msg))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // GenerateShortID generates an 8-byte (16 lowercase hex chars) Reality short ID.
 func GenerateShortID() (string, error) {
 	return GenerateShortIDWithLength(shortIDMaxLen)

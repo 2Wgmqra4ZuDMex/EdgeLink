@@ -1,0 +1,365 @@
+package compiler
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+
+	"edgelink/internal/domain"
+	"edgelink/internal/pkg/crypto"
+	"edgelink/internal/pkg/protocol"
+)
+
+const totalTunnelSlash30Blocks = 16384 // 10.201.0.0/16 divided into /30 blocks
+
+// TunnelSecretBundle holds the encrypted peer-to-peer cryptographic material
+// and tunnel overlay IP allocation stored in reverse_tunnels.secret_enc.
+type TunnelSecretBundle struct {
+	EntryPrivateKey  string `json:"entry_private_key"`
+	EntryPublicKey   string `json:"entry_public_key"`
+	TargetPrivateKey string `json:"target_private_key"`
+	TargetPublicKey  string `json:"target_public_key"`
+	EntryTunnelIP    string `json:"entry_tunnel_ip"`
+	TargetTunnelIP   string `json:"target_tunnel_ip"`
+	SharedToken      string `json:"shared_token"`
+}
+
+// TunnelCompileInput supplies a machine's reverse tunnels and lookup data for compilation.
+type TunnelCompileInput struct {
+	Machine      domain.Machine
+	Tunnels      []domain.ReverseTunnel
+	InboundsByID map[string]domain.Inbound
+	DecryptKey   []byte
+}
+
+// CompiledMachineTunnels contains desired-state tunnels for wss_yamux and synthetic
+// sing-box configuration blocks for native WireGuard tunnels.
+type CompiledMachineTunnels struct {
+	DesiredTunnels      []protocol.DesiredTunnel
+	SyntheticInbounds   []map[string]any
+	SyntheticOutbounds  []map[string]any
+	SyntheticEndpoints  []map[string]any
+	SyntheticRouteRules []map[string]any
+}
+
+// EncryptTunnelSecrets encrypts a TunnelSecretBundle as base64 AES-256-GCM ciphertext.
+func EncryptTunnelSecrets(key []byte, b TunnelSecretBundle) (string, error) {
+	if len(key) != 32 {
+		return "", fmt.Errorf("%w: tunnel secret encryption key must be 32 bytes", domain.ErrInvalidInput)
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return "", fmt.Errorf("compiler: marshal tunnel secret bundle: %w", err)
+	}
+	enc, err := crypto.EncryptAESGCM(key, raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: encrypt tunnel secret bundle: %v", domain.ErrInvalidInput, err)
+	}
+	return enc, nil
+}
+
+// DecryptTunnelSecrets decrypts a base64 AES-256-GCM ciphertext into a TunnelSecretBundle.
+func DecryptTunnelSecrets(key []byte, enc string) (TunnelSecretBundle, error) {
+	var b TunnelSecretBundle
+	if len(key) != 32 {
+		return b, fmt.Errorf("%w: tunnel secret decryption key must be 32 bytes", domain.ErrInvalidInput)
+	}
+	if strings.TrimSpace(enc) == "" {
+		return b, fmt.Errorf("%w: tunnel secret_enc must not be empty", domain.ErrInvalidInput)
+	}
+	raw, err := crypto.DecryptAESGCM(key, enc)
+	if err != nil {
+		return b, fmt.Errorf("%w: decrypt tunnel secret bundle: %v", domain.ErrInvalidInput, err)
+	}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return b, fmt.Errorf("%w: decode tunnel secret bundle: %v", domain.ErrInvalidInput, err)
+	}
+	return b, nil
+}
+
+// AllocateTunnelSubnet deterministically allocates a non-overlapping /30 subnet inside
+// 10.201.0.0/16 (returning the .1 Entry IP and .2 Target IP, avoiding .0 network and .3 broadcast).
+// When usedSubnets is non-nil, the allocated /30 CIDR is recorded into it.
+func AllocateTunnelSubnet(tunnelID string, usedSubnets map[string]struct{}) (entryIP, targetIP string) {
+	sum := sha256.Sum256([]byte(tunnelID))
+	start := int(binary.BigEndian.Uint16(sum[:2]) % totalTunnelSlash30Blocks)
+
+	for step := 0; step < totalTunnelSlash30Blocks; step++ {
+		idx := (start + step) % totalTunnelSlash30Blocks
+		third := (idx * 4) >> 8
+		fourthBase := (idx * 4) & 0xff
+		cidr := fmt.Sprintf("10.201.%d.%d/30", third, fourthBase)
+		eIP := fmt.Sprintf("10.201.%d.%d", third, fourthBase+1)
+		tIP := fmt.Sprintf("10.201.%d.%d", third, fourthBase+2)
+
+		if usedSubnets != nil {
+			if isSubnetOrIPUsed(usedSubnets, cidr, eIP, tIP) {
+				continue
+			}
+			usedSubnets[cidr] = struct{}{}
+		}
+		return eIP, tIP
+	}
+
+	// Exhausted all 16,384 /30 blocks (unreachable in normal operation).
+	return "10.201.255.253", "10.201.255.254"
+}
+
+func isSubnetOrIPUsed(used map[string]struct{}, cidr, entryIP, targetIP string) bool {
+	for _, k := range []string{
+		cidr,
+		entryIP,
+		targetIP,
+		entryIP + "/30",
+		targetIP + "/30",
+		entryIP + "/32",
+		targetIP + "/32",
+	} {
+		if _, exists := used[k]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+// CompileMachineTunnels compiles all enabled reverse tunnels involving input.Machine
+// into DesiredTunnels (for wss_yamux) and synthetic sing-box components (for wireguard).
+func CompileMachineTunnels(ctx context.Context, input TunnelCompileInput) (*CompiledMachineTunnels, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	machineID := strings.TrimSpace(input.Machine.ID)
+	if machineID == "" {
+		return nil, fmt.Errorf("%w: machine ID must not be empty", domain.ErrInvalidInput)
+	}
+
+	tunnels := make([]domain.ReverseTunnel, 0, len(input.Tunnels))
+	for _, tun := range input.Tunnels {
+		if !tun.Enabled {
+			continue
+		}
+		if tun.EntryMachineID != machineID && tun.TargetMachineID != machineID {
+			continue
+		}
+		tunnels = append(tunnels, tun)
+	}
+
+	sort.Slice(tunnels, func(i, j int) bool {
+		if !tunnels[i].CreatedAt.Equal(tunnels[j].CreatedAt) {
+			return tunnels[i].CreatedAt.Before(tunnels[j].CreatedAt)
+		}
+		return tunnels[i].ID < tunnels[j].ID
+	})
+
+	out := &CompiledMachineTunnels{}
+	for _, tun := range tunnels {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(tun.ID) == "" {
+			return nil, fmt.Errorf("%w: reverse tunnel id must not be empty", domain.ErrInvalidInput)
+		}
+		if strings.TrimSpace(tun.EntryMachineID) == "" || strings.TrimSpace(tun.TargetMachineID) == "" {
+			return nil, fmt.Errorf("%w: reverse tunnel %q requires entry and target machine IDs", domain.ErrInvalidInput, tun.ID)
+		}
+		if tun.EntryMachineID == tun.TargetMachineID {
+			return nil, fmt.Errorf("%w: reverse tunnel %q entry_machine_id and target_machine_id must differ", domain.ErrInvalidInput, tun.ID)
+		}
+		if tun.EntryLocalPort < 1 || tun.EntryLocalPort > 65535 {
+			return nil, fmt.Errorf("%w: reverse tunnel %q entry_local_port %d out of range [1, 65535]", domain.ErrInvalidInput, tun.ID, tun.EntryLocalPort)
+		}
+		if !tun.Transport.Valid() {
+			return nil, fmt.Errorf("%w: reverse tunnel %q unsupported transport %q", domain.ErrInvalidInput, tun.ID, tun.Transport)
+		}
+
+		targetInb, ok := input.InboundsByID[tun.TargetInboundID]
+		if !ok {
+			return nil, fmt.Errorf("%w: reverse tunnel %q target inbound %q not found", domain.ErrInvalidInput, tun.ID, tun.TargetInboundID)
+		}
+		if targetInb.MachineID != tun.TargetMachineID {
+			return nil, fmt.Errorf("%w: reverse tunnel %q target inbound %q belongs to machine %q, not %q",
+				domain.ErrInvalidInput, tun.ID, tun.TargetInboundID, targetInb.MachineID, tun.TargetMachineID)
+		}
+		if targetInb.ListenPort < 1 || targetInb.ListenPort > 65535 {
+			return nil, fmt.Errorf("%w: reverse tunnel %q target inbound %q has invalid listen_port %d",
+				domain.ErrInvalidInput, tun.ID, targetInb.ID, targetInb.ListenPort)
+		}
+
+		bundle, err := DecryptTunnelSecrets(input.DecryptKey, tun.SecretEnc)
+		if err != nil {
+			return nil, fmt.Errorf("%w: reverse tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
+		}
+
+		switch tun.Transport {
+		case domain.TunnelTransportWSSYamux:
+			endpoint := strings.TrimSpace(tun.EntryListenEndpoint)
+			if endpoint == "" {
+				return nil, fmt.Errorf("%w: wss_yamux tunnel %q requires entry_listen_endpoint", domain.ErrInvalidInput, tun.ID)
+			}
+			if strings.TrimSpace(bundle.SharedToken) == "" {
+				return nil, fmt.Errorf("%w: wss_yamux tunnel %q requires shared_token", domain.ErrInvalidInput, tun.ID)
+			}
+			if tun.EntryMachineID == machineID {
+				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
+					ID:        tun.ID,
+					Role:      "server",
+					Transport: string(domain.TunnelTransportWSSYamux),
+					Endpoint:  endpoint,
+					LocalPort: tun.EntryLocalPort,
+					Secret:    bundle.SharedToken,
+				})
+			}
+			if tun.TargetMachineID == machineID {
+				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
+					ID:         tun.ID,
+					Role:       "client",
+					Transport:  string(domain.TunnelTransportWSSYamux),
+					Endpoint:   endpoint,
+					TargetAddr: fmt.Sprintf("127.0.0.1:%d", targetInb.ListenPort),
+					Secret:     bundle.SharedToken,
+				})
+			}
+
+		case domain.TunnelTransportWireGuard:
+			entryHost, entryPort, err := parseTunnelEndpointHostPort(tun.EntryListenEndpoint)
+			if err != nil {
+				return nil, fmt.Errorf("%w: wireguard tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
+			}
+			if strings.TrimSpace(bundle.EntryPrivateKey) == "" ||
+				strings.TrimSpace(bundle.EntryPublicKey) == "" ||
+				strings.TrimSpace(bundle.TargetPrivateKey) == "" ||
+				strings.TrimSpace(bundle.TargetPublicKey) == "" {
+				return nil, fmt.Errorf("%w: wireguard tunnel %q missing keypair fields", domain.ErrInvalidInput, tun.ID)
+			}
+			subnetCIDR, err := tunnelSlash30CIDR(bundle.EntryTunnelIP, bundle.TargetTunnelIP)
+			if err != nil {
+				return nil, fmt.Errorf("%w: wireguard tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
+			}
+
+			sid := shortTunnelID(tun.ID)
+			inTag := "wg-in-" + sid
+			epTag := "wg-tun-" + sid
+			outTag := "wg-out-" + sid
+
+			if tun.EntryMachineID == machineID {
+				out.SyntheticInbounds = append(out.SyntheticInbounds, map[string]any{
+					"type":             "direct",
+					"tag":              inTag,
+					"listen":           "127.0.0.1",
+					"listen_port":      tun.EntryLocalPort,
+					"override_address": strings.TrimSpace(bundle.TargetTunnelIP),
+					"override_port":    targetInb.ListenPort,
+				})
+				out.SyntheticEndpoints = append(out.SyntheticEndpoints, map[string]any{
+					"type":        "wireguard",
+					"tag":         epTag,
+					"listen_port": entryPort,
+					"address":     []string{strings.TrimSpace(bundle.EntryTunnelIP) + "/30"},
+					"private_key": bundle.EntryPrivateKey,
+					"peers": []map[string]any{
+						{
+							"public_key":  bundle.TargetPublicKey,
+							"allowed_ips": []string{strings.TrimSpace(bundle.TargetTunnelIP) + "/32"},
+						},
+					},
+				})
+				out.SyntheticRouteRules = append(out.SyntheticRouteRules, map[string]any{
+					"inbound":  []string{inTag},
+					"action":   "route",
+					"outbound": epTag,
+				})
+			}
+
+			if tun.TargetMachineID == machineID {
+				out.SyntheticEndpoints = append(out.SyntheticEndpoints, map[string]any{
+					"type":        "wireguard",
+					"tag":         epTag,
+					"address":     []string{strings.TrimSpace(bundle.TargetTunnelIP) + "/30"},
+					"private_key": bundle.TargetPrivateKey,
+					"peers": []map[string]any{
+						{
+							"address":                       entryHost,
+							"port":                          entryPort,
+							"public_key":                    bundle.EntryPublicKey,
+							"allowed_ips":                   []string{strings.TrimSpace(bundle.EntryTunnelIP) + "/32", subnetCIDR},
+							"persistent_keepalive_interval": 25,
+						},
+					},
+				})
+				out.SyntheticOutbounds = append(out.SyntheticOutbounds, map[string]any{
+					"type":             "direct",
+					"tag":              outTag,
+					"override_address": "127.0.0.1",
+					"override_port":    targetInb.ListenPort,
+				})
+				out.SyntheticRouteRules = append(out.SyntheticRouteRules, map[string]any{
+					"inbound":  []string{epTag},
+					"action":   "route",
+					"outbound": outTag,
+				})
+			}
+		}
+	}
+
+	return out, nil
+}
+
+func shortTunnelID(tunnelID string) string {
+	sum := sha256.Sum256([]byte(tunnelID))
+	return hex.EncodeToString(sum[:4])
+}
+
+func parseTunnelEndpointHostPort(endpoint string) (string, int, error) {
+	raw := strings.TrimSpace(endpoint)
+	if raw == "" {
+		return "", 0, fmt.Errorf("entry_listen_endpoint must not be empty")
+	}
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		scheme := strings.ToLower(raw[:idx])
+		if scheme != "wg" && scheme != "udp" {
+			return "", 0, fmt.Errorf("unsupported wireguard endpoint scheme %q", scheme)
+		}
+		raw = raw[idx+3:]
+	}
+	if strings.ContainsAny(raw, "/?#") {
+		return "", 0, fmt.Errorf("invalid wireguard endpoint %q", endpoint)
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid wireguard endpoint %q: %v", endpoint, err)
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", 0, fmt.Errorf("wireguard endpoint %q has empty host", endpoint)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("wireguard endpoint %q has invalid port %q", endpoint, portStr)
+	}
+	return host, port, nil
+}
+
+func tunnelSlash30CIDR(entryIPStr, targetIPStr string) (string, error) {
+	eIP := net.ParseIP(strings.TrimSpace(entryIPStr)).To4()
+	tIP := net.ParseIP(strings.TrimSpace(targetIPStr)).To4()
+	if eIP == nil || tIP == nil {
+		return "", fmt.Errorf("invalid IPv4 tunnel IPs (%q, %q)", entryIPStr, targetIPStr)
+	}
+	if eIP.Equal(tIP) {
+		return "", fmt.Errorf("entry and target tunnel IPs must differ (%s)", eIP.String())
+	}
+	mask := net.CIDRMask(30, 32)
+	eNet := eIP.Mask(mask)
+	tNet := tIP.Mask(mask)
+	if !eNet.Equal(tNet) {
+		return "", fmt.Errorf("entry IP %s and target IP %s are not in the same /30 subnet", eIP.String(), tIP.String())
+	}
+	return (&net.IPNet{IP: eNet, Mask: mask}).String(), nil
+}

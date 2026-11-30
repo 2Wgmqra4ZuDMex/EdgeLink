@@ -109,11 +109,24 @@ func WithLogger(l *log.Logger) HubOption {
 	}
 }
 
+// WithMasterKey configures the 32-byte AES-256-GCM key used to decrypt
+// encrypted reverse tunnel secret bundles during desired-state compilation.
+func WithMasterKey(key []byte) HubOption {
+	return func(h *Hub) {
+		if len(key) > 0 {
+			cp := make([]byte, len(key))
+			copy(cp, key)
+			h.masterKey = cp
+		}
+	}
+}
+
 // Hub orchestrates connected edge node WebSocket sessions, state compilation,
 // desired_state pushes, telemetry updates, apply results, and traffic billing.
 type Hub struct {
 	store                domain.Store
 	compiler             *compiler.Compiler
+	masterKey            []byte
 	upgrader             websocket.Upgrader
 	heartbeatIntervalSec int
 	authTimeout          time.Duration
@@ -560,6 +573,9 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			}
 			_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOnline, string(telBytes), now, lastErr)
 		}
+		if len(payload.Tunnels) > 0 {
+			h.persistTunnelTelemetry(ctx, machineID, payload.Tunnels, now)
+		}
 		cancel()
 
 		if desiredVer > 0 && payload.AppliedVersion < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
@@ -793,6 +809,39 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 		return nil, err
 	}
 
+	tunnels, err := h.store.ListReverseTunnelsByMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
+	inboundsByID := make(map[string]domain.Inbound, len(inbounds)+len(tunnels))
+	for _, in := range inbounds {
+		inboundsByID[in.ID] = in
+	}
+	for _, tun := range tunnels {
+		if !tun.Enabled || strings.TrimSpace(tun.TargetInboundID) == "" {
+			continue
+		}
+		if _, exists := inboundsByID[tun.TargetInboundID]; exists {
+			continue
+		}
+		targetInb, gErr := h.store.GetInbound(ctx, tun.TargetInboundID)
+		if gErr == nil && targetInb != nil {
+			inboundsByID[targetInb.ID] = *targetInb
+		} else if gErr != nil && !errors.Is(gErr, domain.ErrNotFound) {
+			return nil, gErr
+		}
+	}
+
+	compiledTunnels, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+		Machine:      *machine,
+		Tunnels:      tunnels,
+		InboundsByID: inboundsByID,
+		DecryptKey:   h.tunnelDecryptKey(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	inboundInputs := make([]compiler.InboundInput, 0, len(inbounds))
 	for _, in := range inbounds {
@@ -811,12 +860,16 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 	}
 
 	compiled, err := h.compiler.Compile(ctx, compiler.CompileInput{
-		Machine:    *machine,
-		Inbounds:   inboundInputs,
-		Outbounds:  outbounds,
-		RouteRules: rules,
-		CertPaths:  certPaths,
-		Now:        now,
+		Machine:             *machine,
+		Inbounds:            inboundInputs,
+		Outbounds:           outbounds,
+		RouteRules:          rules,
+		CertPaths:           certPaths,
+		SyntheticInbounds:   compiledTunnels.SyntheticInbounds,
+		SyntheticOutbounds:  compiledTunnels.SyntheticOutbounds,
+		SyntheticEndpoints:  compiledTunnels.SyntheticEndpoints,
+		SyntheticRouteRules: compiledTunnels.SyntheticRouteRules,
+		Now:                 now,
 	})
 	if err != nil {
 		return nil, err
@@ -827,6 +880,7 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 	return &protocol.SyncDesiredStatePayload{
 		DesiredVersion: machine.DesiredVersion,
 		Certs:          desiredCerts,
+		Tunnels:        compiledTunnels.DesiredTunnels,
 		PortHops:       portHops,
 		Singbox: &protocol.DesiredSingbox{
 			ConfigJSON: json.RawMessage(compiled.ConfigJSON),
@@ -835,6 +889,48 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 		Nginx: desiredNginx,
 		DNS:   desiredDNS,
 	}, nil
+}
+
+func (h *Hub) tunnelDecryptKey() []byte {
+	if len(h.masterKey) > 0 {
+		return h.masterKey
+	}
+	if h.compiler != nil {
+		return h.compiler.DecryptKey()
+	}
+	return nil
+}
+
+func (h *Hub) persistTunnelTelemetry(ctx context.Context, machineID string, reported []protocol.TunnelTelemetry, now time.Time) {
+	tunnels, err := h.store.ListReverseTunnelsByMachine(ctx, machineID)
+	if err != nil {
+		h.logger.Printf("hub: list reverse tunnels for telemetry (%s) failed: %v", machineID, err)
+		return
+	}
+	owned := make(map[string]struct{}, len(tunnels))
+	for _, tun := range tunnels {
+		if tun.EntryMachineID == machineID || tun.TargetMachineID == machineID {
+			owned[tun.ID] = struct{}{}
+		}
+	}
+	for _, item := range reported {
+		tunID := strings.TrimSpace(item.ID)
+		status := strings.TrimSpace(item.Status)
+		if tunID == "" || status == "" {
+			continue
+		}
+		if _, ok := owned[tunID]; !ok {
+			continue
+		}
+		var connAt *time.Time
+		if status == "connected" {
+			ts := now
+			connAt = &ts
+		}
+		if err := h.store.UpdateReverseTunnelStatus(ctx, tunID, status, item.LatencyMS, connAt); err != nil {
+			h.logger.Printf("hub: UpdateReverseTunnelStatus(%s, %s) failed: %v", machineID, tunID, err)
+		}
+	}
 }
 
 func extractPortHops(inbounds []domain.Inbound) []protocol.DesiredPortHop {

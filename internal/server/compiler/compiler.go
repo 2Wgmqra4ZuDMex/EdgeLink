@@ -34,13 +34,17 @@ type InboundInput struct {
 
 // CompileInput contains the complete desired proxy topology for a single edge machine.
 type CompileInput struct {
-	Machine    domain.Machine
-	Inbounds   []InboundInput
-	Outbounds  []domain.Outbound
-	RouteRules []domain.RouteRule
-	CertPaths  map[string]CertPaths
-	DecryptKey []byte
-	Now        time.Time
+	Machine             domain.Machine
+	Inbounds            []InboundInput
+	Outbounds           []domain.Outbound
+	RouteRules          []domain.RouteRule
+	CertPaths           map[string]CertPaths
+	DecryptKey          []byte
+	SyntheticInbounds   []map[string]any
+	SyntheticOutbounds  []map[string]any
+	SyntheticEndpoints  []map[string]any
+	SyntheticRouteRules []map[string]any
+	Now                 time.Time
 }
 
 // CompiledConfig holds the deterministic canonical sing-box JSON configuration
@@ -87,6 +91,16 @@ func NewCompiler(opts ...Option) *Compiler {
 	_ = c.Register(domain.ProtocolHysteria2, hysteria2Adapter{})
 	_ = c.Register(domain.ProtocolTrojan, trojanAdapter{})
 	return c
+}
+
+// DecryptKey returns a defensive copy of the configured default decryption key.
+func (c *Compiler) DecryptKey() []byte {
+	if len(c.decryptKey) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(c.decryptKey))
+	copy(cp, c.decryptKey)
+	return cp
 }
 
 // Register registers or replaces a ProtocolAdapter for the given InboundProtocol.
@@ -182,6 +196,21 @@ func (c *Compiler) Compile(ctx context.Context, input CompileInput) (*CompiledCo
 	}
 	sort.Strings(statsUsers)
 
+	for _, synIn := range input.SyntheticInbounds {
+		tag, _ := synIn["tag"].(string)
+		tag = strings.TrimSpace(tag)
+		if tag == "" {
+			return nil, fmt.Errorf("%w: synthetic inbound has empty tag", domain.ErrInvalidInput)
+		}
+		if _, dup := seenInboundTags[tag]; dup {
+			return nil, fmt.Errorf("%w: duplicate enabled inbound tag %q", domain.ErrConflict, tag)
+		}
+		seenInboundTags[tag] = struct{}{}
+		cloned := cloneJSONMap(synIn)
+		cloned["tag"] = tag
+		compiledInbounds = append(compiledInbounds, cloned)
+	}
+
 	// 3. Build DNS section based on machine DNSMode.
 	dnsBlock, dnsFinalTag, err := buildDNSConfig(input.Machine.DNSMode)
 	if err != nil {
@@ -189,13 +218,48 @@ func (c *Compiler) Compile(ctx context.Context, input CompileInput) (*CompiledCo
 	}
 
 	// 4. Filter, validate, and deterministically compile outbounds and endpoints.
-	compiledOutbounds, compiledEndpoints, routableTags, rejectTags, directTags, err := buildOutboundsAndEndpoints(input.Outbounds)
+	compiledOutbounds, compiledEndpoints, seenTags, routableTags, rejectTags, directTags, err := buildOutboundsAndEndpoints(input.Outbounds)
 	if err != nil {
 		return nil, err
 	}
 
+	for _, synOut := range input.SyntheticOutbounds {
+		tag, _ := synOut["tag"].(string)
+		tag = strings.TrimSpace(tag)
+		if tag == "" {
+			return nil, fmt.Errorf("%w: synthetic outbound has empty tag", domain.ErrInvalidInput)
+		}
+		if _, dup := seenTags[tag]; dup {
+			return nil, fmt.Errorf("%w: duplicate enabled outbound tag %q", domain.ErrConflict, tag)
+		}
+		seenTags[tag] = struct{}{}
+		routableTags[tag] = struct{}{}
+		if typ, _ := synOut["type"].(string); strings.EqualFold(strings.TrimSpace(typ), string(domain.OutboundTypeDirect)) {
+			directTags[tag] = struct{}{}
+		}
+		cloned := cloneJSONMap(synOut)
+		cloned["tag"] = tag
+		compiledOutbounds = append(compiledOutbounds, cloned)
+	}
+
+	for _, synEP := range input.SyntheticEndpoints {
+		tag, _ := synEP["tag"].(string)
+		tag = strings.TrimSpace(tag)
+		if tag == "" {
+			return nil, fmt.Errorf("%w: synthetic endpoint has empty tag", domain.ErrInvalidInput)
+		}
+		if _, dup := seenTags[tag]; dup {
+			return nil, fmt.Errorf("%w: duplicate enabled endpoint tag %q", domain.ErrConflict, tag)
+		}
+		seenTags[tag] = struct{}{}
+		routableTags[tag] = struct{}{}
+		cloned := cloneJSONMap(synEP)
+		cloned["tag"] = tag
+		compiledEndpoints = append(compiledEndpoints, cloned)
+	}
+
 	// 5. Build route rules starting with sniff.
-	routeBlock, err := buildRouteConfig(input.RouteRules, routableTags, rejectTags, directTags, dnsFinalTag)
+	routeBlock, err := buildRouteConfig(input.RouteRules, input.SyntheticRouteRules, routableTags, rejectTags, directTags, dnsFinalTag)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +389,7 @@ func buildDNSConfig(mode domain.DNSMode) (map[string]any, string, error) {
 	}
 }
 
-func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, []map[string]any, map[string]struct{}, map[string]struct{}, map[string]struct{}, error) {
+func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, []map[string]any, map[string]struct{}, map[string]struct{}, map[string]struct{}, map[string]struct{}, error) {
 	enabled := make([]domain.Outbound, 0, len(outbounds))
 	tagByID := make(map[string]string, len(outbounds))
 	blockIDs := make(map[string]bool, len(outbounds))
@@ -340,10 +404,10 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 		}
 		tag := strings.TrimSpace(out.Tag)
 		if tag == "" {
-			return nil, nil, nil, nil, nil, fmt.Errorf("%w: enabled outbound %q has empty tag", domain.ErrInvalidInput, out.ID)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: enabled outbound %q has empty tag", domain.ErrInvalidInput, out.ID)
 		}
 		if _, dup := seenTags[tag]; dup {
-			return nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate enabled outbound tag %q", domain.ErrConflict, tag)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate enabled outbound tag %q", domain.ErrConflict, tag)
 		}
 		seenTags[tag] = struct{}{}
 		out.Tag = tag
@@ -383,7 +447,7 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 		routableTags["direct"] = struct{}{}
 		directTags["direct"] = struct{}{}
 	} else if _, directIsRoutable := routableTags["direct"]; !directIsRoutable {
-		return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound tag \"direct\" cannot have type %q", domain.ErrInvalidInput, domain.OutboundTypeBlock)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound tag \"direct\" cannot have type %q", domain.ErrInvalidInput, domain.OutboundTypeBlock)
 	}
 
 	for _, builtinReject := range []string{"block", "reject"} {
@@ -402,7 +466,7 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 
 		settings, err := parseJSONObject(out.SettingsJSON, "settings_json")
 		if err != nil {
-			return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q: %v", domain.ErrInvalidInput, out.Tag, err)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q: %v", domain.ErrInvalidInput, out.Tag, err)
 		}
 		obj := make(map[string]any, len(settings)+3)
 		for k, v := range settings {
@@ -415,13 +479,13 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 			detourID := strings.TrimSpace(*out.DetourOutboundID)
 			targetTag, ok := tagByID[detourID]
 			if !ok {
-				return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q detour target %q not found or disabled", domain.ErrInvalidInput, out.Tag, detourID)
+				return nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q detour target %q not found or disabled", domain.ErrInvalidInput, out.Tag, detourID)
 			}
 			if blockIDs[detourID] {
-				return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour through block outbound %q", domain.ErrInvalidInput, out.Tag, targetTag)
+				return nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour through block outbound %q", domain.ErrInvalidInput, out.Tag, targetTag)
 			}
 			if targetTag == out.Tag {
-				return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour to itself", domain.ErrInvalidInput, out.Tag)
+				return nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour to itself", domain.ErrInvalidInput, out.Tag)
 			}
 			if out.ID != "" {
 				detourByID[out.ID] = detourID
@@ -437,10 +501,10 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 	}
 
 	if err := validateDetourDAG(detourByID, tagByID); err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, err
 	}
 
-	return compiledOutbounds, compiledEndpoints, routableTags, rejectTags, directTags, nil
+	return compiledOutbounds, compiledEndpoints, seenTags, routableTags, rejectTags, directTags, nil
 }
 
 // ScopedStatsUserName formats the per-inbound sing-box user identifier so
@@ -592,7 +656,7 @@ func normalizeWireGuardPeer(pm map[string]any, topReserved any, hasTopReserved b
 	return peer
 }
 
-func buildRouteConfig(rules []domain.RouteRule, outboundTags map[string]struct{}, rejectTags map[string]struct{}, directTags map[string]struct{}, dnsFinalTag string) (map[string]any, error) {
+func buildRouteConfig(rules []domain.RouteRule, syntheticRules []map[string]any, outboundTags map[string]struct{}, rejectTags map[string]struct{}, directTags map[string]struct{}, dnsFinalTag string) (map[string]any, error) {
 	enabled := make([]domain.RouteRule, 0, len(rules))
 	for _, r := range rules {
 		if !r.Enabled {
@@ -611,10 +675,29 @@ func buildRouteConfig(rules []domain.RouteRule, outboundTags map[string]struct{}
 		return enabled[i].ID < enabled[j].ID
 	})
 
-	compiledRules := make([]map[string]any, 0, len(enabled)+1)
+	compiledRules := make([]map[string]any, 0, len(enabled)+len(syntheticRules)+1)
 	compiledRules = append(compiledRules, map[string]any{
 		"action": "sniff",
 	})
+
+	for idx, synRule := range syntheticRules {
+		if synRule == nil {
+			continue
+		}
+		cloned := cloneJSONMap(synRule)
+		if outRaw, hasOut := cloned["outbound"]; hasOut && outRaw != nil {
+			outTag, ok := outRaw.(string)
+			if !ok || strings.TrimSpace(outTag) == "" {
+				return nil, fmt.Errorf("%w: synthetic route rule[%d] has invalid outbound", domain.ErrInvalidInput, idx)
+			}
+			outTag = strings.TrimSpace(outTag)
+			if _, isRoutable := outboundTags[outTag]; !isRoutable {
+				return nil, fmt.Errorf("%w: synthetic route rule[%d] references unknown outbound %q", domain.ErrInvalidInput, idx, outTag)
+			}
+			cloned["outbound"] = outTag
+		}
+		compiledRules = append(compiledRules, cloned)
+	}
 
 	for _, r := range enabled {
 		targetTag := strings.TrimSpace(r.OutboundTag)
@@ -663,6 +746,42 @@ func buildRouteConfig(rules []domain.RouteRule, outboundTags map[string]struct{}
 		"final":                   "direct",
 		"default_domain_resolver": dnsFinalTag,
 	}, nil
+}
+
+func cloneJSONMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneJSONValue(v)
+	}
+	return dst
+}
+
+func cloneJSONValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneJSONMap(x)
+	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i, item := range x {
+			out[i] = cloneJSONMap(item)
+		}
+		return out
+	case []string:
+		out := make([]string, len(x))
+		copy(out, x)
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = cloneJSONValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // marshalCanonicalJSON writes deterministic JSON with recursively sorted map keys

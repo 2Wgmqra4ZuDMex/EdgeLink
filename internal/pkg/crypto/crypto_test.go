@@ -376,3 +376,53 @@ func TestGenerateRealityKeypairAndShortID(t *testing.T) {
 		t.Fatal("expected error for byteLen=9")
 	}
 }
+
+func TestGenerateWireGuardKeypairAndHMAC(t *testing.T) {
+	privB64, pubB64, err := GenerateWireGuardKeypair()
+	if err != nil {
+		t.Fatalf("GenerateWireGuardKeypair failed: %v", err)
+	}
+	if len(privB64) != 44 || len(pubB64) != 44 {
+		t.Fatalf("expected 44-char base64.StdEncoding keys, got priv=%d pub=%d", len(privB64), len(pubB64))
+	}
+
+	privBytes, err := base64.StdEncoding.DecodeString(privB64)
+	if err != nil {
+		t.Fatalf("decode WireGuard private key failed: %v", err)
+	}
+	pubBytes, err := base64.StdEncoding.DecodeString(pubB64)
+	if err != nil {
+		t.Fatalf("decode WireGuard public key failed: %v", err)
+	}
+	if len(privBytes) != 32 || len(pubBytes) != 32 {
+		t.Fatalf("expected 32-byte X25519 keys, got priv=%d pub=%d", len(privBytes), len(pubBytes))
+	}
+	ecdhPriv, err := ecdh.X25519().NewPrivateKey(privBytes)
+	if err != nil {
+		t.Fatalf("ecdh.X25519().NewPrivateKey failed: %v", err)
+	}
+	if !bytes.Equal(ecdhPriv.PublicKey().Bytes(), pubBytes) {
+		t.Fatal("derived public key does not match generated WireGuard public key")
+	}
+
+	priv2, pub2, err := GenerateWireGuardKeypair()
+	if err != nil {
+		t.Fatalf("second GenerateWireGuardKeypair failed: %v", err)
+	}
+	if priv2 == privB64 || pub2 == pubB64 {
+		t.Fatal("consecutive GenerateWireGuardKeypair calls produced identical keys")
+	}
+
+	// RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+	got := ComputeHMACSHA256Hex("Jefe", "what do ya want for nothing?")
+	const wantRFC4231 = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+	if got != wantRFC4231 {
+		t.Fatalf("ComputeHMACSHA256Hex RFC 4231 mismatch: got %q want %q", got, wantRFC4231)
+	}
+	if ComputeHMACSHA256Hex("other-key", "what do ya want for nothing?") == got {
+		t.Fatal("HMAC must depend on secret")
+	}
+	if ComputeHMACSHA256Hex("Jefe", "other-msg") == got {
+		t.Fatal("HMAC must depend on msg")
+	}
+}

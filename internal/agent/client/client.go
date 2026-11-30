@@ -26,6 +26,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"edgelink/internal/agent/firewall"
+	"edgelink/internal/agent/nginx"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/protocol"
 )
@@ -45,6 +46,7 @@ type LocalState struct {
 	MachineID      string                          `json:"machine_id"`
 	AppliedVersion int64                           `json:"applied_version"`
 	SingboxSHA256  string                          `json:"singbox_sha256"`
+	NginxSHA256    string                          `json:"nginx_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
 	SingboxConfig  json.RawMessage                 `json:"singbox_config,omitempty"`
@@ -67,6 +69,7 @@ type Config struct {
 	Dialer             *websocket.Dialer
 	TLSConfig          *tls.Config
 	Firewall           firewall.PortHopManager
+	Nginx              nginx.Manager
 	TelemetryCollector func(context.Context) protocol.HeartbeatTelemetryPayload
 	Logger             *log.Logger
 }
@@ -84,6 +87,7 @@ type Client struct {
 	statePath     string
 	driver        domain.CoreDriver
 	firewall      firewall.PortHopManager
+	nginx         nginx.Manager
 	logger        *log.Logger
 	startedAt     time.Time
 	explicitHB    bool
@@ -241,6 +245,7 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 		statePath:  statePath,
 		driver:     driver,
 		firewall:   cfg.Firewall,
+		nginx:      cfg.Nginx,
 		logger:     logger,
 		startedAt:  time.Now(),
 		explicitHB: explicitHB,
@@ -409,12 +414,14 @@ func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
 
 	// Send auth.hello.
 	sbVer := c.querySingboxVersion(sessCtx)
+	ngVer := c.queryNginxVersion(sessCtx)
 	hello := protocol.AuthHelloPayload{
 		MachineToken:   c.cfg.MachineToken,
 		AgentVersion:   c.cfg.AgentVersion,
 		Hostname:       c.cfg.Hostname,
 		OS:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
+		NginxVersion:   ngVer,
 		SingboxVersion: sbVer,
 		AppliedVersion: c.getAppliedVersion(),
 	}
@@ -610,6 +617,7 @@ func (c *Client) defaultTelemetry(ctx context.Context) protocol.HeartbeatTelemet
 	st, err := c.driver.Status(ctx)
 	return protocol.HeartbeatTelemetryPayload{
 		UptimeSec:      int64(time.Since(c.startedAt).Seconds()),
+		NginxAlive:     c.queryNginxAlive(ctx),
 		SingboxAlive:   err == nil && st.Running,
 		AppliedVersion: c.getAppliedVersion(),
 	}
@@ -764,6 +772,60 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
+	var nextNginxSHA string
+	if c.nginx != nil {
+		desiredNginxSHA := nginx.HashDesiredNginx(payload.Nginx)
+		c.stateMu.Lock()
+		curNginxSHA := c.state.NginxSHA256
+		c.stateMu.Unlock()
+		nextNginxSHA = curNginxSHA
+
+		nginxUnchanged := desiredNginxSHA == curNginxSHA && !certsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
+		if nginxUnchanged {
+			steps["nginx"] = protocol.ApplyStepResult{
+				Status:     "skipped",
+				DurationMS: 0,
+			}
+		} else {
+			nginxStart := time.Now()
+			outcome, err := c.nginx.Apply(ctx, payload.Nginx, certsChanged)
+			dur := time.Since(nginxStart).Milliseconds()
+			if err != nil {
+				stepStatus := "failed"
+				if outcome.RolledBack {
+					stepStatus = "rolled_back"
+				}
+				steps["nginx"] = protocol.ApplyStepResult{
+					Status:     stepStatus,
+					DurationMS: dur,
+					Error:      err.Error(),
+				}
+				c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+					DesiredVersion: payload.DesiredVersion,
+					AppliedVersion: c.getAppliedVersion(),
+					Status:         "rolled_back",
+					Steps:          steps,
+					ErrorMessage:   err.Error(),
+				})
+				return
+			}
+			nextNginxSHA = outcome.SHA256
+			if nextNginxSHA == "" && outcome.Skipped && desiredNginxSHA != "" {
+				nextNginxSHA = desiredNginxSHA
+			}
+			stepStatus := "ok"
+			if outcome.Skipped {
+				stepStatus = "skipped"
+			} else if !outcome.Changed && outcome.Reloaded {
+				stepStatus = "reloaded"
+			}
+			steps["nginx"] = protocol.ApplyStepResult{
+				Status:     stepStatus,
+				DurationMS: dur,
+			}
+		}
+	}
+
 	if c.firewall != nil {
 		fwStart := time.Now()
 		if err := c.firewall.Reconcile(ctx, payload.PortHops); err != nil {
@@ -784,6 +846,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	if payload.Singbox == nil {
 		c.stateMu.Lock()
 		c.state.AppliedVersion = payload.DesiredVersion
+		if c.nginx != nil {
+			c.state.NginxSHA256 = nextNginxSHA
+		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
 		}
@@ -842,6 +907,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 
 		c.stateMu.Lock()
 		c.state.AppliedVersion = payload.DesiredVersion
+		if c.nginx != nil {
+			c.state.NginxSHA256 = nextNginxSHA
+		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
 		}
@@ -881,6 +949,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	c.stateMu.Lock()
 	c.state.AppliedVersion = payload.DesiredVersion
 	c.state.SingboxSHA256 = desiredSHA
+	if c.nginx != nil {
+		c.state.NginxSHA256 = nextNginxSHA
+	}
 	if certsSHA != "" {
 		c.state.CertsSHA256 = certsSHA
 	} else if len(payload.Certs) == 0 {
@@ -927,6 +998,17 @@ func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlAc
 			ack.Success = true
 			ack.Message = "reloaded"
 		}
+	case "reload_nginx":
+		if c.nginx == nil {
+			ack.Success = false
+			ack.Message = "nginx manager not configured"
+		} else if err := c.nginx.Reload(ctx); err != nil {
+			ack.Success = false
+			ack.Message = err.Error()
+		} else {
+			ack.Success = true
+			ack.Message = "reloaded"
+		}
 	case "check_status":
 		st, err := c.driver.Status(ctx)
 		if err != nil {
@@ -956,6 +1038,20 @@ func (c *Client) querySingboxVersion(ctx context.Context) string {
 		return st.Version
 	}
 	return ""
+}
+
+func (c *Client) queryNginxVersion(ctx context.Context) string {
+	if c.nginx == nil {
+		return ""
+	}
+	return c.nginx.Version(ctx)
+}
+
+func (c *Client) queryNginxAlive(ctx context.Context) bool {
+	if c.nginx == nil {
+		return false
+	}
+	return c.nginx.IsAlive(ctx)
 }
 
 func (c *Client) getMachineID() string {
@@ -1001,6 +1097,7 @@ type localStateEnvelope struct {
 	MachineID      string                          `json:"machine_id"`
 	AppliedVersion int64                           `json:"applied_version"`
 	SingboxSHA256  string                          `json:"singbox_sha256"`
+	NginxSHA256    string                          `json:"nginx_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
@@ -1011,6 +1108,7 @@ func (c *Client) persistStateLocked() error {
 		MachineID:      c.state.MachineID,
 		AppliedVersion: c.state.AppliedVersion,
 		SingboxSHA256:  c.state.SingboxSHA256,
+		NginxSHA256:    c.state.NginxSHA256,
 		CertsSHA256:    c.state.CertsSHA256,
 		PortHops:       c.state.PortHops,
 		PendingTraffic: c.state.PendingTraffic,

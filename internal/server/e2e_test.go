@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,9 +29,11 @@ import (
 
 	"edgelink/internal/agent/client"
 	"edgelink/internal/agent/coredriver"
+	"edgelink/internal/agent/nginx"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/server/api"
+	"edgelink/internal/server/cert"
 	"edgelink/internal/server/cluster"
 	"edgelink/internal/server/compiler"
 	"edgelink/internal/server/store/sqlite"
@@ -40,6 +43,10 @@ import (
 const v2rayQueryStatsPath = "/v2ray.core.app.stats.command.StatsService/QueryStats"
 
 func TestMain(m *testing.M) {
+	baseName := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
+	if strings.EqualFold(baseName, "nginx") || (os.Getenv("GO_WANT_HELPER_PROCESS") == "1" && os.Getenv("GO_WANT_HELPER_MODE") == "nginx") {
+		os.Exit(runNginxHelper(os.Args[1:]))
+	}
 	if os.Getenv("GO_WANT_HELPER_PROCESS") == "1" {
 		os.Exit(runSingboxHelper(os.Args[1:]))
 	}
@@ -112,6 +119,111 @@ func runSingboxHelper(args []string) int {
 		fmt.Fprintf(os.Stderr, "helper: unknown subcommand %s\n", subcmd)
 		return 2
 	}
+}
+
+func runNginxHelper(args []string) int {
+	var (
+		confPath  string
+		testMode  bool
+		signalCmd string
+	)
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-v":
+			fmt.Fprintln(os.Stderr, "nginx version: nginx/1.26.2")
+			return 0
+		case "-V":
+			fmt.Fprintln(os.Stderr, "nginx version: nginx/1.26.2")
+			fmt.Fprintln(os.Stderr, "configure arguments: --with-stream")
+			return 0
+		case "-t":
+			testMode = true
+		case "-c":
+			if i+1 < len(args) {
+				confPath = args[i+1]
+				i++
+			}
+		case "-s":
+			if i+1 < len(args) {
+				signalCmd = args[i+1]
+				i++
+			}
+		}
+	}
+
+	binDir := filepath.Dir(os.Args[0])
+	logCall := func(entry string) {
+		f, err := os.OpenFile(filepath.Join(binDir, "nginx-calls.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err == nil {
+			_, _ = f.WriteString(entry + "\n")
+			_ = f.Close()
+		}
+	}
+
+	if testMode {
+		if confPath == "" {
+			fmt.Fprintln(os.Stderr, "nginx: [emerg] missing -c config path")
+			return 1
+		}
+		if err := validateNginxHelperTree(confPath, make(map[string]struct{})); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		logCall("test")
+		return 0
+	}
+
+	if signalCmd == "reload" {
+		logCall("reload")
+		return 0
+	}
+
+	return 0
+}
+
+func validateNginxHelperTree(path string, visited map[string]struct{}) error {
+	clean := filepath.Clean(path)
+	if _, seen := visited[clean]; seen {
+		return nil
+	}
+	visited[clean] = struct{}{}
+
+	data, err := os.ReadFile(clean)
+	if err != nil {
+		return fmt.Errorf("nginx: [emerg] open() %q failed: %v", clean, err)
+	}
+	content := string(data)
+	if strings.Contains(content, "INVALID_DIRECTIVE") {
+		return fmt.Errorf(`nginx: [emerg] unknown directive "INVALID_DIRECTIVE" in %s:1`, clean)
+	}
+
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if idx := strings.Index(trimmed, "#"); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		if !strings.HasPrefix(trimmed, "include") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "include"))
+		rest = strings.TrimSpace(strings.TrimSuffix(rest, ";"))
+		if rest == "" {
+			continue
+		}
+		matches, gerr := filepath.Glob(filepath.FromSlash(rest))
+		if gerr != nil {
+			continue
+		}
+		for _, m := range matches {
+			if err := validateNginxHelperTree(m, visited); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type pipeAddr string
@@ -269,6 +381,7 @@ type e2eEnv struct {
 	adminPath   string
 	masterKey   []byte
 	store       *sqlite.Store
+	certSvc     *cert.Service
 	compiler    *compiler.Compiler
 	hub         *cluster.Hub
 	apiServer   *api.Server
@@ -298,13 +411,16 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 	defaultCert := filepath.Join(certDir, "default.crt")
 	defaultKey := filepath.Join(certDir, "default.key")
 
+	certSvc := cert.NewService(st, masterKey)
 	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
 	hub := cluster.NewHub(
 		st,
 		comp,
 		cluster.WithHeartbeatIntervalSec(1),
 		cluster.WithDefaultCertPaths(defaultCert, defaultKey),
+		cluster.WithCertBundleProvider(certSvc.BuildMachineCerts),
 	)
+	certSvc.SetNotifier(hub.NotifyMachine)
 
 	webFS, err := web.DistFS()
 	if err != nil {
@@ -315,9 +431,10 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 
 	const adminPath = "/ops_e2e"
 	apiSrv, err := api.NewServer(st, hub, api.Config{
-		AdminPath: adminPath,
-		MasterKey: masterKey,
-		WebFS:     webFS,
+		AdminPath:   adminPath,
+		MasterKey:   masterKey,
+		WebFS:       webFS,
+		CertService: certSvc,
 	})
 	if err != nil {
 		_ = hub.Close()
@@ -367,6 +484,7 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 		adminPath:   adminPath,
 		masterKey:   masterKey,
 		store:       st,
+		certSvc:     certSvc,
 		compiler:    comp,
 		hub:         hub,
 		apiServer:   apiSrv,
@@ -379,11 +497,15 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 }
 
 type agentHandle struct {
-	dir       string
-	statePath string
-	cfgPath   string
-	driver    *coredriver.ProcessDriver
-	client    *client.Client
+	dir          string
+	statePath    string
+	cfgPath      string
+	driver       *coredriver.ProcessDriver
+	client       *client.Client
+	nginxManaged string
+	nginxMain    string
+	nginxConfD   string
+	nginxLogPath string
 }
 
 func (e *e2eEnv) startAgent(machineToken string) *agentHandle {
@@ -456,6 +578,137 @@ func (e *e2eEnv) startAgent(machineToken string) *agentHandle {
 		cfgPath:   cfgPath,
 		driver:    drv,
 		client:    cl,
+	}
+}
+
+func spaceFreeTempDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if !strings.ContainsAny(d, " \t") {
+		return d
+	}
+	fallback, err := os.MkdirTemp("", "edgelink-e2e-*")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fallback) })
+	return fallback
+}
+
+func (e *e2eEnv) startAgentWithNginx(machineToken string) *agentHandle {
+	e.t.Helper()
+
+	exe, err := os.Executable()
+	if err != nil {
+		e.t.Fatalf("os.Executable: %v", err)
+	}
+
+	dir := spaceFreeTempDir(e.t)
+	statePath := filepath.Join(dir, "state.json")
+	cfgPath := filepath.Join(dir, "sing-box.json")
+
+	nginxRoot := filepath.Join(dir, "nginx-host")
+	binDir := filepath.Join(nginxRoot, "bin")
+	confD := filepath.Join(nginxRoot, "conf.d")
+	managedDir := filepath.Join(nginxRoot, "managed")
+	mainConf := filepath.Join(nginxRoot, "nginx.conf")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		e.t.Fatalf("mkdir nginx bin: %v", err)
+	}
+	if err := os.MkdirAll(confD, 0o755); err != nil {
+		e.t.Fatalf("mkdir nginx conf.d: %v", err)
+	}
+	initialConf := fmt.Sprintf("events {\n    worker_connections 1024;\n}\nhttp {\n    include %s/*.conf;\n}\n", filepath.ToSlash(confD))
+	if err := os.WriteFile(mainConf, []byte(initialConf), 0o644); err != nil {
+		e.t.Fatalf("write nginx.conf: %v", err)
+	}
+
+	nginxBinName := "nginx"
+	if runtime.GOOS == "windows" {
+		nginxBinName = "nginx.exe"
+	}
+	nginxBinPath := filepath.Join(binDir, nginxBinName)
+	if err := os.Link(exe, nginxBinPath); err != nil {
+		rawExe, rerr := os.ReadFile(exe)
+		if rerr != nil {
+			e.t.Fatalf("read executable: %v", rerr)
+		}
+		if werr := os.WriteFile(nginxBinPath, rawExe, 0o755); werr != nil {
+			e.t.Fatalf("copy executable to nginx helper: %v", werr)
+		}
+	}
+
+	autoInstall := false
+	nginxMgr := nginx.NewHostManager(nginx.Config{
+		NginxBin:       nginxBinPath,
+		MainConfigPath: mainConf,
+		ConfDDir:       confD,
+		ManagedDir:     managedDir,
+		AutoInstall:    &autoInstall,
+	})
+
+	drv := coredriver.NewProcessDriver(coredriver.Config{
+		BinaryPath:       exe,
+		ConfigPath:       cfgPath,
+		WorkDir:          dir,
+		StatsAddr:        "127.0.0.1:10085",
+		CheckTimeout:     15 * time.Second,
+		StopTimeout:      15 * time.Second,
+		DebounceInterval: -1,
+		DialContext:      e.statsSrv.pipe.DialContext,
+		ExtraEnv:         []string{"GO_WANT_HELPER_PROCESS=1"},
+	})
+
+	cl, err := client.NewClient(client.Config{
+		ServerURL:         e.baseURL,
+		MachineToken:      machineToken,
+		StatePath:         statePath,
+		DataDir:           dir,
+		HeartbeatInterval: 100 * time.Millisecond,
+		TrafficInterval:   60 * time.Millisecond,
+		ReconnectMin:      50 * time.Millisecond,
+		ReconnectMax:      200 * time.Millisecond,
+		Dialer: &websocket.Dialer{
+			NetDialContext: e.controlPipe.DialContext,
+		},
+		Nginx: nginxMgr,
+	}, drv)
+	if err != nil {
+		_ = drv.Stop(context.Background())
+		e.t.Fatalf("client.NewClient: %v", err)
+	}
+
+	agentCtx, cancelAgent := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- cl.Run(agentCtx)
+	}()
+
+	e.t.Cleanup(func() {
+		cancelAgent()
+		_ = cl.Close()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			e.t.Errorf("agent client Run did not exit in time")
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := drv.Stop(stopCtx); err != nil {
+			e.t.Errorf("ProcessDriver.Stop: %v", err)
+		}
+	})
+
+	return &agentHandle{
+		dir:          dir,
+		statePath:    statePath,
+		cfgPath:      cfgPath,
+		driver:       drv,
+		client:       cl,
+		nginxManaged: managedDir,
+		nginxMain:    mainConf,
+		nginxConfD:   confD,
+		nginxLogPath: filepath.Join(binDir, "nginx-calls.log"),
 	}
 }
 
@@ -1271,5 +1524,260 @@ func TestFullStackMultiInboundDistinctRateE2E(t *testing.T) {
 	}
 	if !rateSeen[1.0] || !rateSeen[3.5] {
 		t.Fatalf("expected distinct rates 1.0 and 3.5 in traffic logs, got %+v", logs)
+	}
+}
+
+func countNginxCall(logPath, want string) int {
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == want {
+			count++
+		}
+	}
+	return count
+}
+
+func snapshotDirFiles(root string) map[string]string {
+	out := make(map[string]string)
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return nil
+		}
+		b, ferr := os.ReadFile(p)
+		if ferr == nil {
+			out[filepath.ToSlash(rel)] = string(b)
+		}
+		return nil
+	})
+	return out
+}
+
+func TestE2E_NginxAtomicApplyRollbackAndCertReload(t *testing.T) {
+	env := newE2EEnv(t)
+
+	// 1. Setup admin & login.
+	var setupResp struct {
+		TOTPSecret string `json:"totp_secret"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/setup", map[string]any{
+		"username": "rootadmin",
+		"password": "SuperSecretPassword123!",
+	}, false, http.StatusOK, &setupResp)
+
+	totpCode, err := crypto.GenerateTOTPCode(setupResp.TOTPSecret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode: %v", err)
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/login", map[string]any{
+		"username":  "rootadmin",
+		"password":  "SuperSecretPassword123!",
+		"totp_code": totpCode,
+	}, false, http.StatusOK, &loginResp)
+	env.bearerToken = loginResp.Token
+
+	// 2. Create machine (nginx_stream_sni) & connect agent with helper nginx.
+	var machResp struct {
+		domain.Machine
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines", map[string]any{
+		"name":          "edge-nginx-e2e",
+		"region":        "US",
+		"public_ip":     "203.0.113.88",
+		"edge_443_mode": "nginx_stream_sni",
+	}, true, http.StatusCreated, &machResp)
+
+	agent := env.startAgentWithNginx(machResp.Token)
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		return m.Status == domain.MachineStatusOnline && strings.Contains(m.CapabilitiesJSON, "1.26.2")
+	}, "machine online with nginx version 1.26.2")
+
+	// 3. Issue self-signed cert & bind edge_machine deployment inside space-free temp dir.
+	var certResp struct {
+		ID string `json:"id"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates", map[string]any{
+		"domains":       []string{"dls.example.com"},
+		"acme_provider": "self_signed",
+		"issue_now":     true,
+	}, true, http.StatusCreated, &certResp)
+
+	certPath := filepath.ToSlash(filepath.Join(agent.dir, "certs", certResp.ID, "fullchain.pem"))
+	keyPath := filepath.ToSlash(filepath.Join(agent.dir, "certs", certResp.ID, "privkey.pem"))
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates/"+certResp.ID+"/deployments", map[string]any{
+		"deployer_type":     "edge_machine",
+		"target_machine_id": machResp.ID,
+		"target_path_cert":  certPath,
+		"target_path_key":   keyPath,
+	}, true, http.StatusCreated, nil)
+
+	// 4. Create sing-box inbound + valid http_decoy + valid stream_sni_router.
+	var inb domain.Inbound
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
+		"machine_id":     machResp.ID,
+		"tag":            "vless-ws-in",
+		"protocol":       "vless",
+		"listen":         "127.0.0.1",
+		"listen_port":    10443,
+		"tls_mode":       "acme_cert",
+		"certificate_id": certResp.ID,
+	}, true, http.StatusCreated, &inb)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/nginx-configs", map[string]any{
+		"machine_id":     machResp.ID,
+		"kind":           "http_site",
+		"name":           "decoy-site",
+		"domains":        []string{"dls.example.com"},
+		"listen_ports":   []int{8443},
+		"certificate_id": certResp.ID,
+		"template_id":    "http_decoy",
+		"template_vars": map[string]any{
+			"upstream_url": "https://example.org",
+		},
+	}, true, http.StatusCreated, nil)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/nginx-configs", map[string]any{
+		"machine_id":   machResp.ID,
+		"kind":         "stream_sni",
+		"name":         "sni-443",
+		"listen_ports": []int{443},
+		"template_id":  "stream_sni_router",
+		"template_vars": map[string]any{
+			"routes": []map[string]any{
+				{"sni": "dls.example.com", "inbound_id": inb.ID},
+			},
+			"default_backend": "127.0.0.1:8443",
+		},
+	}, true, http.StatusCreated, nil)
+
+	var appliedV1 int64
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		if m.DesiredVersion > 0 && m.AppliedVersion == m.DesiredVersion && m.LastError == "" {
+			stSB, errSB := agent.driver.Status(context.Background())
+			if errSB == nil && stSB.Running {
+				appliedV1 = m.AppliedVersion
+				return true
+			}
+		}
+		return false
+	}, "valid nginx + sing-box applied")
+
+	validSnapshot := snapshotDirFiles(agent.nginxManaged)
+	if len(validSnapshot) != 2 {
+		t.Fatalf("expected 2 rendered nginx files on disk, got %+v", validSnapshot)
+	}
+	certV1Bytes, err := os.ReadFile(filepath.FromSlash(certPath))
+	if err != nil || len(certV1Bytes) == 0 {
+		t.Fatalf("expected cert deployed to %s: %v", certPath, err)
+	}
+
+	// 5. Inject broken raw config containing INVALID_DIRECTIVE -> must roll back and populate LastError.
+	var brokenCfg domain.NginxConfig
+	env.doJSON(http.MethodPost, "/ops_e2e/api/nginx-configs", map[string]any{
+		"machine_id":  machResp.ID,
+		"kind":        "http_site",
+		"name":        "broken-site",
+		"template_id": "raw",
+		"raw_content": "server {\n    listen 8080;\n    INVALID_DIRECTIVE on;\n}\n",
+	}, true, http.StatusCreated, &brokenCfg)
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		return m.LastError != ""
+	}, "broken nginx config reported in machines.last_error")
+
+	var machAfterFail domain.Machine
+	env.doJSON(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true, http.StatusOK, &machAfterFail)
+	if !strings.Contains(machAfterFail.LastError, "INVALID_DIRECTIVE") {
+		t.Fatalf("expected LastError to contain INVALID_DIRECTIVE, got %q", machAfterFail.LastError)
+	}
+	if machAfterFail.AppliedVersion != appliedV1 {
+		t.Fatalf("expected AppliedVersion to remain %d on rollback, got %d", appliedV1, machAfterFail.AppliedVersion)
+	}
+	afterFailSnapshot := snapshotDirFiles(agent.nginxManaged)
+	if fmt.Sprint(afterFailSnapshot) != fmt.Sprint(validSnapshot) {
+		t.Fatalf("expected ManagedDir restored byte-for-byte after rollback:\ngot:  %+v\nwant: %+v", afterFailSnapshot, validSnapshot)
+	}
+
+	// 6. Delete broken config -> machine converges cleanly.
+	env.doJSON(http.MethodDelete, "/ops_e2e/api/nginx-configs/"+brokenCfg.ID, nil, true, http.StatusOK, nil)
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		return m.AppliedVersion == m.DesiredVersion && m.LastError == ""
+	}, "machine converged after deleting broken nginx config")
+
+	// 7. Renew cert -> both nginx and sing-box reload with updated cert PEM.
+	reloadBefore := countNginxCall(agent.nginxLogPath, "reload")
+	sbStatusBefore, err := agent.driver.Status(context.Background())
+	if err != nil || !sbStatusBefore.Running {
+		t.Fatalf("expected sing-box running before cert renew, got %+v (err=%v)", sbStatusBefore, err)
+	}
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates/"+certResp.ID+"/renew", nil, true, http.StatusOK, nil)
+
+	waitUntil(t, 20*time.Second, func() bool {
+		var m domain.Machine
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machResp.ID, nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+			return false
+		}
+		if m.AppliedVersion != m.DesiredVersion || m.LastError != "" {
+			return false
+		}
+		certV2Bytes, rerr := os.ReadFile(filepath.FromSlash(certPath))
+		if rerr != nil || string(certV2Bytes) == string(certV1Bytes) {
+			return false
+		}
+		if countNginxCall(agent.nginxLogPath, "reload") <= reloadBefore {
+			return false
+		}
+		sbStatusAfter, serr := agent.driver.Status(context.Background())
+		return serr == nil && sbStatusAfter.Running && sbStatusAfter.PID != sbStatusBefore.PID
+	}, "cert renewal triggers both nginx reload and sing-box reload")
+
+	// 8. Control action reload_nginx -> 200 success:true and another nginx reload.
+	reloadBeforeCtrl := countNginxCall(agent.nginxLogPath, "reload")
+	var ctrlResp struct {
+		Success bool   `json:"success"`
+		Action  string `json:"action"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines/"+machResp.ID+"/control", map[string]any{
+		"action": "reload_nginx",
+	}, true, http.StatusOK, &ctrlResp)
+	if !ctrlResp.Success || ctrlResp.Action != "reload_nginx" {
+		t.Fatalf("unexpected control action response: %+v", ctrlResp)
+	}
+	if got := countNginxCall(agent.nginxLogPath, "reload"); got <= reloadBeforeCtrl {
+		t.Fatalf("expected nginx reload count > %d after control action, got %d", reloadBeforeCtrl, got)
 	}
 }

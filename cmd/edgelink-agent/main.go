@@ -16,22 +16,29 @@ import (
 	"edgelink/internal/agent/client"
 	"edgelink/internal/agent/coredriver"
 	"edgelink/internal/agent/firewall"
+	"edgelink/internal/agent/nginx"
 )
 
 var version = "0.1.0"
 
 func main() {
 	var (
-		showVersion      bool
-		serverURLFlag    string
-		machineTokenFlag string
-		stateDirFlag     string
-		statePathFlag    string
-		singboxBinFlag   string
-		statsAddrFlag    string
-		heartbeatFlag    string
-		trafficFlag      string
+		showVersion          bool
+		serverURLFlag        string
+		machineTokenFlag     string
+		stateDirFlag         string
+		statePathFlag        string
+		singboxBinFlag       string
+		statsAddrFlag        string
+		heartbeatFlag        string
+		trafficFlag          string
+		nginxBinFlag         string
+		nginxConfFlag        string
+		nginxDirFlag         string
+		nginxAutoInstallFlag bool
 	)
+
+	defaultAutoInstall := parseBoolEnvDefault("NGINX_AUTO_INSTALL", true)
 
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.StringVar(&serverURLFlag, "server-url", "", "Center server WebSocket or HTTP(S) URL (env: SERVER_URL, EDGELINK_SERVER)")
@@ -42,6 +49,10 @@ func main() {
 	flag.StringVar(&statsAddrFlag, "stats-addr", "", "Override sing-box v2ray_api listen address (env: STATS_ADDR)")
 	flag.StringVar(&heartbeatFlag, "heartbeat-interval", "", "Heartbeat interval duration or seconds (env: HEARTBEAT_INTERVAL)")
 	flag.StringVar(&trafficFlag, "traffic-interval", "", "Traffic report interval duration or seconds (env: TRAFFIC_INTERVAL)")
+	flag.StringVar(&nginxBinFlag, "nginx-bin", "", "Path to nginx executable (env: NGINX_BIN, default: nginx)")
+	flag.StringVar(&nginxConfFlag, "nginx-conf", "", "Path to host nginx.conf (env: NGINX_CONF, default: /etc/nginx/nginx.conf)")
+	flag.StringVar(&nginxDirFlag, "nginx-dir", "", "Directory for EdgeLink-managed nginx configs (env: NGINX_DIR, default: /etc/edgelink/nginx)")
+	flag.BoolVar(&nginxAutoInstallFlag, "nginx-auto-install", defaultAutoInstall, "Automatically install nginx and stream module on Linux when enabled configs are pushed (env: NGINX_AUTO_INSTALL)")
 	flag.Parse()
 
 	if showVersion {
@@ -55,6 +66,9 @@ func main() {
 	statsAddr := firstNonEmpty(statsAddrFlag, os.Getenv("STATS_ADDR"))
 	hbRaw := firstNonEmpty(heartbeatFlag, os.Getenv("HEARTBEAT_INTERVAL"))
 	trRaw := firstNonEmpty(trafficFlag, os.Getenv("TRAFFIC_INTERVAL"))
+	nginxBin := firstNonEmpty(nginxBinFlag, os.Getenv("NGINX_BIN"), "nginx")
+	nginxConf := firstNonEmpty(nginxConfFlag, os.Getenv("NGINX_CONF"), "/etc/nginx/nginx.conf")
+	nginxDir := firstNonEmpty(nginxDirFlag, os.Getenv("NGINX_DIR"), "/etc/edgelink/nginx")
 
 	if serverURL == "" {
 		fmt.Fprintln(os.Stderr, "edgelink-agent: -server-url (or SERVER_URL/EDGELINK_SERVER) is required")
@@ -85,6 +99,14 @@ func main() {
 		StatsAddr:  statsAddr,
 	})
 
+	nginxMgr := nginx.NewHostManager(nginx.Config{
+		NginxBin:       nginxBin,
+		MainConfigPath: nginxConf,
+		ConfDDir:       filepath.Join(filepath.Dir(nginxConf), "conf.d"),
+		ManagedDir:     nginxDir,
+		AutoInstall:    &nginxAutoInstallFlag,
+	})
+
 	agClient, err := client.NewClient(client.Config{
 		ServerURL:         serverURL,
 		MachineToken:      machineToken,
@@ -94,6 +116,7 @@ func main() {
 		HeartbeatInterval: hbInterval,
 		TrafficInterval:   trInterval,
 		Firewall:          firewall.NewLinuxPortHopManager(),
+		Nginx:             nginxMgr,
 	}, driver)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "edgelink-agent: init client: %v\n", err)
@@ -141,4 +164,18 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseBoolEnvDefault(key string, def bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	switch v {
+	case "":
+		return def
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }

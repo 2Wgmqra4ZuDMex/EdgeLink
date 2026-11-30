@@ -23,6 +23,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"edgelink/internal/agent/nginx"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/protocol"
 )
@@ -1222,6 +1223,329 @@ func TestClient_CertRotationReloadsSameSingboxSHAAndFirewallWarning(t *testing.T
 	rawCert, _ := os.ReadFile(certPath)
 	if string(rawCert) != "CERT-V2" {
 		t.Fatalf("cert file = %q, want CERT-V2", string(rawCert))
+	}
+
+	cancel()
+	<-runDone
+}
+
+type mockNginxManager struct {
+	mu              sync.Mutex
+	version         string
+	alive           bool
+	applyCalls      int
+	reloadCalls     int
+	lastDesired     *protocol.DesiredNginx
+	lastForceReload bool
+	applyFn         func(ctx context.Context, desired *protocol.DesiredNginx, forceReload bool) (nginx.ApplyOutcome, error)
+	reloadErr       error
+}
+
+func (m *mockNginxManager) Apply(ctx context.Context, desired *protocol.DesiredNginx, forceReload bool) (nginx.ApplyOutcome, error) {
+	m.mu.Lock()
+	m.applyCalls++
+	m.lastDesired = desired
+	m.lastForceReload = forceReload
+	fn := m.applyFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, desired, forceReload)
+	}
+	return nginx.ApplyOutcome{
+		Changed:  desired != nil,
+		Reloaded: true,
+		SHA256:   nginx.HashDesiredNginx(desired),
+	}, nil
+}
+
+func (m *mockNginxManager) Reload(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reloadCalls++
+	return m.reloadErr
+}
+
+func (m *mockNginxManager) Version(_ context.Context) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.version
+}
+
+func (m *mockNginxManager) IsAlive(_ context.Context) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.alive
+}
+
+func TestClient_NginxApplyRollbackCertReloadAndControl(t *testing.T) {
+	hub := newMockHub(t)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	certPath := filepath.Join(dir, "certs", "c1", "fullchain.pem")
+	keyPath := filepath.Join(dir, "certs", "c1", "privkey.pem")
+
+	drv := &mockDriver{}
+	ng := &mockNginxManager{version: "1.26.2", alive: true}
+	cl, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-nginx-client",
+		StatePath:         stateFile,
+		HeartbeatInterval: 80 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		Nginx:             ng,
+	}, drv)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+
+	// 1. Assert auth.hello.NginxVersion and heartbeat.telemetry.NginxAlive.
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1 &&
+			len(hub.findEnvelopes(protocol.TypeHeartbeatTelemetry)) >= 1
+	}, "auth.hello and heartbeat.telemetry")
+
+	helloPayload, err := protocol.DecodePayload[protocol.AuthHelloPayload](hub.findEnvelopes(protocol.TypeAuthHello)[0])
+	if err != nil || helloPayload.NginxVersion != "1.26.2" {
+		t.Fatalf("unexpected auth.hello payload: %+v (err=%v)", helloPayload, err)
+	}
+	hbPayload, err := protocol.DecodePayload[protocol.HeartbeatTelemetryPayload](hub.findEnvelopes(protocol.TypeHeartbeatTelemetry)[0])
+	if err != nil || !hbPayload.NginxAlive {
+		t.Fatalf("unexpected heartbeat.telemetry payload: %+v (err=%v)", hbPayload, err)
+	}
+
+	// 2. Push v1 with Certs + DesiredNginx + Singbox.
+	cfgBytes := []byte(`{"inbounds":[{"tag":"vless-in"}]}`)
+	cfgSHA := shaHex(cfgBytes)
+	desiredNginx := &protocol.DesiredNginx{
+		Sites: []protocol.DesiredNginxFile{{
+			Name:    "site.conf",
+			Content: "server { listen 443 ssl; }",
+			SHA256:  shaHex([]byte("server { listen 443 ssl; }")),
+		}},
+		ReloadPolicy: "reload",
+	}
+	wantNginxSHA := nginx.HashDesiredNginx(desiredNginx)
+
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		Certs: []protocol.DesiredCert{{
+			ID:       "cert-1",
+			CertPEM:  "CERT-V1",
+			KeyPEM:   "KEY-V1",
+			PathCert: certPath,
+			PathKey:  keyPath,
+		}},
+		Nginx:   desiredNginx,
+		Singbox: &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+	}, "apply.result v1")
+
+	res1, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[0])
+	if res1.Status != "applied" || res1.Steps["nginx"].Status != "ok" {
+		t.Fatalf("expected v1 applied with nginx=ok, got %+v", res1)
+	}
+	ng.mu.Lock()
+	if ng.applyCalls != 1 || !ng.lastForceReload {
+		ng.mu.Unlock()
+		t.Fatalf("expected applyCalls=1 forceReload=true on v1, got calls=%d force=%v", ng.applyCalls, ng.lastForceReload)
+	}
+	ng.mu.Unlock()
+
+	rawState1, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read state.json: %v", err)
+	}
+	var st1 LocalState
+	if err := json.Unmarshal(rawState1, &st1); err != nil || st1.NginxSHA256 != wantNginxSHA {
+		t.Fatalf("expected nginx_sha256=%q in state.json, got %+v (err=%v)", wantNginxSHA, st1, err)
+	}
+
+	// 3. Push v2 with rotated CertPEM, identical Nginx & Singbox -> both reloaded.
+	ng.mu.Lock()
+	ng.applyFn = func(_ context.Context, d *protocol.DesiredNginx, forceReload bool) (nginx.ApplyOutcome, error) {
+		return nginx.ApplyOutcome{
+			Changed:  false,
+			Reloaded: forceReload,
+			SHA256:   nginx.HashDesiredNginx(d),
+		}, nil
+	}
+	ng.mu.Unlock()
+
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 2,
+		Certs: []protocol.DesiredCert{{
+			ID:       "cert-1",
+			CertPEM:  "CERT-V2",
+			KeyPEM:   "KEY-V2",
+			PathCert: certPath,
+			PathKey:  keyPath,
+		}},
+		Nginx:   desiredNginx,
+		Singbox: &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+	}, "apply.result v2")
+
+	res2, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[1])
+	if res2.Status != "applied" || res2.Steps["nginx"].Status != "reloaded" || res2.Steps["singbox"].Status != "reloaded" {
+		t.Fatalf("expected nginx=reloaded and singbox=reloaded on cert rotation, got %+v", res2)
+	}
+	ng.mu.Lock()
+	if ng.applyCalls != 2 || !ng.lastForceReload {
+		ng.mu.Unlock()
+		t.Fatalf("expected applyCalls=2 forceReload=true on v2")
+	}
+	ng.mu.Unlock()
+
+	// 4. Push v3 where nginx.Apply fails & rolls back -> rolled_back, AppliedVersion=2, singbox untouched.
+	drv.mu.Lock()
+	sbApplyBefore := drv.applyCalls
+	drv.mu.Unlock()
+
+	ng.mu.Lock()
+	ng.applyFn = func(context.Context, *protocol.DesiredNginx, bool) (nginx.ApplyOutcome, error) {
+		return nginx.ApplyOutcome{RolledBack: true}, errors.New("nginx -t failed: unexpected '}'")
+	}
+	ng.mu.Unlock()
+
+	badNginx := &protocol.DesiredNginx{
+		Sites: []protocol.DesiredNginxFile{{
+			Name:    "site.conf",
+			Content: "broken {",
+			SHA256:  shaHex([]byte("broken {")),
+		}},
+	}
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 3,
+		Nginx:          badNginx,
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: []byte(`{"inbounds":[]}`), SHA256: shaHex([]byte(`{"inbounds":[]}`))},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 3
+	}, "apply.result v3")
+
+	res3, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[2])
+	if res3.Status != "rolled_back" || res3.AppliedVersion != 2 || res3.Steps["nginx"].Status != "rolled_back" || !strings.Contains(res3.ErrorMessage, "nginx -t failed") {
+		t.Fatalf("expected v3 rolled_back at applied_version=2, got %+v", res3)
+	}
+	drv.mu.Lock()
+	sbApplyAfter := drv.applyCalls
+	drv.mu.Unlock()
+	if sbApplyAfter != sbApplyBefore {
+		t.Fatalf("expected singbox ApplyConfig NOT called when nginx rolled back (%d != %d)", sbApplyAfter, sbApplyBefore)
+	}
+	rawState3, _ := os.ReadFile(stateFile)
+	var st3 LocalState
+	_ = json.Unmarshal(rawState3, &st3)
+	if st3.AppliedVersion != 2 || st3.NginxSHA256 != wantNginxSHA {
+		t.Fatalf("expected state.json preserved at v2 and old nginx_sha256, got %+v", st3)
+	}
+
+	// 5. Control action "reload_nginx".
+	hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+		RequestID: "req-reload-1",
+		Action:    "reload_nginx",
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
+	}, "control.ack reload_nginx")
+
+	ack, _ := protocol.DecodePayload[protocol.ControlAckPayload](hub.findEnvelopes(protocol.TypeControlAck)[0])
+	if ack.RequestID != "req-reload-1" || !ack.Success || ack.Action != "reload_nginx" {
+		t.Fatalf("unexpected control.ack: %+v", ack)
+	}
+	ng.mu.Lock()
+	rc := ng.reloadCalls
+	ng.mu.Unlock()
+	if rc != 1 {
+		t.Fatalf("expected reloadCalls=1, got %d", rc)
+	}
+
+	cancel()
+	<-runDone
+}
+
+func TestClient_NginxOnlyMachineAndClearSHA(t *testing.T) {
+	hub := newMockHub(t)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+
+	drv := &mockDriver{}
+	ng := &mockNginxManager{version: "1.26.2", alive: true}
+	cl, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-nginx-only",
+		StatePath:         stateFile,
+		HeartbeatInterval: 200 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		Nginx:             ng,
+	}, drv)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+	}, "auth.hello")
+
+	desiredNginx := &protocol.DesiredNginx{
+		Sites: []protocol.DesiredNginxFile{{
+			Name:    "only.conf",
+			Content: "server { listen 80; }",
+			SHA256:  shaHex([]byte("server { listen 80; }")),
+		}},
+	}
+	wantSHA := nginx.HashDesiredNginx(desiredNginx)
+
+	// Push v1 with Singbox == nil (nginx-only machine).
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		Nginx:          desiredNginx,
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+	}, "apply.result v1")
+
+	raw1, _ := os.ReadFile(stateFile)
+	var st1 LocalState
+	_ = json.Unmarshal(raw1, &st1)
+	if st1.AppliedVersion != 1 || st1.NginxSHA256 != wantSHA {
+		t.Fatalf("expected AppliedVersion=1 and NginxSHA256=%q, got %+v", wantSHA, st1)
+	}
+
+	// Push v2 deleting last nginx config (Singbox == nil, Nginx == nil).
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 2,
+		Nginx:          nil,
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+	}, "apply.result v2")
+
+	raw2, _ := os.ReadFile(stateFile)
+	var st2 LocalState
+	_ = json.Unmarshal(raw2, &st2)
+	if st2.AppliedVersion != 2 || st2.NginxSHA256 != "" {
+		t.Fatalf("expected AppliedVersion=2 and cleared NginxSHA256, got %+v", st2)
 	}
 
 	cancel()

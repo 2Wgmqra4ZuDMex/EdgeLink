@@ -26,8 +26,6 @@ import (
 	"edgelink/internal/domain"
 )
 
-const defaultACMEEmail = "admin@edgelink.local"
-
 // ObtainRequest specifies domains, CA directory, and DNS-01 provider for certificate issuance.
 type ObtainRequest struct {
 	Domains      []string
@@ -74,9 +72,6 @@ func (LegoIssuer) Obtain(ctx context.Context, req ObtainRequest) (*IssuedCert, e
 		return nil, fmt.Errorf("cert: generate acme account key: %w", err)
 	}
 	email := strings.TrimSpace(req.Email)
-	if email == "" {
-		email = defaultACMEEmail
-	}
 	user := &acmeUser{
 		email: email,
 		key:   acctKey,
@@ -93,7 +88,17 @@ func (LegoIssuer) Obtain(ctx context.Context, req ObtainRequest) (*IssuedCert, e
 
 	if err := client.Challenge.SetDNS01Provider(
 		req.DNSProvider,
-		dns01.DisableAuthoritativeNssPropagationRequirement(),
+		dns01.AddRecursiveNameservers([]string{"1.1.1.1:53", "8.8.8.8:53"}),
+		dns01.RecursiveNSsPropagationRequirement(),
+		dns01.WrapPreCheck(func(domainName, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
+			ok, err := check(fqdn, value)
+			if !ok || err != nil {
+				return ok, err
+			}
+			// Brief global edge settle cushion after authoritative and public recursive NS see the TXT record.
+			time.Sleep(5 * time.Second)
+			return true, nil
+		}),
 	); err != nil {
 		return nil, fmt.Errorf("cert: configure DNS-01 challenge: %w", err)
 	}

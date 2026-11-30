@@ -3,10 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"edgelink/internal/server/cert"
+	"edgelink/web"
 )
 
 func TestAPI_CredentialsCertificatesDeploymentsAndInboundBinding(t *testing.T) {
@@ -149,5 +153,68 @@ func TestAPI_CredentialsCertificatesDeploymentsAndInboundBinding(t *testing.T) {
 	afterMach, _ := st.GetMachine(context.Background(), machResp.ID)
 	if afterMach.DesiredVersion <= beforeMach.DesiredVersion {
 		t.Fatalf("expected machine desired_version bumped on cert delete: before=%d after=%d", beforeMach.DesiredVersion, afterMach.DesiredVersion)
+	}
+}
+
+type failingACMEIssuer struct {
+	err error
+}
+
+func (f failingACMEIssuer) Obtain(_ context.Context, _ cert.ObtainRequest) (*cert.IssuedCert, error) {
+	return nil, f.err
+}
+
+func TestAPI_CertificateACMEErrorSurfacesDetail(t *testing.T) {
+	srv, st, hub, masterKey := newTestAPIServer(t, "/ops_cert_err")
+	webFS, err := web.DistFS()
+	if err != nil {
+		t.Fatalf("web.DistFS: %v", err)
+	}
+	customCertSvc := cert.NewService(
+		st,
+		masterKey,
+		cert.WithIssuer(failingACMEIssuer{err: errors.New("acme: NXDOMAIN looking up TXT for _acme-challenge.example.com")}),
+	)
+	srv, err = NewServer(st, hub, Config{
+		AdminPath:   srv.AdminPath(),
+		MasterKey:   masterKey,
+		WebFS:       webFS,
+		CertService: customCertSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	token, _ := bootstrapAndLogin(t, srv)
+	authHdr := map[string]string{"Authorization": "Bearer " + token}
+
+	credRec := doReq(t, srv, http.MethodPost, "/ops_cert_err/api/credentials", map[string]any{
+		"name":          "CF Err Test",
+		"provider_type": "cloudflare",
+		"secret":        map[string]string{"api_token": "tok"},
+	}, authHdr)
+	if credRec.Code != http.StatusCreated {
+		t.Fatalf("POST credential = %d: %s", credRec.Code, credRec.Body.String())
+	}
+	var credResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(credRec.Body.Bytes(), &credResp)
+
+	// Issue now failure -> 502 with specific upstream detail instead of opaque 500.
+	failCreateRec := doReq(t, srv, http.MethodPost, "/ops_cert_err/api/certificates", map[string]any{
+		"domains":       []string{"*.example.com"},
+		"acme_provider": "letsencrypt",
+		"access_id":     credResp.ID,
+		"issue_now":     true,
+	}, authHdr)
+	if failCreateRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on failing ACME issue_now, got %d: %s", failCreateRec.Code, failCreateRec.Body.String())
+	}
+	if !strings.Contains(failCreateRec.Body.String(), "NXDOMAIN looking up TXT") {
+		t.Fatalf("expected detailed ACME error message, got: %s", failCreateRec.Body.String())
+	}
+	if strings.Contains(failCreateRec.Body.String(), "internal server error") {
+		t.Fatalf("must not mask ACME failure as internal server error: %s", failCreateRec.Body.String())
 	}
 }

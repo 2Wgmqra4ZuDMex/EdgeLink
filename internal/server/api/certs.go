@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"strings"
@@ -9,6 +10,20 @@ import (
 	"edgelink/internal/domain"
 	"edgelink/internal/server/cert"
 )
+
+func writeCertOpError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrInvalidInput),
+		errors.Is(err, domain.ErrNotFound),
+		errors.Is(err, domain.ErrConflict),
+		errors.Is(err, domain.ErrAlreadyInitialized),
+		errors.Is(err, domain.ErrForbidden),
+		errors.Is(err, domain.ErrUnauthorized):
+		writeDomainError(w, err)
+	default:
+		writeJSONError(w, http.StatusBadGateway, sanitizeErrorMessage(err, "certificate operation failed"))
+	}
+}
 
 // ============================================================================
 // DNS / Deploy Access Credentials CRUD (Secret-Redacted)
@@ -138,7 +153,7 @@ func (s *Server) routeCertificates(w http.ResponseWriter, r *http.Request, rest 
 			}
 			created, err := s.certSvc.CreateCertificate(r.Context(), req)
 			if err != nil {
-				writeDomainError(w, err)
+				writeCertOpError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, s.buildCertificateView(r, *created))
@@ -192,7 +207,7 @@ func (s *Server) routeCertificates(w http.ResponseWriter, r *http.Request, rest 
 			}
 			updated, err := s.certSvc.IssueOrRenew(r.Context(), id)
 			if err != nil {
-				writeDomainError(w, err)
+				writeCertOpError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, s.buildCertificateView(r, *updated))
@@ -202,7 +217,7 @@ func (s *Server) routeCertificates(w http.ResponseWriter, r *http.Request, rest 
 				return
 			}
 			if err := s.certSvc.DistributeCertificate(r.Context(), id); err != nil {
-				writeDomainError(w, err)
+				writeCertOpError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"distributed": true})

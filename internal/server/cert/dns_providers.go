@@ -574,7 +574,34 @@ func hmacSHA256Bytes(key, msg []byte) []byte {
 	return m.Sum(nil)
 }
 
-var _ challenge.Provider = (*cloudflareProvider)(nil)
-var _ challenge.Provider = (*alidnsProvider)(nil)
-var _ challenge.Provider = (*dnspodProvider)(nil)
-var _ challenge.Provider = (*webhookDNSProvider)(nil)
+const (
+	dnsPropagationTimeout  = 180 * time.Second
+	dnsPropagationInterval = 3 * time.Second
+)
+
+func (p *cloudflareProvider) Timeout() (timeout, interval time.Duration) {
+	return dnsPropagationTimeout, dnsPropagationInterval
+}
+
+func (p *alidnsProvider) Timeout() (timeout, interval time.Duration) {
+	return dnsPropagationTimeout, dnsPropagationInterval
+}
+
+func (p *dnspodProvider) Timeout() (timeout, interval time.Duration) {
+	return dnsPropagationTimeout, dnsPropagationInterval
+}
+
+func (p *webhookDNSProvider) Timeout() (timeout, interval time.Duration) {
+	return dnsPropagationTimeout, dnsPropagationInterval
+}
+
+var (
+	_ challenge.Provider        = (*cloudflareProvider)(nil)
+	_ challenge.Provider        = (*alidnsProvider)(nil)
+	_ challenge.Provider        = (*dnspodProvider)(nil)
+	_ challenge.Provider        = (*webhookDNSProvider)(nil)
+	_ challenge.ProviderTimeout = (*cloudflareProvider)(nil)
+	_ challenge.ProviderTimeout = (*alidnsProvider)(nil)
+	_ challenge.ProviderTimeout = (*dnspodProvider)(nil)
+	_ challenge.ProviderTimeout = (*webhookDNSProvider)(nil)
+)

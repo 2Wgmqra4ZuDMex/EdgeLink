@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-acme/lego/v4/challenge"
+
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/server/store/sqlite"
@@ -257,4 +259,30 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body = io.NopCloser(bytes.NewReader(nil))
 	}
 	return f(r)
+}
+
+func TestDNS01Providers_ImplementPropagationTimeout(t *testing.T) {
+	cases := []struct {
+		providerType string
+		secret       map[string]string
+	}{
+		{"cloudflare", map[string]string{"api_token": "tok"}},
+		{"alidns", map[string]string{"access_key_id": "id", "access_key_secret": "sec"}},
+		{"dnspod", map[string]string{"secret_id": "id", "secret_key": "sec"}},
+		{"webhook", map[string]string{"webhook_url": "https://dns.example.com/hook"}},
+	}
+	for _, tc := range cases {
+		prov, err := NewDNS01Provider(tc.providerType, tc.secret)
+		if err != nil {
+			t.Fatalf("NewDNS01Provider(%s): %v", tc.providerType, err)
+		}
+		pt, ok := prov.(challenge.ProviderTimeout)
+		if !ok {
+			t.Fatalf("%s provider does not implement challenge.ProviderTimeout", tc.providerType)
+		}
+		timeout, interval := pt.Timeout()
+		if timeout != 180*time.Second || interval != 3*time.Second {
+			t.Fatalf("%s Timeout() = (%v, %v), want (180s, 3s)", tc.providerType, timeout, interval)
+		}
+	}
 }

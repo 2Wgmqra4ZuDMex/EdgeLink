@@ -313,6 +313,10 @@ func (p *alidnsProvider) CleanUp(domainName, token, keyAuth string) error {
 }
 
 func (p *alidnsProvider) callRPC(ctx context.Context, extra map[string]string) error {
+	return p.callRPCJSON(ctx, extra, nil)
+}
+
+func (p *alidnsProvider) callRPCJSON(ctx context.Context, extra map[string]string, out any) error {
 	nonceBuf := make([]byte, 12)
 	_, _ = rand.Read(nonceBuf)
 	params := map[string]string{
@@ -359,6 +363,20 @@ func (p *alidnsProvider) callRPC(ctx context.Context, extra map[string]string) e
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("alidns HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var apiErr struct {
+			Code    string `json:"Code"`
+			Message string `json:"Message"`
+		}
+		if err := json.Unmarshal(raw, &apiErr); err == nil && strings.TrimSpace(apiErr.Code) != "" {
+			return fmt.Errorf("alidns %s: %s", apiErr.Code, apiErr.Message)
+		}
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return err
+		}
 	}
 	return nil
 }

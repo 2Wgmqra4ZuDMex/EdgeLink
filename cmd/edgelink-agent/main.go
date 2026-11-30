@@ -2,27 +2,42 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"edgelink/internal/agent/client"
 	"edgelink/internal/agent/coredriver"
 	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/firewall"
 	"edgelink/internal/agent/nginx"
+	"edgelink/internal/agent/ops"
+	"edgelink/internal/pkg/protocol"
 )
 
 var version = "0.1.0"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "ssh-proxy" {
+		runSSHProxy(os.Args[2:])
+		return
+	}
+
 	var (
 		showVersion            bool
 		serverURLFlag          string
@@ -41,10 +56,12 @@ func main() {
 		unboundConfFlag        string
 		unboundManagedConfFlag string
 		unboundAutoInstallFlag bool
+		allowOpsSSHFlag        bool
 	)
 
 	defaultAutoInstall := parseBoolEnvDefault("NGINX_AUTO_INSTALL", true)
 	defaultUnboundAutoInstall := parseBoolEnvDefault("UNBOUND_AUTO_INSTALL", true)
+	defaultAllowOpsSSH := parseBoolEnvDefault("ALLOW_OPS_SSH", false)
 
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.StringVar(&serverURLFlag, "server-url", "", "Center server WebSocket or HTTP(S) URL (env: SERVER_URL, EDGELINK_SERVER)")
@@ -63,6 +80,7 @@ func main() {
 	flag.StringVar(&unboundConfFlag, "unbound-conf", "", "Path to host unbound.conf (env: UNBOUND_CONF, default: /etc/unbound/unbound.conf)")
 	flag.StringVar(&unboundManagedConfFlag, "unbound-managed-conf", "", "Path to EdgeLink-managed Unbound config file (env: UNBOUND_MANAGED_CONF, default: /etc/unbound/unbound.conf.d/zz-edgelink.conf)")
 	flag.BoolVar(&unboundAutoInstallFlag, "unbound-auto-install", defaultUnboundAutoInstall, "Automatically install unbound on Linux when unbound_local DNS mode is pushed (env: UNBOUND_AUTO_INSTALL)")
+	flag.BoolVar(&allowOpsSSHFlag, "allow-ops-ssh", defaultAllowOpsSSH, "Allow Center-initiated Web PTY and 127.0.0.1:22 reverse SSH ops sessions (env: ALLOW_OPS_SSH)")
 	flag.Parse()
 
 	if showVersion {
@@ -127,6 +145,12 @@ func main() {
 		AutoInstall:     &unboundAutoInstallFlag,
 	})
 
+	opsExec := ops.NewExecutor(ops.Config{
+		ServerURL:    serverURL,
+		MachineToken: machineToken,
+		AllowOpsSSH:  allowOpsSSHFlag,
+	})
+
 	agClient, err := client.NewClient(client.Config{
 		ServerURL:         serverURL,
 		MachineToken:      machineToken,
@@ -138,11 +162,18 @@ func main() {
 		Firewall:          firewall.NewLinuxPortHopManager(),
 		Nginx:             nginxMgr,
 		DNS:               dnsMgr,
+		Ops:               opsExec,
 	}, driver)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "edgelink-agent: init client: %v\n", err)
 		os.Exit(1)
 	}
+	opsExec.SetControlSender(func(payload protocol.OpsSessionClosePayload) error {
+		if !agClient.SendOpsClose(payload) {
+			return errors.New("control ws unavailable")
+		}
+		return nil
+	})
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -199,4 +230,170 @@ func parseBoolEnvDefault(key string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+func runSSHProxy(args []string) {
+	if err := runSSHProxyWithIO(args, os.Stdin, os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "edgelink-agent ssh-proxy: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runSSHProxyWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("ssh-proxy", flag.ExitOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		rawURL   string
+		token    string
+		insecure bool
+	)
+	fs.StringVar(&rawURL, "url", strings.TrimSpace(os.Getenv("EDGELINK_OPS_URL")), "Center /tcp-ws WebSocket or HTTP(S) URL")
+	fs.StringVar(&token, "token", strings.TrimSpace(os.Getenv("EDGELINK_OPS_TOKEN")), "Single-session ops ticket token")
+	fs.BoolVar(&insecure, "insecure", false, "Skip TLS certificate verification")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	wsURL, err := normalizeSSHProxyURL(rawURL)
+	if err != nil {
+		return err
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return errors.New("-token is required")
+	}
+
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = 10 * time.Second
+	if insecure {
+		dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+token)
+	headers.Set("X-Ops-Ticket", token)
+
+	conn, resp, err := dialer.Dial(wsURL, headers)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		if resp != nil {
+			return fmt.Errorf("dial %s (status %d): %w", wsURL, resp.StatusCode, err)
+		}
+		return fmt.Errorf("dial %s: %w", wsURL, err)
+	}
+	defer conn.Close()
+
+	return bridgeStdioWS(conn, stdin, stdout)
+}
+
+func normalizeSSHProxyURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("-url is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("parse -url: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return "", fmt.Errorf("unsupported url scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", errors.New("-url missing host")
+	}
+	return u.String(), nil
+}
+
+func bridgeStdioWS(conn *websocket.Conn, stdin io.Reader, stdout io.Writer) error {
+	var writeMu sync.Mutex
+	wsErrCh := make(chan error, 1)
+	stdinEOFCh := make(chan struct{}, 1)
+
+	go func() {
+		for {
+			msgType, data, err := conn.ReadMessage()
+			if err != nil {
+				wsErrCh <- err
+				return
+			}
+			if msgType != websocket.BinaryMessage && msgType != websocket.TextMessage {
+				continue
+			}
+			if len(data) == 0 {
+				continue
+			}
+			for len(data) > 0 {
+				n, werr := stdout.Write(data)
+				if werr != nil {
+					wsErrCh <- werr
+					return
+				}
+				if n <= 0 {
+					wsErrCh <- io.ErrShortWrite
+					return
+				}
+				data = data[n:]
+			}
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := stdin.Read(buf)
+			if n > 0 {
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				werr := conn.WriteMessage(websocket.BinaryMessage, buf[:n])
+				_ = conn.SetWriteDeadline(time.Time{})
+				writeMu.Unlock()
+				if werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					writeMu.Lock()
+					_ = conn.WriteControl(
+						websocket.CloseMessage,
+						websocket.FormatCloseMessage(websocket.CloseNormalClosure, "eof"),
+						time.Now().Add(time.Second),
+					)
+					writeMu.Unlock()
+					select {
+					case stdinEOFCh <- struct{}{}:
+					default:
+					}
+				}
+				return
+			}
+		}
+	}()
+
+	var err error
+	select {
+	case err = <-wsErrCh:
+	case <-stdinEOFCh:
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case err = <-wsErrCh:
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	if err == nil || websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+		return nil
+	}
+	return err
 }

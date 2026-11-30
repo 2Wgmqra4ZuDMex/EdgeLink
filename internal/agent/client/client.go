@@ -55,6 +55,13 @@ type LocalState struct {
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
 }
 
+// OpsExecutor handles ephemeral Web PTY and reverse SSH operations sessions.
+type OpsExecutor interface {
+	HandleOpen(ctx context.Context, payload protocol.OpsSessionOpenPayload)
+	HandleClose(payload protocol.OpsSessionClosePayload)
+	CloseAll()
+}
+
 // Config configures an edge agent Client.
 type Config struct {
 	ServerURL          string
@@ -73,6 +80,7 @@ type Config struct {
 	Firewall           firewall.PortHopManager
 	Nginx              nginx.Manager
 	DNS                dnsmgr.Manager
+	Ops                OpsExecutor
 	TelemetryCollector func(context.Context) protocol.HeartbeatTelemetryPayload
 	Logger             *log.Logger
 }
@@ -92,6 +100,7 @@ type Client struct {
 	firewall      firewall.PortHopManager
 	nginx         nginx.Manager
 	dnsMgr        dnsmgr.Manager
+	ops           OpsExecutor
 	logger        *log.Logger
 	startedAt     time.Time
 	explicitHB    bool
@@ -107,6 +116,7 @@ type Client struct {
 	sendCh     chan []byte
 
 	lifecycleMu sync.Mutex
+	runCtx      context.Context
 	runCancel   context.CancelFunc
 	runDone     chan struct{}
 	closed      bool
@@ -251,6 +261,7 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 		firewall:   cfg.Firewall,
 		nginx:      cfg.Nginx,
 		dnsMgr:     cfg.DNS,
+		ops:        cfg.Ops,
 		logger:     logger,
 		startedAt:  time.Now(),
 		explicitHB: explicitHB,
@@ -284,6 +295,7 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	runDone := make(chan struct{})
+	c.runCtx = runCtx
 	c.runCancel = cancel
 	c.runDone = runDone
 	c.lifecycleMu.Unlock()
@@ -349,6 +361,9 @@ func (c *Client) Close() error {
 
 	if cancel != nil {
 		cancel()
+	}
+	if c.ops != nil {
+		c.ops.CloseAll()
 	}
 
 	c.connMu.Lock()
@@ -546,6 +561,21 @@ func (c *Client) enqueueEnvelope(msgType string, payload any) bool {
 	}
 }
 
+// SendOpsClose enqueues an ops.session_close frame over the active control WebSocket.
+func (c *Client) SendOpsClose(payload protocol.OpsSessionClosePayload) bool {
+	return c.enqueueEnvelope(protocol.TypeOpsSessionClose, payload)
+}
+
+func (c *Client) opsParentContext(fallback context.Context) context.Context {
+	c.lifecycleMu.Lock()
+	runCtx := c.runCtx
+	c.lifecycleMu.Unlock()
+	if runCtx != nil {
+		return runCtx
+	}
+	return fallback
+}
+
 func (c *Client) writerLoop(ctx context.Context, conn *websocket.Conn, sendCh <-chan []byte, cancel context.CancelFunc) {
 	for {
 		select {
@@ -596,8 +626,30 @@ func (c *Client) readerLoop(ctx context.Context, conn *websocket.Conn) error {
 				continue
 			}
 			c.handleControlAction(ctx, act)
-		case protocol.TypeOpsSessionOpen, protocol.TypeOpsSessionClose:
-			// Phase 1 forward-compatibility: acknowledge/accept cleanly without dropping WS.
+		case protocol.TypeOpsSessionOpen:
+			payload, err := protocol.DecodePayload[protocol.OpsSessionOpenPayload](env)
+			if err != nil {
+				continue
+			}
+			if c.ops == nil {
+				c.enqueueEnvelope(protocol.TypeOpsSessionClose, protocol.OpsSessionClosePayload{
+					SessionID:  payload.SessionID,
+					Mode:       payload.Mode,
+					Reason:     "ops_not_configured",
+					OperatorID: payload.OperatorID,
+				})
+				continue
+			}
+			opsCtx := c.opsParentContext(ctx)
+			go c.ops.HandleOpen(opsCtx, payload)
+		case protocol.TypeOpsSessionClose:
+			payload, err := protocol.DecodePayload[protocol.OpsSessionClosePayload](env)
+			if err != nil {
+				continue
+			}
+			if c.ops != nil {
+				c.ops.HandleClose(payload)
+			}
 		default:
 			// Ignore unexpected message types without tearing down the session.
 		}

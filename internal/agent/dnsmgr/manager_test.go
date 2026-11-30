@@ -3,8 +3,10 @@ package dnsmgr
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -422,5 +424,72 @@ func TestProbeLocalDNS_RealLoopbackUDPPacket(t *testing.T) {
 	defer cancel()
 	if err := probeLocalDNS(ctx, pc.LocalAddr().String()); err != nil {
 		t.Fatalf("probeLocalDNS against loopback UDP responder failed: %v", err)
+	}
+}
+
+func TestProbeLocalDNS_TCPFallbackWhenUDPSilentlyDrops(t *testing.T) {
+	var (
+		tcpLn net.Listener
+		udpPC net.PacketConn
+		err   error
+	)
+	for i := 0; i < 32; i++ {
+		udpPC, err = net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket udp: %v", err)
+		}
+		tcpLn, err = net.Listen("tcp", udpPC.LocalAddr().String())
+		if err == nil {
+			break
+		}
+		_ = udpPC.Close()
+		udpPC = nil
+	}
+	if tcpLn == nil || udpPC == nil {
+		t.Fatalf("failed to bind matching loopback TCP+UDP ports: %v", err)
+	}
+	defer tcpLn.Close()
+	defer udpPC.Close()
+
+	// Drain UDP packets without ever sending a response (simulating silent UDP drop).
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, rerr := udpPC.ReadFrom(buf); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Respond to TCP DNS query with a valid DNS header (QR=1).
+	go func() {
+		conn, aerr := tcpLn.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		hdr := make([]byte, 2)
+		if _, rerr := io.ReadFull(conn, hdr); rerr != nil {
+			return
+		}
+		qLen := int(binary.BigEndian.Uint16(hdr))
+		if qLen < 12 || qLen > 4096 {
+			return
+		}
+		q := make([]byte, qLen)
+		if _, rerr := io.ReadFull(conn, q); rerr != nil {
+			return
+		}
+		q[2] |= 0x80
+		resp := make([]byte, 2+len(q))
+		binary.BigEndian.PutUint16(resp[:2], uint16(len(q)))
+		copy(resp[2:], q)
+		_, _ = conn.Write(resp)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if err := probeLocalDNS(ctx, tcpLn.Addr().String()); err != nil {
+		t.Fatalf("probeLocalDNS TCP fallback failed under 400ms budget when UDP dropped packets: %v", err)
 	}
 }

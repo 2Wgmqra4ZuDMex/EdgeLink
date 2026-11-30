@@ -1743,3 +1743,131 @@ func TestClient_DNSRollbackAbortsSingboxApply(t *testing.T) {
 	cancel()
 	<-runDone
 }
+
+type mockOpsExecutor struct {
+	mu       sync.Mutex
+	opens    []protocol.OpsSessionOpenPayload
+	closes   []protocol.OpsSessionClosePayload
+	closeAll int
+}
+
+func (m *mockOpsExecutor) HandleOpen(_ context.Context, payload protocol.OpsSessionOpenPayload) {
+	m.mu.Lock()
+	m.opens = append(m.opens, payload)
+	m.mu.Unlock()
+}
+
+func (m *mockOpsExecutor) HandleClose(payload protocol.OpsSessionClosePayload) {
+	m.mu.Lock()
+	m.closes = append(m.closes, payload)
+	m.mu.Unlock()
+}
+
+func (m *mockOpsExecutor) CloseAll() {
+	m.mu.Lock()
+	m.closeAll++
+	m.mu.Unlock()
+}
+
+func TestClient_OpsDispatchAndCloseAll(t *testing.T) {
+	hub := newMockHub(t)
+	dir := t.TempDir()
+
+	// 1. When Ops is nil, ops.session_open replies with ops_not_configured.
+	clNil, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-ops-nil",
+		StatePath:         filepath.Join(dir, "state-nil.json"),
+		HeartbeatInterval: 200 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+	}, &mockDriver{})
+	if err != nil {
+		t.Fatalf("NewClient(nil ops): %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- clNil.Run(ctx1) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+	}, "auth.hello nil ops")
+
+	hub.sendToLatest(t, protocol.TypeOpsSessionOpen, protocol.OpsSessionOpenPayload{
+		SessionID:    "ops-nil-1",
+		Mode:         "reverse_ssh_tcp",
+		TargetAddr:   "127.0.0.1:22",
+		TTLSec:       300,
+		OperatorID:   "admin-1",
+		SessionToken: "tok-1",
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeOpsSessionClose)) >= 1
+	}, "ops.session_close ops_not_configured")
+
+	closeEnv := hub.findEnvelopes(protocol.TypeOpsSessionClose)[0]
+	closePayload, err := protocol.DecodePayload[protocol.OpsSessionClosePayload](closeEnv)
+	if err != nil || closePayload.SessionID != "ops-nil-1" || closePayload.Reason != "ops_not_configured" {
+		t.Fatalf("unexpected ops.session_close payload: %+v (err=%v)", closePayload, err)
+	}
+	cancel1()
+	<-done1
+
+	// 2. When Ops is wired, open/close dispatch asynchronously and Close() calls CloseAll().
+	mockOps := &mockOpsExecutor{}
+	cl, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-ops-wired",
+		StatePath:         filepath.Join(dir, "state-wired.json"),
+		HeartbeatInterval: 200 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		Ops:               mockOps,
+	}, &mockDriver{})
+	if err != nil {
+		t.Fatalf("NewClient(wired ops): %v", err)
+	}
+
+	done2 := make(chan error, 1)
+	go func() { done2 <- cl.Run(context.Background()) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 2
+	}, "auth.hello wired ops")
+
+	hub.sendToLatest(t, protocol.TypeOpsSessionOpen, protocol.OpsSessionOpenPayload{
+		SessionID:    "ops-wire-1",
+		Mode:         "web_pty",
+		TargetAddr:   "pty",
+		TTLSec:       600,
+		OperatorID:   "admin-2",
+		SessionToken: "tok-2",
+	})
+	hub.sendToLatest(t, protocol.TypeOpsSessionClose, protocol.OpsSessionClosePayload{
+		SessionID: "ops-wire-1",
+		Mode:      "web_pty",
+		Reason:    "operator_closed",
+	})
+
+	waitCond(t, 3*time.Second, func() bool {
+		mockOps.mu.Lock()
+		defer mockOps.mu.Unlock()
+		return len(mockOps.opens) == 1 && len(mockOps.closes) == 1
+	}, "ops open and close dispatched")
+
+	if err := cl.Close(); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+	<-done2
+
+	mockOps.mu.Lock()
+	closeAll := mockOps.closeAll
+	mockOps.mu.Unlock()
+	if closeAll != 1 {
+		t.Fatalf("expected CloseAll called once, got %d", closeAll)
+	}
+}

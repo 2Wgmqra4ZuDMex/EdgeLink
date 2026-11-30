@@ -398,7 +398,7 @@ func (m *UnboundHostManager) IsAlive(ctx context.Context) bool {
 			}
 		}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	probeCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
 	return probeLocalDNS(probeCtx, defaultListenAddr) == nil
 }
@@ -591,7 +591,15 @@ func probeLocalDNS(ctx context.Context, listenAddr string) error {
 		0x00, 0x01, // QCLASS = IN
 	}
 
-	udpErr := probeDNSUDP(ctx, listenAddr, query)
+	udpBudget := 250 * time.Millisecond
+	if d, ok := ctx.Deadline(); ok {
+		if half := time.Until(d) / 2; half > 0 && half < udpBudget {
+			udpBudget = half
+		}
+	}
+	udpCtx, cancelUDP := context.WithTimeout(ctx, udpBudget)
+	udpErr := probeDNSUDP(udpCtx, listenAddr, query)
+	cancelUDP()
 	if udpErr == nil {
 		return nil
 	}

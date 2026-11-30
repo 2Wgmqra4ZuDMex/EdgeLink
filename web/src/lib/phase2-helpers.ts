@@ -175,35 +175,73 @@ function formatHostForPort(rawHost: string): string {
   return host;
 }
 
+function extractWireGuardEndpointPort(endpoint?: string): number | null {
+  const raw = endpoint?.trim() ?? "";
+  if (!raw) {
+    return null;
+  }
+  let hostPort = raw;
+  if (raw.includes("://")) {
+    const idx = raw.indexOf("://");
+    const scheme = raw.slice(0, idx).toLowerCase();
+    if (scheme !== "wg" && scheme !== "udp") {
+      return null;
+    }
+    hostPort = raw.slice(idx + 3);
+  }
+  const match = hostPort.match(/^(?:\[[^\]]+\]|[^:/?#]+):(\d+)$/);
+  if (!match) {
+    return null;
+  }
+  const port = Number(match[1]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
 export function buildReverseTunnelDefaults(params: {
   entryMachine?: Pick<Machine, "id" | "name" | "public_ip"> | null;
   targetMachine?: Pick<Machine, "id" | "name"> | null;
   targetInbound?: Pick<Inbound, "id" | "listen_port" | "tag"> | null;
   transport?: TunnelTransport;
-  existingTunnels?: readonly Pick<
+  existingTunnels?: readonly (Pick<
     ReverseTunnel,
     "entry_machine_id" | "entry_local_port"
-  >[];
+  > &
+    Partial<Pick<ReverseTunnel, "transport" | "entry_listen_endpoint">>)[];
 }): ReverseTunnelPayload {
   const entryMachineId = params.entryMachine?.id ?? "";
   const targetMachineId = params.targetMachine?.id ?? "";
   const transport: TunnelTransport = params.transport ?? "wireguard";
 
-  const usedPorts = new Set<number>(
-    (params.existingTunnels ?? [])
-      .filter((t) => !entryMachineId || t.entry_machine_id === entryMachineId)
-      .map((t) => t.entry_local_port),
+  const entryTunnels = (params.existingTunnels ?? []).filter(
+    (t) => !entryMachineId || t.entry_machine_id === entryMachineId,
   );
+
+  const usedPorts = new Set<number>(entryTunnels.map((t) => t.entry_local_port));
   let entryLocalPort = 18443;
   while (usedPorts.has(entryLocalPort) && entryLocalPort < 65535) {
     entryLocalPort += 1;
+  }
+
+  const usedWireGuardPorts = new Set<number>();
+  for (const t of entryTunnels) {
+    if (t.transport && t.transport !== "wireguard") {
+      continue;
+    }
+    const wgPort = extractWireGuardEndpointPort(t.entry_listen_endpoint);
+    if (wgPort !== null) {
+      usedWireGuardPorts.add(wgPort);
+    }
+  }
+  let wireGuardPort = 51820;
+  while (usedWireGuardPorts.has(wireGuardPort) && wireGuardPort < 65535) {
+    wireGuardPort += 1;
   }
 
   const host = formatHostForPort(params.entryMachine?.public_ip ?? "");
   const entryListenEndpoint =
     transport === "wss_yamux"
       ? `wss://${host}:8443/tunnel`
-      : `${host}:51820`;
+      : `${host}:${wireGuardPort}`;
 
   const entrySlug = (params.entryMachine?.name || "entry").trim();
   const targetSlug = (params.targetMachine?.name || "target").trim();
@@ -439,10 +477,11 @@ export interface WizardDraftContext {
     Machine,
     "id" | "name" | "public_ip" | "edge_443_mode"
   > | null;
-  existingTunnels?: readonly Pick<
+  existingTunnels?: readonly (Pick<
     ReverseTunnel,
     "entry_machine_id" | "entry_local_port"
-  >[];
+  > &
+    Partial<Pick<ReverseTunnel, "transport" | "entry_listen_endpoint">>)[];
   defaultCertId?: string;
 }
 
@@ -836,8 +875,36 @@ export function validateWizardStep(
           errors.push("SNI 分流模式下 VLESS-Reality 伪装域名不能与站点域名相同");
         }
       }
-      if (draft.hysteria2_enabled && !isValidPort(draft.hysteria2_port)) {
-        errors.push("Hysteria2 监听端口必须在 1–65535 之间");
+      if (draft.hysteria2_enabled) {
+        if (!isValidPort(draft.hysteria2_port)) {
+          errors.push("Hysteria2 监听端口必须在 1–65535 之间");
+        } else if (draft.hysteria2_port === draft.http_port) {
+          errors.push("Hysteria2 监听端口不能与 Nginx HTTP 端口相同");
+        }
+      }
+      if (
+        draft.vless_ws_enabled &&
+        draft.vless_reality_enabled &&
+        isValidPort(draft.vless_ws_port) &&
+        draft.vless_ws_port === draft.vless_reality_port
+      ) {
+        errors.push("VLESS-WS 与 VLESS-Reality 监听端口不能相同");
+      }
+      if (
+        draft.vless_ws_enabled &&
+        draft.hysteria2_enabled &&
+        isValidPort(draft.vless_ws_port) &&
+        draft.vless_ws_port === draft.hysteria2_port
+      ) {
+        errors.push("VLESS-WS 与 Hysteria2 监听端口不能相同");
+      }
+      if (
+        draft.vless_reality_enabled &&
+        draft.hysteria2_enabled &&
+        isValidPort(draft.vless_reality_port) &&
+        draft.vless_reality_port === draft.hysteria2_port
+      ) {
+        errors.push("VLESS-Reality 与 Hysteria2 监听端口不能相同");
       }
     } else if (draft.template === "public_singbox_direct") {
       if (
@@ -887,6 +954,30 @@ export function validateWizardStep(
           }
         }
       }
+      if (
+        draft.vless_reality_enabled &&
+        draft.vless_ws_enabled &&
+        isValidPort(draft.vless_reality_port) &&
+        draft.vless_reality_port === draft.vless_ws_port
+      ) {
+        errors.push("VLESS-Reality 与 VLESS-WS 监听端口不能相同");
+      }
+      if (
+        draft.vless_reality_enabled &&
+        draft.hysteria2_enabled &&
+        isValidPort(draft.vless_reality_port) &&
+        draft.vless_reality_port === draft.hysteria2_port
+      ) {
+        errors.push("VLESS-Reality 与 Hysteria2 监听端口不能相同");
+      }
+      if (
+        draft.vless_ws_enabled &&
+        draft.hysteria2_enabled &&
+        isValidPort(draft.vless_ws_port) &&
+        draft.vless_ws_port === draft.hysteria2_port
+      ) {
+        errors.push("VLESS-WS 与 Hysteria2 监听端口不能相同");
+      }
     } else if (draft.template === "nat_reverse_landing") {
       if (!isValidPort(draft.landing_port)) {
         errors.push("落地入站端口必须在 1–65535 之间");
@@ -935,6 +1026,26 @@ export function validateWizardStep(
         draft.entry_forward_public_port === draft.entry_local_port
       ) {
         errors.push("入口公网端口不能与隧道本地转发端口相同");
+      } else if (
+        draft.entry_forward_mode === "outbound_route" &&
+        draft.entry_forward_route_match_json.trim()
+      ) {
+        try {
+          const parsed: unknown = JSON.parse(
+            draft.entry_forward_route_match_json,
+          );
+          if (
+            typeof parsed !== "object" ||
+            parsed === null ||
+            Array.isArray(parsed)
+          ) {
+            errors.push(
+              "出站路由匹配规则 (route_match_json) 必须是有效的 JSON 对象",
+            );
+          }
+        } catch {
+          errors.push("出站路由匹配规则 (route_match_json) 不是有效的 JSON 格式");
+        }
       }
     }
 

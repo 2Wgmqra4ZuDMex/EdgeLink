@@ -33,8 +33,8 @@ export function hasWildcardDomain(domains: readonly string[]): boolean {
  * or single-label suffixes such as `*.com`.
  */
 export function matchesCertDomain(host: string, pattern: string): boolean {
-  const normalizedHost = host.trim().toLowerCase();
-  const normalizedPattern = pattern.trim().toLowerCase();
+  const normalizedHost = host.trim().replace(/\.+$/, "").toLowerCase();
+  const normalizedPattern = pattern.trim().replace(/\.+$/, "").toLowerCase();
   if (!normalizedHost || !normalizedPattern || normalizedHost.includes("*")) {
     return false;
   }

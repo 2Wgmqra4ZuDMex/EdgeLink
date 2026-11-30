@@ -332,3 +332,134 @@ test("buildWizardRequestPayload generates exact wizard.go contracts for all 3 te
   assert.equal(natPayload.entry_forward?.sni, "nat1.example.com");
   assert.equal(natPayload.protocols, undefined);
 });
+
+test("buildReverseTunnelDefaults auto-increments WireGuard UDP port past occupied entry ports", () => {
+  const wgDraft = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "hk-entry", public_ip: "203.0.113.10" },
+    targetMachine: { id: "m-nat", name: "cmcc-nat" },
+    targetInbound: { id: "inb-2", listen_port: 20443, tag: "nat-landing" },
+    transport: "wireguard",
+    existingTunnels: [
+      {
+        entry_machine_id: "m-entry",
+        entry_local_port: 18443,
+        transport: "wireguard",
+        entry_listen_endpoint: "203.0.113.10:51820",
+      },
+      {
+        entry_machine_id: "m-entry",
+        entry_local_port: 18444,
+        transport: "wireguard",
+        entry_listen_endpoint: "wg://203.0.113.10:51821",
+      },
+      // Different entry machine port 51822 must not block m-entry.
+      {
+        entry_machine_id: "m-other",
+        entry_local_port: 18445,
+        transport: "wireguard",
+        entry_listen_endpoint: "198.51.100.1:51822",
+      },
+      // wss_yamux tunnel on 51822 must not consume a WireGuard UDP port.
+      {
+        entry_machine_id: "m-entry",
+        entry_local_port: 18446,
+        transport: "wss_yamux",
+        entry_listen_endpoint: "wss://203.0.113.10:51822/tun",
+      },
+    ],
+  });
+
+  assert.equal(wgDraft.entry_local_port, 18445);
+  assert.equal(wgDraft.entry_listen_endpoint, "203.0.113.10:51822");
+  assert.equal(validateReverseTunnelDraft(wgDraft), null);
+});
+
+test("validateWizardStep(3) catches pairwise protocol port collisions and invalid route_match_json", () => {
+  const cert = makeTestCert("cert-wild", ["*.example.com"]);
+
+  // 1. public_nginx_stream_sni: vless_ws_port === vless_reality_port
+  const nginxDraft = createDefaultWizardDraft("public_nginx_stream_sni");
+  nginxDraft.machine_name = "edge-dup-ports";
+  nginxDraft.machine_public_ip = "198.51.100.20";
+  nginxDraft.cert_mode = "existing";
+  nginxDraft.certificate_id = cert.id;
+  nginxDraft.domain = "edge1.example.com";
+  nginxDraft.vless_ws_enabled = true;
+  nginxDraft.vless_ws_port = 10080;
+  nginxDraft.vless_reality_enabled = true;
+  nginxDraft.vless_reality_port = 10080;
+
+  const wsRealityErrors = validateWizardStep(3, nginxDraft, [cert]);
+  assert.ok(
+    wsRealityErrors.some((e) => e.includes("VLESS-WS") && e.includes("VLESS-Reality")),
+    `expected VLESS-WS vs VLESS-Reality collision error, got: ${JSON.stringify(wsRealityErrors)}`,
+  );
+
+  // Also hysteria2_port === http_port
+  nginxDraft.vless_reality_port = 10443;
+  nginxDraft.hysteria2_enabled = true;
+  nginxDraft.hysteria2_port = nginxDraft.http_port;
+  const hy2HttpErrors = validateWizardStep(3, nginxDraft, [cert]);
+  assert.ok(
+    hy2HttpErrors.some((e) => e.includes("Hysteria2") && e.includes("HTTP")),
+    `expected Hysteria2 vs HTTP collision error, got: ${JSON.stringify(hy2HttpErrors)}`,
+  );
+
+  // 2. public_singbox_direct: vless_ws_port === hysteria2_port
+  const directDraft = createDefaultWizardDraft("public_singbox_direct");
+  directDraft.machine_name = "direct-dup";
+  directDraft.machine_public_ip = "198.51.100.21";
+  directDraft.cert_mode = "existing";
+  directDraft.certificate_id = cert.id;
+  directDraft.domain = "direct1.example.com";
+  directDraft.vless_ws_enabled = true;
+  directDraft.vless_ws_port = 8443;
+  directDraft.hysteria2_enabled = true;
+  directDraft.hysteria2_port = 8443;
+
+  const directDupErrors = validateWizardStep(3, directDraft, [cert]);
+  assert.ok(
+    directDupErrors.some((e) => e.includes("VLESS-WS") && e.includes("Hysteria2")),
+    `expected VLESS-WS vs Hysteria2 collision error, got: ${JSON.stringify(directDupErrors)}`,
+  );
+
+  // 3. nat_reverse_landing outbound_route invalid route_match_json
+  const natDraft = createDefaultWizardDraft("nat_reverse_landing", {
+    entryMachine: {
+      id: "m-entry",
+      name: "entry",
+      public_ip: "203.0.113.10",
+      edge_443_mode: "singbox_direct",
+    },
+  });
+  natDraft.machine_name = "nat-json";
+  natDraft.entry_forward_mode = "outbound_route";
+  natDraft.entry_forward_route_match_json = "{not-valid-json";
+  const badJsonErrors = validateWizardStep(3, natDraft, []);
+  assert.ok(
+    badJsonErrors.some((e) => e.includes("route_match_json")),
+    `expected route_match_json syntax error, got: ${JSON.stringify(badJsonErrors)}`,
+  );
+
+  natDraft.entry_forward_route_match_json = '["array-not-object"]';
+  const nonObjErrors = validateWizardStep(3, natDraft, []);
+  assert.ok(
+    nonObjErrors.some((e) => e.includes("route_match_json")),
+    `expected route_match_json object error, got: ${JSON.stringify(nonObjErrors)}`,
+  );
+
+  natDraft.entry_forward_route_match_json = '{"port":[20443]}';
+  assert.deepEqual(validateWizardStep(3, natDraft, []), []);
+});
+
+test("validateWizardDomainAgainstCert accepts trailing-dot wildcard cert SANs", () => {
+  const res = validateWizardDomainAgainstCert("edge1.example.com", [
+    "*.example.com.",
+  ]);
+  assert.deepEqual(res, { valid: true });
+
+  const apexRes = validateWizardDomainAgainstCert("example.com", [
+    "*.example.com.",
+  ]);
+  assert.equal(apexRes.valid, false);
+});

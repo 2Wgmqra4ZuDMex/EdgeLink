@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -427,27 +428,65 @@ func TestProbeLocalDNS_RealLoopbackUDPPacket(t *testing.T) {
 	}
 }
 
-func TestProbeLocalDNS_TCPFallbackWhenUDPSilentlyDrops(t *testing.T) {
+func listenMatchingLoopbackTCPAndUDP(t *testing.T) (net.Listener, net.PacketConn) {
+	t.Helper()
+
 	var (
-		tcpLn net.Listener
-		udpPC net.PacketConn
-		err   error
+		held    []io.Closer
+		lastErr error
 	)
-	for i := 0; i < 32; i++ {
-		udpPC, err = net.ListenPacket("udp", "127.0.0.1:0")
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+
+	// Phase 1: fast-path OS-assigned ephemeral TCP port (respects TCP exclusions),
+	// holding failed TCP listeners open so sequential allocators advance.
+	for i := 0; i < 8; i++ {
+		tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			t.Fatalf("ListenPacket udp: %v", err)
+			lastErr = err
+			continue
 		}
-		tcpLn, err = net.Listen("tcp", udpPC.LocalAddr().String())
+		udpPC, err := net.ListenPacket("udp", tcpLn.Addr().String())
 		if err == nil {
-			break
+			return tcpLn, udpPC
 		}
-		_ = udpPC.Close()
-		udpPC = nil
+		lastErr = err
+		held = append(held, tcpLn)
 	}
-	if tcpLn == nil || udpPC == nil {
-		t.Fatalf("failed to bind matching loopback TCP+UDP ports: %v", err)
+
+	// Phase 2: stride across the dynamic port range (gcd(1021, 16384) == 1) so
+	// wide (100-500 port) single-protocol Windows Hyper-V/WinNAT exclusion blocks
+	// are exited in a single step.
+	const (
+		basePort = 49152
+		span     = 16384 // 49152..65535
+		stride   = 1021  // prime, > 500-port contiguous exclusion spans
+	)
+	for i := 0; i < 64; i++ {
+		port := basePort + ((i * stride) % span)
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		tcpLn, err := net.Listen("tcp", addr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		udpPC, err := net.ListenPacket("udp", tcpLn.Addr().String())
+		if err == nil {
+			return tcpLn, udpPC
+		}
+		lastErr = err
+		_ = tcpLn.Close()
 	}
+
+	t.Fatalf("failed to bind matching loopback TCP+UDP ports: %v", lastErr)
+	return nil, nil
+}
+
+func TestProbeLocalDNS_TCPFallbackWhenUDPSilentlyDrops(t *testing.T) {
+	tcpLn, udpPC := listenMatchingLoopbackTCPAndUDP(t)
 	defer tcpLn.Close()
 	defer udpPC.Close()
 

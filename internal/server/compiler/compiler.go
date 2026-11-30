@@ -189,13 +189,13 @@ func (c *Compiler) Compile(ctx context.Context, input CompileInput) (*CompiledCo
 	}
 
 	// 4. Filter, validate, and deterministically compile outbounds and endpoints.
-	compiledOutbounds, compiledEndpoints, routableTags, rejectTags, err := buildOutboundsAndEndpoints(input.Outbounds)
+	compiledOutbounds, compiledEndpoints, routableTags, rejectTags, directTags, err := buildOutboundsAndEndpoints(input.Outbounds)
 	if err != nil {
 		return nil, err
 	}
 
 	// 5. Build route rules starting with sniff.
-	routeBlock, err := buildRouteConfig(input.RouteRules, routableTags, rejectTags, dnsFinalTag)
+	routeBlock, err := buildRouteConfig(input.RouteRules, routableTags, rejectTags, directTags, dnsFinalTag)
 	if err != nil {
 		return nil, err
 	}
@@ -325,13 +325,14 @@ func buildDNSConfig(mode domain.DNSMode) (map[string]any, string, error) {
 	}
 }
 
-func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, []map[string]any, map[string]struct{}, map[string]struct{}, error) {
+func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, []map[string]any, map[string]struct{}, map[string]struct{}, map[string]struct{}, error) {
 	enabled := make([]domain.Outbound, 0, len(outbounds))
 	tagByID := make(map[string]string, len(outbounds))
 	blockIDs := make(map[string]bool, len(outbounds))
 	seenTags := make(map[string]struct{}, len(outbounds)+1)
 	routableTags := make(map[string]struct{}, len(outbounds)+1)
 	rejectTags := make(map[string]struct{}, 4)
+	directTags := make(map[string]struct{}, 2)
 
 	for _, out := range outbounds {
 		if !out.Enabled {
@@ -339,10 +340,10 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 		}
 		tag := strings.TrimSpace(out.Tag)
 		if tag == "" {
-			return nil, nil, nil, nil, fmt.Errorf("%w: enabled outbound %q has empty tag", domain.ErrInvalidInput, out.ID)
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: enabled outbound %q has empty tag", domain.ErrInvalidInput, out.ID)
 		}
 		if _, dup := seenTags[tag]; dup {
-			return nil, nil, nil, nil, fmt.Errorf("%w: duplicate enabled outbound tag %q", domain.ErrConflict, tag)
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate enabled outbound tag %q", domain.ErrConflict, tag)
 		}
 		seenTags[tag] = struct{}{}
 		out.Tag = tag
@@ -356,6 +357,9 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 			rejectTags[tag] = struct{}{}
 		} else {
 			routableTags[tag] = struct{}{}
+			if out.Type == domain.OutboundTypeDirect {
+				directTags[tag] = struct{}{}
+			}
 		}
 		enabled = append(enabled, out)
 	}
@@ -377,8 +381,9 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 		})
 		seenTags["direct"] = struct{}{}
 		routableTags["direct"] = struct{}{}
+		directTags["direct"] = struct{}{}
 	} else if _, directIsRoutable := routableTags["direct"]; !directIsRoutable {
-		return nil, nil, nil, nil, fmt.Errorf("%w: outbound tag \"direct\" cannot have type %q", domain.ErrInvalidInput, domain.OutboundTypeBlock)
+		return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound tag \"direct\" cannot have type %q", domain.ErrInvalidInput, domain.OutboundTypeBlock)
 	}
 
 	for _, builtinReject := range []string{"block", "reject"} {
@@ -397,7 +402,7 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 
 		settings, err := parseJSONObject(out.SettingsJSON, "settings_json")
 		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("%w: outbound %q: %v", domain.ErrInvalidInput, out.Tag, err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q: %v", domain.ErrInvalidInput, out.Tag, err)
 		}
 		obj := make(map[string]any, len(settings)+3)
 		for k, v := range settings {
@@ -410,13 +415,13 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 			detourID := strings.TrimSpace(*out.DetourOutboundID)
 			targetTag, ok := tagByID[detourID]
 			if !ok {
-				return nil, nil, nil, nil, fmt.Errorf("%w: outbound %q detour target %q not found or disabled", domain.ErrInvalidInput, out.Tag, detourID)
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q detour target %q not found or disabled", domain.ErrInvalidInput, out.Tag, detourID)
 			}
 			if blockIDs[detourID] {
-				return nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour through block outbound %q", domain.ErrInvalidInput, out.Tag, targetTag)
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour through block outbound %q", domain.ErrInvalidInput, out.Tag, targetTag)
 			}
 			if targetTag == out.Tag {
-				return nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour to itself", domain.ErrInvalidInput, out.Tag)
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: outbound %q cannot detour to itself", domain.ErrInvalidInput, out.Tag)
 			}
 			if out.ID != "" {
 				detourByID[out.ID] = detourID
@@ -432,10 +437,10 @@ func buildOutboundsAndEndpoints(outbounds []domain.Outbound) ([]map[string]any, 
 	}
 
 	if err := validateDetourDAG(detourByID, tagByID); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
-	return compiledOutbounds, compiledEndpoints, routableTags, rejectTags, nil
+	return compiledOutbounds, compiledEndpoints, routableTags, rejectTags, directTags, nil
 }
 
 // ScopedStatsUserName formats the per-inbound sing-box user identifier so
@@ -587,7 +592,7 @@ func normalizeWireGuardPeer(pm map[string]any, topReserved any, hasTopReserved b
 	return peer
 }
 
-func buildRouteConfig(rules []domain.RouteRule, outboundTags map[string]struct{}, rejectTags map[string]struct{}, dnsFinalTag string) (map[string]any, error) {
+func buildRouteConfig(rules []domain.RouteRule, outboundTags map[string]struct{}, rejectTags map[string]struct{}, directTags map[string]struct{}, dnsFinalTag string) (map[string]any, error) {
 	enabled := make([]domain.RouteRule, 0, len(rules))
 	for _, r := range rules {
 		if !r.Enabled {
@@ -618,6 +623,7 @@ func buildRouteConfig(rules []domain.RouteRule, outboundTags map[string]struct{}
 		}
 		_, isRoutable := outboundTags[targetTag]
 		_, isReject := rejectTags[targetTag]
+		_, isDirect := directTags[targetTag]
 		if !isRoutable && !isReject {
 			return nil, fmt.Errorf("%w: route rule %q references unknown outbound %q", domain.ErrInvalidInput, r.ID, targetTag)
 		}
@@ -625,11 +631,24 @@ func buildRouteConfig(rules []domain.RouteRule, outboundTags map[string]struct{}
 		if err != nil {
 			return nil, fmt.Errorf("%w: route rule %q: %v", domain.ErrInvalidInput, r.ID, err)
 		}
+		effectiveReject := isReject && !isRoutable
+		if !effectiveReject && !isDirect {
+			if rawAction, hasAction := matchObj["action"]; hasAction && rawAction != nil {
+				if actionStr, ok := rawAction.(string); ok && strings.EqualFold(strings.TrimSpace(actionStr), "resolve") {
+					return nil, fmt.Errorf("%w: route rule %q cannot set action \"resolve\" on non-direct outbound %q (use sniff domain preservation)", domain.ErrInvalidInput, r.ID, targetTag)
+				}
+			}
+			if rawStrategy, hasStrategy := matchObj["domain_strategy"]; hasStrategy && rawStrategy != nil {
+				if s, ok := rawStrategy.(string); !ok || strings.TrimSpace(s) != "" {
+					return nil, fmt.Errorf("%w: route rule %q cannot set domain_strategy on non-direct outbound %q (use sniff domain preservation)", domain.ErrInvalidInput, r.ID, targetTag)
+				}
+			}
+		}
 		ruleObj := make(map[string]any, len(matchObj)+2)
 		for k, v := range matchObj {
 			ruleObj[k] = v
 		}
-		if isReject && !isRoutable {
+		if effectiveReject {
 			ruleObj["action"] = "reject"
 			delete(ruleObj, "outbound")
 		} else {

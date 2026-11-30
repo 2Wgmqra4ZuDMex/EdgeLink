@@ -1209,3 +1209,64 @@ func TestCompileDetourCycleDetection(t *testing.T) {
 		t.Fatalf("expected acyclic detour chain to compile cleanly, got %v", err)
 	}
 }
+
+func TestCompile_EnforcesSniffAndBlocksCrossMachineResolve(t *testing.T) {
+	c := compiler.NewCompiler()
+
+	// 1. Default route.rules[0] is {"action":"sniff"} and direct outbound allows action/domain_strategy
+	res, err := c.Compile(context.Background(), compiler.CompileInput{
+		Machine: domain.Machine{ID: "m-sniff", DNSMode: domain.DNSModeUnboundLocal},
+		Outbounds: []domain.Outbound{
+			{ID: "o-direct-custom", Tag: "local-direct", Type: domain.OutboundTypeDirect, Enabled: true},
+			{ID: "o-socks", Tag: "relay-socks", Type: domain.OutboundTypeSocks, Enabled: true, SettingsJSON: `{"server":"127.0.0.1","server_port":1080}`},
+		},
+		RouteRules: []domain.RouteRule{
+			{ID: "r-direct", Priority: 10, MatchJSON: `{"domain_suffix":[".cn"],"domain_strategy":"ipv4_only"}`, OutboundTag: "direct", Enabled: true},
+			{ID: "r-custom-direct", Priority: 20, MatchJSON: `{"domain":["example.net"],"action":"resolve"}`, OutboundTag: "local-direct", Enabled: true},
+			{ID: "r-socks", Priority: 30, MatchJSON: `{"domain":["target.example"]}`, OutboundTag: "relay-socks", Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected direct-outbound rules and clean socks rule to compile, got %v", err)
+	}
+	doc := decodeJSONMap(t, res.ConfigJSON)
+	rules := doc["route"].(map[string]any)["rules"].([]any)
+	if len(rules) < 1 {
+		t.Fatalf("expected at least 1 route rule")
+	}
+	rule0 := rules[0].(map[string]any)
+	if len(rule0) != 1 || rule0["action"] != "sniff" {
+		t.Fatalf("expected route.rules[0] to be {\"action\":\"sniff\"}, got %#v", rule0)
+	}
+
+	// 2. Non-direct outbounds (socks, vless, wireguard) must reject action=resolve and domain_strategy
+	nonDirectOutbounds := []domain.Outbound{
+		{ID: "o-socks", Tag: "out-socks", Type: domain.OutboundTypeSocks, Enabled: true, SettingsJSON: `{"server":"127.0.0.1","server_port":1080}`},
+		{ID: "o-vless", Tag: "out-vless", Type: domain.OutboundTypeVLESS, Enabled: true, SettingsJSON: `{"server":"1.2.3.4","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111"}`},
+		{ID: "o-wg", Tag: "out-wg", Type: domain.OutboundTypeWireGuard, Enabled: true, SettingsJSON: `{"server":"10.0.0.1","server_port":51820}`},
+	}
+
+	for _, out := range nonDirectOutbounds {
+		for _, badMatch := range []struct {
+			name      string
+			matchJSON string
+		}{
+			{"action resolve", `{"domain":["foo.example"],"action":"resolve"}`},
+			{"action RESOLVE uppercase", `{"domain":["foo.example"],"action":"RESOLVE"}`},
+			{"domain_strategy", `{"domain":["foo.example"],"domain_strategy":"ipv4_only"}`},
+		} {
+			t.Run(out.Tag+"_"+badMatch.name, func(t *testing.T) {
+				_, err := c.Compile(context.Background(), compiler.CompileInput{
+					Machine:   domain.Machine{ID: "m-block-resolve", DNSMode: domain.DNSModeUnboundLocal},
+					Outbounds: []domain.Outbound{out},
+					RouteRules: []domain.RouteRule{
+						{ID: "r-bad", Priority: 1, MatchJSON: badMatch.matchJSON, OutboundTag: out.Tag, Enabled: true},
+					},
+				})
+				if !errors.Is(err, domain.ErrInvalidInput) {
+					t.Fatalf("expected ErrInvalidInput for %s on %s, got %v", badMatch.name, out.Tag, err)
+				}
+			})
+		}
+	}
+}

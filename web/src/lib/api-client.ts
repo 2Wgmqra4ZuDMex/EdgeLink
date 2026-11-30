@@ -39,6 +39,9 @@ import type {
   UserGroup,
   UserResponse,
   UserRole,
+  WizardPreviewResponse,
+  WizardProvisionResponse,
+  WizardRequest,
 } from "@/types/api";
 
 const TOKEN_STORAGE_KEY = "edgelink_admin_token";
@@ -634,6 +637,18 @@ export const api = {
       }),
     preview: (payload: NginxConfigPreviewPayload) =>
       request<NginxPreviewResponse>("/nginx-configs/preview", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+  },
+  wizard: {
+    preview: (payload: WizardRequest) =>
+      request<WizardPreviewResponse>("/wizard/preview", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    provision: (payload: WizardRequest) =>
+      request<WizardProvisionResponse>("/wizard/provision", {
         method: "POST",
         body: JSON.stringify(payload),
       }),

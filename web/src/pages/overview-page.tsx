@@ -7,6 +7,7 @@ import {
   ServerIcon,
   ShieldCheckIcon,
   UsersIcon,
+  WandSparklesIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -22,6 +23,7 @@ import {
 } from "@/components/ui/card";
 import {
   Empty,
+  EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
@@ -160,19 +162,25 @@ export function OverviewPage() {
             中心节点实时聚合边缘节点健康度、配置同步漂移、协议入站与用户流量状态。
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={refreshing}
-          onClick={() => void loadOverview(true)}
-        >
-          {refreshing ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <RefreshCwIcon data-icon="inline-start" />
-          )}
-          刷新
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button size="sm" nativeButton={false} render={<Link to="/wizard" />}>
+            <WandSparklesIcon data-icon="inline-start" />
+            一键上线新 VPS
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={refreshing}
+            onClick={() => void loadOverview(true)}
+          >
+            {refreshing ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <RefreshCwIcon data-icon="inline-start" />
+            )}
+            刷新
+          </Button>
+        </div>
       </div>
 
       {error ? (
@@ -303,6 +311,12 @@ export function OverviewPage() {
                   <EmptyTitle>暂无边缘节点</EmptyTitle>
                   <EmptyDescription>添加一台边缘节点并运行安装脚本以接入集群。</EmptyDescription>
                 </EmptyHeader>
+                <EmptyContent>
+                  <Button size="sm" nativeButton={false} render={<Link to="/wizard" />}>
+                    <WandSparklesIcon data-icon="inline-start" />
+                    一键上线新 VPS
+                  </Button>
+                </EmptyContent>
               </Empty>
             ) : (
               <Table>

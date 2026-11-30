@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   ActivityIcon,
   KeyRoundIcon,
@@ -9,6 +10,7 @@ import {
   ServerIcon,
   SquareTerminalIcon,
   Trash2Icon,
+  WandSparklesIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -215,6 +217,15 @@ export function MachinesPage() {
             刷新
           </Button>
           <Button
+            variant="outline"
+            size="sm"
+            nativeButton={false}
+            render={<Link to="/wizard" />}
+          >
+            <WandSparklesIcon data-icon="inline-start" />
+            一键上线向导
+          </Button>
+          <Button
             size="sm"
             onClick={() => {
               setEditing(null);
@@ -249,7 +260,16 @@ export function MachinesPage() {
                   新增边缘节点以获取一次性 Token 和裸机 systemd 安装命令。
                 </EmptyDescription>
               </EmptyHeader>
-              <EmptyContent>
+              <EmptyContent className="flex flex-wrap justify-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  nativeButton={false}
+                  render={<Link to="/wizard" />}
+                >
+                  <WandSparklesIcon data-icon="inline-start" />
+                  一键上线向导
+                </Button>
                 <Button
                   size="sm"
                   onClick={() => {

@@ -488,3 +488,202 @@ export interface ReverseTunnelPayload {
   target_inbound_id: string;
   enabled?: boolean;
 }
+
+export type WizardTemplate =
+  | "public_nginx_stream_sni"
+  | "public_singbox_direct"
+  | "nat_reverse_landing";
+
+export type WizardEntryForwardMode =
+  | "stream_sni"
+  | "direct_port"
+  | "outbound_route";
+
+export interface WizardMachineInput {
+  name: string;
+  region?: string;
+  public_ip?: string;
+  dns_mode?: DNSMode;
+  dns_settings_json?: string;
+  ops_ssh_enabled?: boolean;
+}
+
+export interface WizardDNSInput {
+  enabled: boolean;
+  access_id: string;
+  fqdn?: string;
+  record_type?: "A" | "AAAA";
+  value?: string;
+}
+
+export interface WizardCertInput {
+  acme_provider?: ACMEProviderType | string;
+  challenge_type?: string;
+  access_id?: string | null;
+  domains?: string[];
+  auto_renew?: boolean;
+  cert_pem?: string;
+  key_pem?: string;
+  issue_now?: boolean;
+}
+
+export interface WizardVLESSWSInput {
+  enabled: boolean;
+  tag?: string;
+  listen_port?: number;
+  ws_path?: string;
+  tls_mode?: "acme_cert" | "none" | string;
+}
+
+export interface WizardVLESSRealityInput {
+  enabled: boolean;
+  tag?: string;
+  listen_port?: number;
+  server_name?: string;
+  handshake_server?: string;
+  handshake_port?: number;
+  private_key?: string;
+  public_key?: string;
+  short_id?: string;
+  fingerprint?: string;
+}
+
+export interface WizardHysteria2Input {
+  enabled: boolean;
+  tag?: string;
+  listen_port?: number;
+  obfs_password?: string;
+  port_hopping?: string;
+  hop_interval?: number;
+  up_mbps?: number;
+  down_mbps?: number;
+}
+
+export interface WizardProtocolsInput {
+  vless_ws?: WizardVLESSWSInput;
+  vless_reality?: WizardVLESSRealityInput;
+  hysteria2?: WizardHysteria2Input;
+  decoy_url?: string;
+  http_port?: number;
+}
+
+export interface WizardLandingInboundInput {
+  tag?: string;
+  protocol?: "vless" | "trojan" | string;
+  listen_port?: number;
+  tls_mode?: TLSMode;
+  transport?: "tcp" | "ws" | string;
+  ws_path?: string;
+  server_name?: string;
+  handshake_server?: string;
+  handshake_port?: number;
+  private_key?: string;
+  public_key?: string;
+  short_id?: string;
+}
+
+export interface WizardTunnelInput {
+  name?: string;
+  transport?: TunnelTransport;
+  entry_listen_endpoint: string;
+  entry_local_port?: number;
+}
+
+export interface WizardEntryForwardInput {
+  mode?: WizardEntryForwardMode;
+  public_port?: number;
+  sni?: string;
+  default_backend?: string;
+  outbound_tag?: string;
+  route_match_json?: string;
+  route_priority?: number;
+  entry_inbound_id?: string;
+}
+
+export interface WizardRequest {
+  template: WizardTemplate;
+  machine_id?: string;
+  machine?: WizardMachineInput;
+  domain?: string;
+  dns?: WizardDNSInput;
+  certificate_id?: string;
+  cert?: WizardCertInput;
+  protocols?: WizardProtocolsInput;
+  landing_inbound?: WizardLandingInboundInput;
+  entry_machine_id?: string;
+  tunnel?: WizardTunnelInput;
+  entry_forward?: WizardEntryForwardInput;
+  node_prefix?: string;
+  rate?: number;
+  tags?: string[];
+  group_ids?: string[];
+  server_origin?: string;
+}
+
+export interface WizardDNSPlan {
+  access_id: string;
+  fqdn: string;
+  record_type: "A" | "AAAA" | string;
+  value: string;
+}
+
+export interface WizardCertPlan {
+  existing_id?: string;
+  acme_provider?: string;
+  access_id?: string | null;
+  domains: string[];
+  issue_now: boolean;
+}
+
+export interface WizardGroupBinding {
+  group_id: string;
+  group_name: string;
+  existing_node_ids: string[];
+  added_node_ids: string[];
+  merged_node_ids: string[];
+}
+
+export interface WizardCompiledPreview {
+  target_singbox_sha256: string;
+  target_nginx_files: string[];
+  target_dns_mode: string;
+  entry_singbox_sha256?: string;
+  entry_nginx_files?: string[];
+}
+
+export interface WizardPreviewResponse {
+  template: WizardTemplate | string;
+  valid: boolean;
+  summary: string;
+  warnings: string[];
+  machine: Machine;
+  machine_is_new: boolean;
+  dns_plan?: WizardDNSPlan | null;
+  certificate_plan?: WizardCertPlan | null;
+  inbounds: Inbound[];
+  nginx_configs: NginxConfig[];
+  reverse_tunnel?: ReverseTunnel | null;
+  outbounds: Outbound[];
+  route_rules: RouteRule[];
+  nodes: Node[];
+  group_bindings: WizardGroupBinding[];
+  compiled_preview: WizardCompiledPreview;
+}
+
+export interface WizardProvisionResponse {
+  template: WizardTemplate | string;
+  machine: Machine;
+  machine_is_new: boolean;
+  machine_token?: string;
+  install_command?: string;
+  dns_updated: boolean;
+  dns_record?: WizardDNSPlan | null;
+  certificate?: CertificateView | null;
+  inbounds: Inbound[];
+  nginx_configs: NginxConfig[];
+  reverse_tunnel?: ReverseTunnel | null;
+  outbounds: Outbound[];
+  route_rules: RouteRule[];
+  nodes: Node[];
+  group_bindings: WizardGroupBinding[];
+}

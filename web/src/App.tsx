@@ -13,6 +13,9 @@ const LoginPage = lazy(() =>
 const OverviewPage = lazy(() =>
   import("@/pages/overview-page").then((m) => ({ default: m.OverviewPage })),
 );
+const WizardPage = lazy(() =>
+  import("@/pages/wizard-page").then((m) => ({ default: m.WizardPage })),
+);
 const MachinesPage = lazy(() =>
   import("@/pages/machines-page").then((m) => ({ default: m.MachinesPage })),
 );
@@ -86,6 +89,7 @@ export function App() {
       <Routes>
         <Route element={<AppShell />}>
           <Route path="/" element={<OverviewPage />} />
+          <Route path="/wizard" element={<WizardPage />} />
           <Route path="/machines" element={<MachinesPage />} />
           <Route path="/certificates" element={<CertificatesPage />} />
           <Route path="/nginx" element={<NginxPage />} />

@@ -13,6 +13,7 @@ import {
   ShieldIcon,
   UsersIcon,
   UsersRoundIcon,
+  WandSparklesIcon,
 } from "lucide-react";
 import {
   Breadcrumb,
@@ -54,7 +55,10 @@ interface NavSection {
 const NAV_SECTIONS: NavSection[] = [
   {
     label: "总览",
-    items: [{ path: "/", label: "概览", icon: LayoutDashboardIcon }],
+    items: [
+      { path: "/", label: "概览", icon: LayoutDashboardIcon },
+      { path: "/wizard", label: "一键上线向导", icon: WandSparklesIcon },
+    ],
   },
   {
     label: "基础设施",

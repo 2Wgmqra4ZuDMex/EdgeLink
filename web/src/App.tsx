@@ -19,6 +19,9 @@ const MachinesPage = lazy(() =>
 const CertificatesPage = lazy(() =>
   import("@/pages/certificates-page").then((m) => ({ default: m.CertificatesPage })),
 );
+const NginxPage = lazy(() =>
+  import("@/pages/nginx-page").then((m) => ({ default: m.NginxPage })),
+);
 const InboundsPage = lazy(() =>
   import("@/pages/inbounds-page").then((m) => ({ default: m.InboundsPage })),
 );
@@ -82,6 +85,7 @@ export function App() {
           <Route path="/" element={<OverviewPage />} />
           <Route path="/machines" element={<MachinesPage />} />
           <Route path="/certificates" element={<CertificatesPage />} />
+          <Route path="/nginx" element={<NginxPage />} />
           <Route path="/inbounds" element={<InboundsPage />} />
           <Route path="/nodes-groups" element={<Navigate to="/inbounds" replace />} />
           <Route path="/users" element={<UsersPage />} />

@@ -6,12 +6,18 @@ import type {
   AuthStatusResponse,
   CertDeployment,
   CertificateView,
+  ControlActionResponse,
   CreateMachineResponse,
   DNSMode,
   Edge443Mode,
   Inbound,
   Machine,
+  MachineControlAction,
   NetworkMode,
+  NginxConfig,
+  NginxKind,
+  NginxPreviewResponse,
+  NginxTemplateID,
   Node,
   RealityKeypairResponse,
   ResetStrategy,
@@ -227,6 +233,34 @@ export interface CertDeploymentPayload {
   config_json?: string;
 }
 
+export interface NginxConfigPayload {
+  machine_id: string;
+  kind: NginxKind;
+  name: string;
+  domains?: string[];
+  listen_ports?: number[];
+  certificate_id?: string | null;
+  template_id?: NginxTemplateID | string;
+  template_vars_json?: string;
+  template_vars?: Record<string, unknown>;
+  raw_content?: string;
+  enabled?: boolean;
+}
+
+export interface NginxConfigPreviewPayload {
+  machine_id?: string;
+  kind: NginxKind;
+  name?: string;
+  domains?: string[];
+  listen_ports?: number[];
+  certificate_id?: string | null;
+  template_id?: NginxTemplateID | string;
+  template_vars_json?: string;
+  template_vars?: Record<string, unknown>;
+  raw_content?: string;
+  enabled?: boolean;
+}
+
 export const api = {
   auth: {
     status: () => request<AuthStatusResponse>("/auth/status", { skipAuthRedirect: true }),
@@ -268,6 +302,15 @@ export const api = {
     sync: (id: string) =>
       request<{ desired_version: number }>(`/machines/${encodeURIComponent(id)}/sync`, {
         method: "POST",
+      }),
+    control: (
+      id: string,
+      action: MachineControlAction,
+      params?: Record<string, string>,
+    ) =>
+      request<ControlActionResponse>(`/machines/${encodeURIComponent(id)}/control`, {
+        method: "POST",
+        body: JSON.stringify(params ? { action, params } : { action }),
       }),
   },
   inbounds: {
@@ -460,6 +503,40 @@ export const api = {
     delete: (id: string) =>
       request<{ deleted: boolean }>(`/cert-deployments/${encodeURIComponent(id)}`, {
         method: "DELETE",
+      }),
+  },
+  nginxConfigs: {
+    list: (params?: { machine_id?: string; kind?: NginxKind }) => {
+      const search = new URLSearchParams();
+      if (params?.machine_id) {
+        search.set("machine_id", params.machine_id);
+      }
+      if (params?.kind) {
+        search.set("kind", params.kind);
+      }
+      const qs = search.toString();
+      return request<NginxConfig[]>(`/nginx-configs${qs ? `?${qs}` : ""}`);
+    },
+    get: (id: string) =>
+      request<NginxConfig>(`/nginx-configs/${encodeURIComponent(id)}`),
+    create: (payload: NginxConfigPayload) =>
+      request<NginxConfig>("/nginx-configs", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    update: (id: string, payload: Partial<NginxConfigPayload>) =>
+      request<NginxConfig>(`/nginx-configs/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+    delete: (id: string) =>
+      request<{ deleted: boolean }>(`/nginx-configs/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    preview: (payload: NginxConfigPreviewPayload) =>
+      request<NginxPreviewResponse>("/nginx-configs/preview", {
+        method: "POST",
+        body: JSON.stringify(payload),
       }),
   },
 };

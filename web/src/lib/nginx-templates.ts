@@ -1,0 +1,411 @@
+import type {
+  HTTPDecoyVars,
+  HTTPProxyTransportVars,
+  HTTPTransportRoute,
+  Inbound,
+  NginxProxyTransport,
+  StreamSNIRoute,
+  StreamSNIRouterVars,
+} from "../types/api.ts";
+
+function isIPLiteral(host: string): boolean {
+  const h = host.trim();
+  if (!h) {
+    return false;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    return true;
+  }
+  return h.includes(":");
+}
+
+export function isWildcardDomain(domain: string): boolean {
+  return domain.trim().includes("*");
+}
+
+export function hasWildcardDomain(domains: readonly string[]): boolean {
+  return domains.some((d) => isWildcardDomain(d));
+}
+
+/**
+ * Matches a concrete hostname against an exact or RFC 6125 single-label wildcard SAN.
+ * `*.example.com` matches `dls.example.com`, and rejects `example.com`, `a.b.example.com`,
+ * or single-label suffixes such as `*.com`.
+ */
+export function matchesCertDomain(host: string, pattern: string): boolean {
+  const normalizedHost = host.trim().toLowerCase();
+  const normalizedPattern = pattern.trim().toLowerCase();
+  if (!normalizedHost || !normalizedPattern || normalizedHost.includes("*")) {
+    return false;
+  }
+  if (normalizedHost === normalizedPattern) {
+    return true;
+  }
+  if (normalizedPattern.startsWith("*.")) {
+    if (isIPLiteral(normalizedHost)) {
+      return false;
+    }
+    const suffix = normalizedPattern.slice(2);
+    const suffixParts = suffix.split(".");
+    if (suffixParts.length < 2 || suffixParts.some((part) => part.length === 0)) {
+      return false;
+    }
+    if (!normalizedHost.endsWith("." + suffix)) {
+      return false;
+    }
+    const label = normalizedHost.slice(0, normalizedHost.length - suffix.length - 1);
+    return label.length > 0 && !label.includes(".");
+  }
+  return false;
+}
+
+/**
+ * Suggests a safe initial domain for an Nginx HTTP site from a certificate's SAN list.
+ * Per RFC 6125, wildcard entries (`*.example.com`) never cover the bare apex domain and
+ * are NEVER stripped into `example.com` — returns `""` when no exact non-IP SAN is available.
+ */
+export function suggestDomainForCert(
+  certDomains: readonly string[],
+  preferredHost?: string,
+): string {
+  const normalized = certDomains.map((d) => d.trim().toLowerCase()).filter(Boolean);
+  const candidate = preferredHost?.trim().toLowerCase() ?? "";
+  if (candidate && !isIPLiteral(candidate) && !candidate.includes("*")) {
+    if (normalized.some((pat) => matchesCertDomain(candidate, pat))) {
+      return candidate;
+    }
+  }
+  const exact = normalized.find((d) => !d.includes("*") && !isIPLiteral(d));
+  return exact ?? "";
+}
+
+export function parseDomainList(raw: string): string[] {
+  const parts = raw
+    .split(/[\s,，]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const key = part.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+export function validatePortListInput(raw: string): {
+  ports: number[];
+  invalidTokens: string[];
+} {
+  const tokens = raw
+    .split(/[\s,，]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const seen = new Set<number>();
+  const invalidTokens: string[] = [];
+  for (const token of tokens) {
+    if (!/^\d+$/.test(token)) {
+      invalidTokens.push(token);
+      continue;
+    }
+    const port = Number(token);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      invalidTokens.push(token);
+      continue;
+    }
+    seen.add(port);
+  }
+  return {
+    ports: [...seen].sort((a, b) => a - b),
+    invalidTokens,
+  };
+}
+
+export function parsePortList(raw: string, fallback: number[] = [443]): number[] {
+  const { ports } = validatePortListInput(raw);
+  if (ports.length === 0) {
+    return [...fallback];
+  }
+  return ports;
+}
+
+export function parseTemplateVars(
+  rawJson: string | null | undefined,
+): Record<string, unknown> {
+  if (!rawJson || !rawJson.trim()) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function asString(val: unknown): string {
+  return typeof val === "string" ? val.trim() : "";
+}
+
+function asStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) {
+    return [];
+  }
+  return val
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function cleanSnippets(snippets: readonly string[] | undefined): string[] {
+  if (!snippets) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of snippets) {
+    const trimmed = item.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+export function parseHTTPDecoyVars(
+  rawJson: string | null | undefined,
+): HTTPDecoyVars {
+  const raw = parseTemplateVars(rawJson);
+  return {
+    upstream_url: asString(raw.upstream_url),
+    root_dir: asString(raw.root_dir),
+    listen_addr: asString(raw.listen_addr),
+    redirect_http: Boolean(raw.redirect_http),
+    proxy_protocol: Boolean(raw.proxy_protocol),
+    enable_ipv6: Boolean(raw.enable_ipv6),
+    http2: raw.http2 !== false,
+    include_snippets: asStringArray(raw.include_snippets),
+  };
+}
+
+export function buildHTTPDecoyVars(input: HTTPDecoyVars): HTTPDecoyVars {
+  const out: HTTPDecoyVars = {
+    redirect_http: Boolean(input.redirect_http),
+    proxy_protocol: Boolean(input.proxy_protocol),
+    enable_ipv6: Boolean(input.enable_ipv6),
+  };
+  const upstreamUrl = input.upstream_url?.trim() ?? "";
+  if (upstreamUrl) {
+    out.upstream_url = upstreamUrl;
+  }
+  const rootDir = input.root_dir?.trim() ?? "";
+  if (rootDir) {
+    out.root_dir = rootDir;
+  }
+  const listenAddr = input.listen_addr?.trim() ?? "";
+  if (listenAddr) {
+    out.listen_addr = listenAddr;
+  }
+  if (input.http2 === false) {
+    out.http2 = false;
+  }
+  const snippets = cleanSnippets(input.include_snippets);
+  if (snippets.length > 0) {
+    out.include_snippets = snippets;
+  }
+  return out;
+}
+
+export function parseHTTPProxyTransportVars(
+  rawJson: string | null | undefined,
+): HTTPProxyTransportVars {
+  const raw = parseTemplateVars(rawJson);
+  const rawRoutes = Array.isArray(raw.routes) ? raw.routes : [];
+  const routes: HTTPTransportRoute[] = [];
+  for (const item of rawRoutes) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    routes.push({
+      inbound_id: asString(rec.inbound_id),
+      transport: asString(rec.transport),
+      path: asString(rec.path),
+      backend: asString(rec.backend),
+      host_header: asString(rec.host_header),
+    });
+  }
+  return {
+    routes,
+    upstream_url: asString(raw.upstream_url),
+    root_dir: asString(raw.root_dir),
+    listen_addr: asString(raw.listen_addr),
+    redirect_http: Boolean(raw.redirect_http),
+    proxy_protocol: Boolean(raw.proxy_protocol),
+    enable_ipv6: Boolean(raw.enable_ipv6),
+    http2: raw.http2 !== false,
+    include_snippets: asStringArray(raw.include_snippets),
+  };
+}
+
+export function buildHTTPProxyTransportVars(
+  input: HTTPProxyTransportVars,
+): HTTPProxyTransportVars {
+  const routes: HTTPTransportRoute[] = input.routes
+    .map((route) => {
+      const clean: HTTPTransportRoute = {};
+      const inboundId = route.inbound_id?.trim() ?? "";
+      const transport = route.transport?.trim() ?? "";
+      const path = route.path?.trim() ?? "";
+      const backend = route.backend?.trim() ?? "";
+      const hostHeader = route.host_header?.trim() ?? "";
+      if (inboundId) {
+        clean.inbound_id = inboundId;
+      }
+      if (transport) {
+        clean.transport = transport;
+      }
+      if (path) {
+        clean.path = path;
+      }
+      if (backend) {
+        clean.backend = backend;
+      }
+      if (hostHeader) {
+        clean.host_header = hostHeader;
+      }
+      return clean;
+    })
+    .filter((route) => Object.keys(route).length > 0);
+
+  return {
+    routes,
+    ...buildHTTPDecoyVars(input),
+  };
+}
+
+export function parseStreamSNIRouterVars(
+  rawJson: string | null | undefined,
+): StreamSNIRouterVars {
+  const raw = parseTemplateVars(rawJson);
+  const rawRoutes = Array.isArray(raw.routes) ? raw.routes : [];
+  const routes: StreamSNIRoute[] = [];
+  for (const item of rawRoutes) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    routes.push({
+      sni: asString(rec.sni),
+      inbound_id: asString(rec.inbound_id),
+      backend: asString(rec.backend),
+    });
+  }
+  return {
+    routes,
+    default_backend: asString(raw.default_backend),
+    default_inbound_id: asString(raw.default_inbound_id),
+    listen_addr: asString(raw.listen_addr),
+    enable_ipv6: Boolean(raw.enable_ipv6),
+    proxy_protocol: Boolean(raw.proxy_protocol),
+  };
+}
+
+export function buildStreamSNIRouterVars(
+  input: StreamSNIRouterVars,
+): StreamSNIRouterVars {
+  const routes: StreamSNIRoute[] = input.routes
+    .map((route) => {
+      const clean: StreamSNIRoute = {
+        sni: route.sni.trim(),
+      };
+      const inboundId = route.inbound_id?.trim() ?? "";
+      const backend = route.backend?.trim() ?? "";
+      if (inboundId) {
+        clean.inbound_id = inboundId;
+      }
+      if (backend) {
+        clean.backend = backend;
+      }
+      return clean;
+    })
+    .filter((route) => route.sni !== "");
+
+  const out: StreamSNIRouterVars = {
+    routes,
+    enable_ipv6: Boolean(input.enable_ipv6),
+    proxy_protocol: Boolean(input.proxy_protocol),
+  };
+  const defaultBackend = input.default_backend?.trim() ?? "";
+  if (defaultBackend) {
+    out.default_backend = defaultBackend;
+  }
+  const defaultInboundId = input.default_inbound_id?.trim() ?? "";
+  if (defaultInboundId) {
+    out.default_inbound_id = defaultInboundId;
+  }
+  const listenAddr = input.listen_addr?.trim() ?? "";
+  if (listenAddr) {
+    out.listen_addr = listenAddr;
+  }
+  return out;
+}
+
+const SUPPORTED_PROXY_TRANSPORTS = new Set<string>([
+  "ws",
+  "httpupgrade",
+  "grpc",
+  "xhttp",
+  "splithttp",
+  "http",
+]);
+
+export function deriveInboundNginxDefaults(
+  inbound: Pick<Inbound, "listen" | "listen_port" | "transport_json">,
+): {
+  backend: string;
+  transport: NginxProxyTransport;
+  path: string;
+} {
+  const rawListen = inbound.listen.trim();
+  const host =
+    !rawListen || rawListen === "0.0.0.0" || rawListen === "::"
+      ? "127.0.0.1"
+      : rawListen;
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const backend = `${formattedHost}:${inbound.listen_port}`;
+
+  const tr = parseTemplateVars(inbound.transport_json);
+  const rawType = asString(tr.type).toLowerCase();
+  const transport: NginxProxyTransport = SUPPORTED_PROXY_TRANSPORTS.has(rawType)
+    ? (rawType as NginxProxyTransport)
+    : "ws";
+
+  let path = "/";
+  if (transport === "grpc") {
+    const svc = asString(tr.service_name);
+    if (svc) {
+      path = svc.startsWith("/") ? svc : `/${svc}`;
+    } else {
+      path = "/grpc";
+    }
+  } else {
+    const rawPath = asString(tr.path);
+    if (rawPath) {
+      path = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+    }
+  }
+
+  return {
+    backend,
+    transport,
+    path,
+  };
+}

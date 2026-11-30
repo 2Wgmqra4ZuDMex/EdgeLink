@@ -2,6 +2,7 @@ import type { ComponentType } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import {
   ActivityIcon,
+  GlobeIcon,
   LayersIcon,
   LayoutDashboardIcon,
   LogOutIcon,
@@ -59,6 +60,7 @@ const NAV_SECTIONS: NavSection[] = [
     items: [
       { path: "/machines", label: "边缘服务器", icon: ServerIcon },
       { path: "/certificates", label: "证书与域名", icon: ShieldCheckIcon },
+      { path: "/nginx", label: "Nginx 反代与 SNI", icon: GlobeIcon },
     ],
   },
   {

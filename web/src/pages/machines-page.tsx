@@ -4,6 +4,7 @@ import {
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
+  RotateCwIcon,
   ServerIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -69,10 +70,11 @@ export function MachinesPage() {
   const [machines, setMachines] = useState<Machine[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [reloadingNginxId, setReloadingNginxId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Machine | null>(null);
   const [createdMachine, setCreatedMachine] = useState<CreateMachineResponse | null>(null);
-  const [inspecting, setInspecting] = useState<Machine | null>(null);
+  const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Machine | null>(null);
   const [deletePending, setDeletePending] = useState(false);
 
@@ -121,6 +123,27 @@ export function MachinesPage() {
       setDeletePending(false);
     }
   };
+
+  const handleReloadNginx = async (machine: Machine) => {
+    setReloadingNginxId(machine.id);
+    try {
+      const res = await api.machines.control(machine.id, "reload_nginx");
+      if (res.success) {
+        toast.success(res.message || `${machine.name} Nginx 重载成功`);
+      } else {
+        toast.error(res.message || `${machine.name} Nginx 重载失败`);
+      }
+      await loadMachines();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "发送重载 Nginx 指令失败");
+    } finally {
+      setReloadingNginxId(null);
+    }
+  };
+
+  const inspecting = inspectingId
+    ? machines.find((m) => m.id === inspectingId) ?? null
+    : null;
 
   const caps = inspecting
     ? safeJsonParse<MachineCapabilities>(inspecting.capabilities_json, {})
@@ -252,7 +275,7 @@ export function MachinesPage() {
                         <Button
                           variant="outline"
                           size="xs"
-                          onClick={() => setInspecting(m)}
+                          onClick={() => setInspectingId(m.id)}
                         >
                           <ActivityIcon data-icon="inline-start" />
                           遥测
@@ -321,7 +344,7 @@ export function MachinesPage() {
         open={inspecting !== null}
         onOpenChange={(open) => {
           if (!open) {
-            setInspecting(null);
+            setInspectingId(null);
           }
         }}
       >
@@ -346,6 +369,8 @@ export function MachinesPage() {
                 <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
                   <span className="text-muted-foreground">sing-box 存活</span>
                   <span>{telemetry.singbox_alive ? "运行中" : "未运行 / 未知"}</span>
+                  <span className="text-muted-foreground">Nginx 存活</span>
+                  <span>{telemetry.nginx_alive ? "运行中" : "未运行 / 未知"}</span>
                   <span className="text-muted-foreground">已应用版本</span>
                   <span>v{telemetry.applied_version ?? inspecting.applied_version}</span>
                   <span className="text-muted-foreground">运行时长</span>
@@ -376,8 +401,34 @@ export function MachinesPage() {
                   <span>{caps.agent_version || "—"}</span>
                   <span className="text-muted-foreground">sing-box 版本</span>
                   <span>{caps.singbox_version || "—"}</span>
+                  <span className="text-muted-foreground">Nginx 版本</span>
+                  <span>{caps.nginx_version || "未安装 / —"}</span>
                   <span className="text-muted-foreground">最近心跳</span>
                   <span>{formatDateTime(inspecting.last_seen_at)}</span>
+                </div>
+              </div>
+
+              <Separator />
+
+              <div className="flex flex-col gap-2">
+                <h3 className="font-medium">远程服务控制</h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={
+                      reloadingNginxId === inspecting.id ||
+                      inspecting.status !== "online"
+                    }
+                    onClick={() => void handleReloadNginx(inspecting)}
+                  >
+                    {reloadingNginxId === inspecting.id ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <RotateCwIcon data-icon="inline-start" />
+                    )}
+                    重载 Nginx
+                  </Button>
                 </div>
               </div>
             </div>

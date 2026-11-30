@@ -188,6 +188,7 @@ export interface CertificateView {
   status: string;
   inbounds_count: number;
   deployments_count: number;
+  nginx_configs_count: number;
   days_remaining: number;
   created_at: string;
   updated_at: string;
@@ -239,4 +240,105 @@ export interface TrafficSummary {
   reports_count: number;
   by_node: TrafficNodeSummary[];
   by_bucket: TrafficBucketSummary[];
+}
+
+export type NginxKind = "http_site" | "stream_sni" | "snippet";
+
+export type NginxTemplateID =
+  | "http_decoy"
+  | "http_proxy_transport"
+  | "stream_sni_router"
+  | "raw"
+  | "snippet_raw";
+
+export type NginxProxyTransport =
+  | "ws"
+  | "httpupgrade"
+  | "grpc"
+  | "xhttp"
+  | "splithttp"
+  | "http";
+
+export interface HTTPDecoyVars {
+  upstream_url?: string;
+  root_dir?: string;
+  listen_addr?: string;
+  redirect_http?: boolean;
+  proxy_protocol?: boolean;
+  enable_ipv6?: boolean;
+  http2?: boolean;
+  include_snippets?: string[];
+}
+
+export interface HTTPTransportRoute {
+  inbound_id?: string;
+  transport?: NginxProxyTransport | string;
+  path?: string;
+  backend?: string;
+  host_header?: string;
+}
+
+export interface HTTPProxyTransportVars {
+  routes: HTTPTransportRoute[];
+  upstream_url?: string;
+  root_dir?: string;
+  listen_addr?: string;
+  redirect_http?: boolean;
+  proxy_protocol?: boolean;
+  enable_ipv6?: boolean;
+  http2?: boolean;
+  include_snippets?: string[];
+}
+
+export interface StreamSNIRoute {
+  sni: string;
+  inbound_id?: string;
+  backend?: string;
+}
+
+export interface StreamSNIRouterVars {
+  routes: StreamSNIRoute[];
+  default_backend?: string;
+  default_inbound_id?: string;
+  listen_addr?: string;
+  enable_ipv6?: boolean;
+  proxy_protocol?: boolean;
+}
+
+export interface NginxConfig {
+  id: string;
+  machine_id: string;
+  kind: NginxKind;
+  name: string;
+  domains: string[];
+  listen_ports: number[];
+  certificate_id?: string | null;
+  template_id: NginxTemplateID | string;
+  template_vars_json: string;
+  raw_content: string;
+  enabled: boolean;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NginxPreviewResponse {
+  filename: string;
+  kind: NginxKind;
+  content: string;
+  sha256: string;
+}
+
+export type MachineControlAction =
+  | "reload_nginx"
+  | "restart_singbox"
+  | "reload_singbox"
+  | "check_status";
+
+export interface ControlActionResponse {
+  request_id: string;
+  action?: string;
+  success: boolean;
+  message?: string;
+  data?: unknown;
 }

@@ -18,6 +18,7 @@ import (
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/pkg/protocol"
+	"edgelink/internal/server/cert"
 	"edgelink/internal/server/compiler"
 	"edgelink/internal/server/store/sqlite"
 )
@@ -977,5 +978,199 @@ func TestHub_HeartbeatAndDisconnectPreserveLastError(t *testing.T) {
 	}
 	if got.LastError != "sing-box invalid tls config" {
 		t.Fatalf("expected LastError preserved across heartbeat & disconnect, got %q", got.LastError)
+	}
+}
+
+func TestHub_CompileDesiredStateIncludesNginxAndCerts(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	masterKey, err := crypto.DeriveKey("hub-nginx-compile-key")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+	certSvc := cert.NewService(st, masterKey)
+	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
+	hub := NewHub(st, comp, WithCertBundleProvider(certSvc.BuildMachineCerts))
+	defer func() { _ = hub.Close() }()
+
+	m1 := &domain.Machine{
+		Name:        "edge-nginx-hub",
+		Region:      "US",
+		Edge443Mode: domain.Edge443ModeNginxStreamSNI,
+		TokenHash:   crypto.HashToken("tok-nginx-compile"),
+	}
+	if err := st.CreateMachine(ctx, m1); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	c1, err := certSvc.CreateCertificate(ctx, cert.CertificateInput{
+		Domains:      []string{"decoy.hub.example.com"},
+		ACMEProvider: "self_signed",
+		IssueNow:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+
+	ncfg := &domain.NginxConfig{
+		MachineID:        m1.ID,
+		Kind:             domain.NginxKindHTTPSite,
+		Name:             "hub-decoy",
+		Domains:          []string{"decoy.hub.example.com"},
+		ListenPorts:      []int{443},
+		CertificateID:    &c1.ID,
+		TemplateID:       compiler.NginxTemplateHTTPDecoy,
+		TemplateVarsJSON: `{"upstream_url":"https://example.org"}`,
+		Enabled:          true,
+	}
+	if err := st.CreateNginxConfig(ctx, ncfg); err != nil {
+		t.Fatalf("CreateNginxConfig: %v", err)
+	}
+
+	payload, err := hub.CompileDesiredState(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("CompileDesiredState: %v", err)
+	}
+	if payload.Nginx == nil || len(payload.Nginx.Sites) != 1 {
+		t.Fatalf("expected DesiredNginx with 1 site, got %+v", payload.Nginx)
+	}
+	if len(payload.Certs) != 1 || payload.Certs[0].ID != c1.ID {
+		t.Fatalf("expected DesiredCerts containing %s, got %+v", c1.ID, payload.Certs)
+	}
+
+	// Switching to singbox_direct with an enabled TCP inbound on 443 must fail fast with domain.ErrConflict.
+	m1.Edge443Mode = domain.Edge443ModeSingboxDirect
+	if err := st.UpdateMachine(ctx, m1); err != nil {
+		t.Fatalf("UpdateMachine(singbox_direct): %v", err)
+	}
+	inb := &domain.Inbound{
+		MachineID:    m1.ID,
+		Tag:          "vless-direct-443",
+		Protocol:     domain.ProtocolVLESS,
+		Listen:       "0.0.0.0",
+		ListenPort:   443,
+		TLSMode:      domain.TLSModeNone,
+		SettingsJSON: `{}`,
+		Enabled:      true,
+	}
+	if err := st.CreateInbound(ctx, inb); err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+
+	if _, err := hub.CompileDesiredState(ctx, m1.ID); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("CompileDesiredState in singbox_direct 443 conflict = %v, want domain.ErrConflict", err)
+	}
+}
+
+func TestHub_SendControlAction_RoundTripAndOffline(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const tok = "ctrl-rpc-token"
+	m := &domain.Machine{
+		Name:      "edge-ctrl",
+		Region:    "US",
+		TokenHash: crypto.HashToken(tok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler())
+	defer func() { _ = hub.Close() }()
+
+	// 1. Offline machine -> ErrMachineOffline.
+	if _, err := hub.SendControlAction(ctx, m.ID, "reload_nginx", nil); !errors.Is(err, ErrMachineOffline) {
+		t.Fatalf("SendControlAction(offline) = %v, want ErrMachineOffline", err)
+	}
+
+	// Connect mock WS agent.
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+
+	sendEnvelope(t, ws, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.2.0",
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	// 2. Live WS round-trip.
+	type ctrlRes struct {
+		ack *protocol.ControlAckPayload
+		err error
+	}
+	resCh := make(chan ctrlRes, 1)
+	go func() {
+		ack, err := hub.SendControlAction(ctx, m.ID, "reload_nginx", map[string]string{"reason": "test"})
+		resCh <- ctrlRes{ack: ack, err: err}
+	}()
+
+	reqEnv, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+	if err != nil {
+		t.Fatalf("read control.action: %v", err)
+	}
+	if reqEnv.Type != protocol.TypeControlAction {
+		t.Fatalf("envelope type = %q, want %q", reqEnv.Type, protocol.TypeControlAction)
+	}
+	actionPayload, err := protocol.DecodePayload[protocol.ControlActionPayload](reqEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(control.action): %v", err)
+	}
+	if actionPayload.Action != "reload_nginx" || actionPayload.Params["reason"] != "test" || actionPayload.RequestID == "" {
+		t.Fatalf("unexpected control.action payload: %+v", actionPayload)
+	}
+
+	sendEnvelope(t, ws, protocol.TypeControlAck, m.ID, protocol.ControlAckPayload{
+		RequestID: actionPayload.RequestID,
+		Action:    actionPayload.Action,
+		Success:   true,
+		Message:   "reloaded",
+	})
+
+	got := <-resCh
+	if got.err != nil || got.ack == nil || !got.ack.Success || got.ack.Message != "reloaded" {
+		t.Fatalf("SendControlAction round-trip = (%+v, %v)", got.ack, got.err)
+	}
+
+	// 3. Context timeout -> context.DeadlineExceeded and pendingCtrl cleaned up.
+	timeoutCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := hub.SendControlAction(timeoutCtx, m.ID, "reload_nginx", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SendControlAction(timeout) = %v, want context.DeadlineExceeded", err)
+	}
+	// Drain the control.action frame that was written to the WS for the timed-out call.
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeControlAction {
+		t.Fatalf("expected timed-out control.action frame on wire: err=%v env=%v", err, env)
+	}
+	hub.ctrlMu.Lock()
+	pendingLen := len(hub.pendingCtrl)
+	hub.ctrlMu.Unlock()
+	if pendingLen != 0 {
+		t.Fatalf("pendingCtrl not cleaned up after timeout: len=%d", pendingLen)
+	}
+
+	// 4. Mid-RPC disconnect -> ErrMachineOffline.
+	disconnResCh := make(chan error, 1)
+	go func() {
+		_, err := hub.SendControlAction(ctx, m.ID, "check_status", nil)
+		disconnResCh <- err
+	}()
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeControlAction {
+		t.Fatalf("read second control.action: %v env=%v", err, env)
+	}
+	_ = ws.Close()
+	if err := <-disconnResCh; !errors.Is(err, ErrMachineOffline) {
+		t.Fatalf("SendControlAction(mid-RPC disconnect) = %v, want ErrMachineOffline", err)
+	}
+	hub.ctrlMu.Lock()
+	pendingLen = len(hub.pendingCtrl)
+	hub.ctrlMu.Unlock()
+	if pendingLen != 0 {
+		t.Fatalf("pendingCtrl not cleaned up after disconnect: len=%d", pendingLen)
 	}
 }

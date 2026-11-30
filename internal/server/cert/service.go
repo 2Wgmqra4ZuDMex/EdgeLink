@@ -693,6 +693,10 @@ func (s *Service) BuildMachineCerts(ctx context.Context, machineID string) (map[
 	if err != nil {
 		return nil, nil, err
 	}
+	nginxCfgs, err := s.store.ListNginxConfigsByMachine(ctx, machineID)
+	if err != nil {
+		return nil, nil, err
+	}
 	deps, err := s.store.ListCertDeploymentsByMachine(ctx, machineID)
 	if err != nil {
 		return nil, nil, err
@@ -709,6 +713,16 @@ func (s *Service) BuildMachineCerts(ctx context.Context, machineID string) (map[
 			continue
 		}
 		cid := strings.TrimSpace(*in.CertificateID)
+		if _, exists := wanted[cid]; !exists {
+			cPath, kPath := DefaultCertPaths(cid)
+			wanted[cid] = pathPair{certPath: cPath, keyPath: kPath}
+		}
+	}
+	for _, ncfg := range nginxCfgs {
+		if !ncfg.Enabled || ncfg.CertificateID == nil || strings.TrimSpace(*ncfg.CertificateID) == "" {
+			continue
+		}
+		cid := strings.TrimSpace(*ncfg.CertificateID)
 		if _, exists := wanted[cid]; !exists {
 			cPath, kPath := DefaultCertPaths(cid)
 			wanted[cid] = pathPair{certPath: cPath, keyPath: kPath}

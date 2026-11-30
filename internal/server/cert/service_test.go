@@ -286,3 +286,103 @@ func TestDNS01Providers_ImplementPropagationTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildMachineCerts_IncludesNginxOnlyCertificates(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _ := newCertTestEnv(t)
+
+	m1 := &domain.Machine{Name: "edge-nginx-cert", Region: "US", TokenHash: "h-nginx-1"}
+	if err := st.CreateMachine(ctx, m1); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	c1, err := svc.CreateCertificate(ctx, CertificateInput{
+		Domains:      []string{"decoy.example.com"},
+		ACMEProvider: "self_signed",
+		IssueNow:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+
+	ncfg := &domain.NginxConfig{
+		MachineID:        m1.ID,
+		Kind:             domain.NginxKindHTTPSite,
+		Name:             "decoy-site",
+		Domains:          []string{"decoy.example.com"},
+		ListenPorts:      []int{443},
+		CertificateID:    &c1.ID,
+		TemplateID:       "http_decoy",
+		TemplateVarsJSON: `{"upstream_url":"https://example.org"}`,
+		Enabled:          true,
+	}
+	if err := st.CreateNginxConfig(ctx, ncfg); err != nil {
+		t.Fatalf("CreateNginxConfig: %v", err)
+	}
+
+	// 1. Enabled nginx_config bundles cert with DefaultCertPaths even without inbounds/deployments.
+	paths, desired, err := svc.BuildMachineCerts(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("BuildMachineCerts(enabled): %v", err)
+	}
+	wantCertPath, wantKeyPath := DefaultCertPaths(c1.ID)
+	if len(desired) != 1 || desired[0].ID != c1.ID || desired[0].CertPEM != c1.CertPEM {
+		t.Fatalf("desired = %+v, want 1 cert %s", desired, c1.ID)
+	}
+	if paths[c1.ID].CertPath != wantCertPath || paths[c1.ID].KeyPath != wantKeyPath {
+		t.Fatalf("paths[%s] = %+v, want (%q, %q)", c1.ID, paths[c1.ID], wantCertPath, wantKeyPath)
+	}
+
+	// 2. Disabled nginx_config excludes cert from bundle.
+	ncfg.Enabled = false
+	if err := st.UpdateNginxConfig(ctx, ncfg); err != nil {
+		t.Fatalf("UpdateNginxConfig(disable): %v", err)
+	}
+	paths, desired, err = svc.BuildMachineCerts(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("BuildMachineCerts(disabled): %v", err)
+	}
+	if len(desired) != 0 || len(paths) != 0 {
+		t.Fatalf("expected empty certs for disabled nginx_config, got paths=%+v desired=%+v", paths, desired)
+	}
+
+	// 3. Re-enable + edge_machine deployment custom path overrides DefaultCertPaths.
+	ncfg.Enabled = true
+	if err := st.UpdateNginxConfig(ctx, ncfg); err != nil {
+		t.Fatalf("UpdateNginxConfig(re-enable): %v", err)
+	}
+	customCert := "/custom/nginx/certs/decoy.crt"
+	customKey := "/custom/nginx/certs/decoy.key"
+	if err := svc.CreateDeployment(ctx, &domain.CertDeployment{
+		CertificateID:   c1.ID,
+		DeployerType:    "edge_machine",
+		TargetMachineID: &m1.ID,
+		TargetPathCert:  customCert,
+		TargetPathKey:   customKey,
+	}); err != nil {
+		t.Fatalf("CreateDeployment: %v", err)
+	}
+	paths, desired, err = svc.BuildMachineCerts(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("BuildMachineCerts(custom override): %v", err)
+	}
+	if len(desired) != 1 || desired[0].PathCert != customCert || desired[0].PathKey != customKey {
+		t.Fatalf("expected custom paths in desiredCert, got %+v", desired)
+	}
+	if paths[c1.ID].CertPath != customCert || paths[c1.ID].KeyPath != customKey {
+		t.Fatalf("expected custom paths in compiler map, got %+v", paths[c1.ID])
+	}
+
+	// 4. IssueOrRenew notifies machine bound only via nginx_configs.
+	var notified []string
+	svc.SetNotifier(func(_ context.Context, machineID string) error {
+		notified = append(notified, machineID)
+		return nil
+	})
+	if _, err := svc.IssueOrRenew(ctx, c1.ID); err != nil {
+		t.Fatalf("IssueOrRenew: %v", err)
+	}
+	if len(notified) != 1 || notified[0] != m1.ID {
+		t.Fatalf("notified = %v, want [%s]", notified, m1.ID)
+	}
+}

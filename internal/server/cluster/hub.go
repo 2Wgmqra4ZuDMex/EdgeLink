@@ -34,6 +34,9 @@ const (
 	defaultACMEKeyPath          = "/etc/panel/certs/default.key"
 )
 
+// ErrMachineOffline indicates the target edge node has no active WebSocket session.
+var ErrMachineOffline = errors.New("cluster: machine is offline")
+
 // CertPathsProvider resolves deployed certificate filesystem paths for a machine.
 type CertPathsProvider func(ctx context.Context, machineID string) (map[string]compiler.CertPaths, error)
 
@@ -128,6 +131,14 @@ type Hub struct {
 
 	mu    sync.RWMutex
 	conns map[string]*agentConn
+
+	ctrlMu      sync.Mutex
+	pendingCtrl map[string]pendingControl
+}
+
+type pendingControl struct {
+	machineID string
+	ch        chan protocol.ControlAckPayload
 }
 
 type telemetryUpdaterStore interface {
@@ -246,6 +257,7 @@ func NewHub(store domain.Store, comp *compiler.Compiler, opts ...HubOption) *Hub
 		ctx:                  ctx,
 		cancel:               cancel,
 		conns:                make(map[string]*agentConn),
+		pendingCtrl:          make(map[string]pendingControl),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -640,7 +652,23 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		}
 
 	case protocol.TypeControlAck:
-		// Control acks accepted cleanly without error.
+		ack, err := protocol.DecodePayload[protocol.ControlAckPayload](env)
+		if err != nil {
+			h.logger.Printf("hub: invalid control.ack from %s: %v", machineID, err)
+			return
+		}
+		if strings.TrimSpace(ack.RequestID) == "" {
+			return
+		}
+		h.ctrlMu.Lock()
+		if entry, ok := h.pendingCtrl[ack.RequestID]; ok && entry.machineID == machineID {
+			delete(h.pendingCtrl, ack.RequestID)
+			select {
+			case entry.ch <- ack:
+			default:
+			}
+		}
+		h.ctrlMu.Unlock()
 	default:
 		h.logger.Printf("hub: ignoring unsupported envelope type %q from %s", env.Type, machineID)
 	}
@@ -726,6 +754,10 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 	if err != nil {
 		return nil, err
 	}
+	nginxCfgs, err := h.store.ListNginxConfigsByMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		certPaths    map[string]compiler.CertPaths
@@ -741,6 +773,16 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	desiredNginx, err := compiler.CompileNginx(ctx, compiler.NginxCompileInput{
+		Machine:   *machine,
+		Configs:   nginxCfgs,
+		Inbounds:  inbounds,
+		CertPaths: certPaths,
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	now := time.Now().UTC()
@@ -782,6 +824,7 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 			ConfigJSON: json.RawMessage(compiled.ConfigJSON),
 			SHA256:     compiled.SHA256,
 		},
+		Nginx: desiredNginx,
 	}, nil
 }
 
@@ -910,6 +953,87 @@ func (h *Hub) NotifyMachine(ctx context.Context, machineID string) error {
 	return h.pushDesiredStateToConn(ctx, ac)
 }
 
+// SendControlAction dispatches an immediate control.action RPC to machineID and awaits control.ack.
+func (h *Hub) SendControlAction(ctx context.Context, machineID, action string, params map[string]string) (*protocol.ControlAckPayload, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if h.closed.Load() {
+		return nil, ErrMachineOffline
+	}
+	if strings.TrimSpace(machineID) == "" {
+		return nil, fmt.Errorf("%w: machineID must not be empty", domain.ErrInvalidInput)
+	}
+	if strings.TrimSpace(action) == "" {
+		return nil, fmt.Errorf("%w: action must not be empty", domain.ErrInvalidInput)
+	}
+
+	h.mu.RLock()
+	ac := h.conns[machineID]
+	h.mu.RUnlock()
+	if ac == nil {
+		return nil, ErrMachineOffline
+	}
+
+	requestID := uuid.NewString()
+	ackCh := make(chan protocol.ControlAckPayload, 1)
+
+	h.ctrlMu.Lock()
+	if h.closed.Load() {
+		h.ctrlMu.Unlock()
+		return nil, ErrMachineOffline
+	}
+	if h.pendingCtrl == nil {
+		h.pendingCtrl = make(map[string]pendingControl)
+	}
+	h.pendingCtrl[requestID] = pendingControl{
+		machineID: machineID,
+		ch:        ackCh,
+	}
+	h.ctrlMu.Unlock()
+
+	defer func() {
+		h.ctrlMu.Lock()
+		delete(h.pendingCtrl, requestID)
+		h.ctrlMu.Unlock()
+	}()
+
+	payload := protocol.ControlActionPayload{
+		RequestID: requestID,
+		Action:    action,
+		Params:    params,
+	}
+	if err := h.sendEnvelope(ac, protocol.TypeControlAction, machineID, payload); err != nil {
+		select {
+		case <-ac.done:
+			return nil, ErrMachineOffline
+		default:
+			return nil, err
+		}
+	}
+
+	select {
+	case ack, ok := <-ackCh:
+		if !ok {
+			return nil, ErrMachineOffline
+		}
+		return &ack, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-ac.done:
+		select {
+		case ack, ok := <-ackCh:
+			if ok {
+				return &ack, nil
+			}
+		default:
+		}
+		return nil, ErrMachineOffline
+	case <-h.ctx.Done():
+		return nil, h.ctx.Err()
+	}
+}
+
 // NotifyAll pushes sync.desired_state to every currently connected edge machine.
 func (h *Hub) NotifyAll(ctx context.Context) error {
 	ids := h.ConnectedMachineIDs()
@@ -965,6 +1089,14 @@ func (h *Hub) Close() error {
 	for _, ac := range conns {
 		ac.close()
 	}
+
+	h.ctrlMu.Lock()
+	for id, entry := range h.pendingCtrl {
+		close(entry.ch)
+		delete(h.pendingCtrl, id)
+	}
+	h.ctrlMu.Unlock()
+
 	h.wg.Wait()
 	return nil
 }

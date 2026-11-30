@@ -837,4 +837,478 @@ func TestWizardProvision_TemplatesValidationRollbackAndAdditiveGroups(t *testing
 			t.Fatalf("unexpected entry outbounds: %+v", outs)
 		}
 	})
+
+	t.Run("multi_tunnel_wireguard_udp_port_auto_alloc_and_409_collision", func(t *testing.T) {
+		srv, _, hub, token := newWizardTestEnv(t, nil, nil)
+		authHdr := map[string]string{"Authorization": "Bearer " + token}
+
+		// Create a public Entry machine with a Hysteria2 UDP inbound on 51821.
+		entryRec := doReq(t, srv, http.MethodPost, "/el-wiz/api/machines", map[string]any{
+			"name":          "entry-wg-multi",
+			"region":        "US",
+			"public_ip":     "203.0.113.70",
+			"network_mode":  "public",
+			"edge_443_mode": "nginx_stream_sni",
+		}, authHdr)
+		if entryRec.Code != http.StatusCreated {
+			t.Fatalf("create entry = %d: %s", entryRec.Code, entryRec.Body.String())
+		}
+		var entryMach domain.Machine
+		_ = json.Unmarshal(entryRec.Body.Bytes(), &entryMach)
+
+		certRec := doReq(t, srv, http.MethodPost, "/el-wiz/api/certificates", map[string]any{
+			"domains":       []string{"*.example.com"},
+			"acme_provider": "self_signed",
+			"issue_now":     true,
+		}, authHdr)
+		if certRec.Code != http.StatusCreated {
+			t.Fatalf("create cert = %d: %s", certRec.Code, certRec.Body.String())
+		}
+		var certResp struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(certRec.Body.Bytes(), &certResp)
+
+		hy2Rec := doReq(t, srv, http.MethodPost, "/el-wiz/api/inbounds", map[string]any{
+			"machine_id":     entryMach.ID,
+			"tag":            "entry-hy2",
+			"protocol":       "hysteria2",
+			"listen":         "0.0.0.0",
+			"listen_port":    51821,
+			"tls_mode":       "acme_cert",
+			"certificate_id": certResp.ID,
+			"settings_json":  `{"server_name":"hy2.example.com"}`,
+		}, authHdr)
+		if hy2Rec.Code != http.StatusCreated {
+			t.Fatalf("create entry hy2 = %d: %s", hy2Rec.Code, hy2Rec.Body.String())
+		}
+
+		// 1st WireGuard tunnel (omitted entry_listen_endpoint) -> auto-allocates 51820.
+		prov1 := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-wg-1"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18443,
+			},
+			"entry_forward": map[string]any{"mode": "stream_sni", "sni": "wg1.example.com"},
+		}, authHdr)
+		if prov1.Code != http.StatusCreated {
+			t.Fatalf("1st wg provision = %d: %s", prov1.Code, prov1.Body.String())
+		}
+		var resp1 wizardProvisionResponse
+		_ = json.Unmarshal(prov1.Body.Bytes(), &resp1)
+		if resp1.ReverseTunnel == nil || resp1.ReverseTunnel.EntryListenEndpoint != "203.0.113.70:51820" {
+			t.Fatalf("expected 1st wg endpoint 203.0.113.70:51820, got %+v", resp1.ReverseTunnel)
+		}
+
+		// 2nd WireGuard tunnel (omitted entry_listen_endpoint) -> skips 51820 (tunnel) and 51821 (hy2), allocates 51822.
+		prov2 := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-wg-2"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18444,
+			},
+			"entry_forward": map[string]any{"mode": "stream_sni", "sni": "wg2.example.com"},
+		}, authHdr)
+		if prov2.Code != http.StatusCreated {
+			t.Fatalf("2nd wg provision = %d: %s", prov2.Code, prov2.Body.String())
+		}
+		var resp2 wizardProvisionResponse
+		_ = json.Unmarshal(prov2.Body.Bytes(), &resp2)
+		if resp2.ReverseTunnel == nil || resp2.ReverseTunnel.EntryListenEndpoint != "203.0.113.70:51822" {
+			t.Fatalf("expected 2nd wg endpoint 203.0.113.70:51822, got %+v", resp2.ReverseTunnel)
+		}
+
+		// Explicit UDP port collision against existing WireGuard tunnel (:51820) -> 409 Conflict.
+		colTun := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-wg-col-1"},
+			"domain":           "wg3.example.com",
+			"tunnel": map[string]any{
+				"transport":             "wireguard",
+				"entry_listen_endpoint": "203.0.113.70:51820",
+				"entry_local_port":      18445,
+			},
+			"entry_forward": map[string]any{"mode": "stream_sni", "sni": "wg3.example.com"},
+		}, authHdr)
+		if colTun.Code != http.StatusConflict {
+			t.Fatalf("explicit wg port collision with tunnel = %d, want 409: %s", colTun.Code, colTun.Body.String())
+		}
+
+		// Explicit UDP port collision against Entry Hysteria2 UDP inbound (:51821) -> 409 Conflict.
+		colHy2 := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-wg-col-2"},
+			"domain":           "wg4.example.com",
+			"tunnel": map[string]any{
+				"transport":             "wireguard",
+				"entry_listen_endpoint": "wg://203.0.113.70:51821",
+				"entry_local_port":      18446,
+			},
+			"entry_forward": map[string]any{"mode": "stream_sni", "sni": "wg4.example.com"},
+		}, authHdr)
+		if colHy2.Code != http.StatusConflict {
+			t.Fatalf("explicit wg port collision with hy2 inbound = %d, want 409: %s", colHy2.Code, colHy2.Body.String())
+		}
+
+		// Verify compiled Entry sing-box config has distinct WireGuard listen_ports (51820 and 51822).
+		desired, err := hub.CompileDesiredState(ctx, entryMach.ID)
+		if err != nil {
+			t.Fatalf("Hub.CompileDesiredState(entry) failed: %v", err)
+		}
+		var sbCfg struct {
+			Endpoints []struct {
+				Type       string `json:"type"`
+				ListenPort int    `json:"listen_port"`
+			} `json:"endpoints"`
+		}
+		if err := json.Unmarshal(desired.Singbox.ConfigJSON, &sbCfg); err != nil {
+			t.Fatalf("unmarshal sing-box config: %v", err)
+		}
+		seenPorts := map[int]int{}
+		for _, ep := range sbCfg.Endpoints {
+			if ep.Type == "wireguard" {
+				seenPorts[ep.ListenPort]++
+			}
+		}
+		if len(seenPorts) != 2 || seenPorts[51820] != 1 || seenPorts[51822] != 1 {
+			t.Fatalf("expected distinct WireGuard listen_ports {51820, 51822}, got %+v", seenPorts)
+		}
+	})
+
+	t.Run("multi_tunnel_direct_port_auto_alloc_and_409_collisions", func(t *testing.T) {
+		srv, _, hub, token := newWizardTestEnv(t, nil, nil)
+		authHdr := map[string]string{"Authorization": "Bearer " + token}
+
+		entryRec := doReq(t, srv, http.MethodPost, "/el-wiz/api/machines", map[string]any{
+			"name":          "entry-direct-multi",
+			"region":        "US",
+			"public_ip":     "203.0.113.80",
+			"network_mode":  "public",
+			"edge_443_mode": "singbox_direct",
+		}, authHdr)
+		if entryRec.Code != http.StatusCreated {
+			t.Fatalf("create entry = %d: %s", entryRec.Code, entryRec.Body.String())
+		}
+		var entryMach domain.Machine
+		_ = json.Unmarshal(entryRec.Body.Bytes(), &entryMach)
+
+		// Occupy 20444 with an Entry inbound and 20445 with a raw Nginx config.
+		inbRec := doReq(t, srv, http.MethodPost, "/el-wiz/api/inbounds", map[string]any{
+			"machine_id":  entryMach.ID,
+			"tag":         "entry-inb-20444",
+			"protocol":    "vless",
+			"listen":      "127.0.0.1",
+			"listen_port": 20444,
+			"tls_mode":    "none",
+		}, authHdr)
+		if inbRec.Code != http.StatusCreated {
+			t.Fatalf("create entry inbound = %d: %s", inbRec.Code, inbRec.Body.String())
+		}
+
+		nginxRawRec := doReq(t, srv, http.MethodPost, "/el-wiz/api/nginx-configs", map[string]any{
+			"machine_id":  entryMach.ID,
+			"kind":        "stream_sni",
+			"name":        "manual-raw-20445",
+			"template_id": "raw",
+			"raw_content": "server {\n    listen 0.0.0.0:20445;\n    proxy_pass 127.0.0.1:19999;\n}\n",
+		}, authHdr)
+		if nginxRawRec.Code != http.StatusCreated {
+			t.Fatalf("create raw nginx = %d: %s", nginxRawRec.Code, nginxRawRec.Body.String())
+		}
+
+		// 1st direct_port (omitted public_port) -> allocates 20443.
+		prov1 := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-dp-1"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18443,
+			},
+			"entry_forward": map[string]any{"mode": "direct_port"},
+		}, authHdr)
+		if prov1.Code != http.StatusCreated {
+			t.Fatalf("1st direct_port provision = %d: %s", prov1.Code, prov1.Body.String())
+		}
+		var resp1 wizardProvisionResponse
+		_ = json.Unmarshal(prov1.Body.Bytes(), &resp1)
+		if len(resp1.Nodes) != 1 || resp1.Nodes[0].ServerPort != 20443 {
+			t.Fatalf("expected 1st direct_port node ServerPort=20443, got %+v", resp1.Nodes)
+		}
+
+		// 2nd direct_port (omitted public_port) -> skips 20443 (prior direct_port), 20444 (inbound), 20445 (raw nginx), allocates 20446.
+		prov2 := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-dp-2"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18444,
+			},
+			"entry_forward": map[string]any{"mode": "direct_port"},
+		}, authHdr)
+		if prov2.Code != http.StatusCreated {
+			t.Fatalf("2nd direct_port provision = %d: %s", prov2.Code, prov2.Body.String())
+		}
+		var resp2 wizardProvisionResponse
+		_ = json.Unmarshal(prov2.Body.Bytes(), &resp2)
+		if len(resp2.Nodes) != 1 || resp2.Nodes[0].ServerPort != 20446 {
+			t.Fatalf("expected 2nd direct_port node ServerPort=20446, got %+v", resp2.Nodes)
+		}
+
+		// Explicit collision vs existing direct_port Nginx (20443) -> 409.
+		colNginx := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-dp-col-nginx"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18445,
+			},
+			"entry_forward": map[string]any{"mode": "direct_port", "public_port": 20443},
+		}, authHdr)
+		if colNginx.Code != http.StatusConflict {
+			t.Fatalf("direct_port vs nginx collision = %d, want 409: %s", colNginx.Code, colNginx.Body.String())
+		}
+
+		// Explicit collision vs raw Nginx listen directive without ListenPorts (20445) -> 409.
+		colRaw := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-dp-col-raw"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18446,
+			},
+			"entry_forward": map[string]any{"mode": "direct_port", "public_port": 20445},
+		}, authHdr)
+		if colRaw.Code != http.StatusConflict {
+			t.Fatalf("direct_port vs raw nginx collision = %d, want 409: %s", colRaw.Code, colRaw.Body.String())
+		}
+
+		// Explicit collision vs existing tunnel entry_local_port (18443) -> 409.
+		colTun := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-dp-col-tun"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18447,
+			},
+			"entry_forward": map[string]any{"mode": "direct_port", "public_port": 18443},
+		}, authHdr)
+		if colTun.Code != http.StatusConflict {
+			t.Fatalf("direct_port vs tunnel entry_local_port collision = %d, want 409: %s", colTun.Code, colTun.Body.String())
+		}
+
+		// Explicit collision vs existing Entry inbound (20444) -> 409.
+		colInb := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":         "nat_reverse_landing",
+			"entry_machine_id": entryMach.ID,
+			"machine":          map[string]any{"name": "nat-dp-col-inb"},
+			"tunnel": map[string]any{
+				"transport":        "wireguard",
+				"entry_local_port": 18448,
+			},
+			"entry_forward": map[string]any{"mode": "direct_port", "public_port": 20444},
+		}, authHdr)
+		if colInb.Code != http.StatusConflict {
+			t.Fatalf("direct_port vs inbound collision = %d, want 409: %s", colInb.Code, colInb.Body.String())
+		}
+
+		desired, err := hub.CompileDesiredState(ctx, entryMach.ID)
+		if err != nil {
+			t.Fatalf("Hub.CompileDesiredState(entry direct_port) failed: %v", err)
+		}
+		if desired.Nginx == nil || len(desired.Nginx.Streams) != 3 {
+			t.Fatalf("expected 3 stream configs (manual 20445 + 20443 + 20446), got %+v", desired.Nginx)
+		}
+	})
+
+	t.Run("reuse_public_nginx_stream_sni_merges_443_router_and_guards_collisions", func(t *testing.T) {
+		srv, st, hub, token := newWizardTestEnv(t, nil, nil)
+		authHdr := map[string]string{"Authorization": "Bearer " + token}
+
+		certRec := doReq(t, srv, http.MethodPost, "/el-wiz/api/certificates", map[string]any{
+			"domains":       []string{"*.example.com"},
+			"acme_provider": "self_signed",
+			"issue_now":     true,
+		}, authHdr)
+		if certRec.Code != http.StatusCreated {
+			t.Fatalf("create cert = %d: %s", certRec.Code, certRec.Body.String())
+		}
+		var certResp struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(certRec.Body.Bytes(), &certResp)
+
+		// 1st public_nginx_stream_sni site on a new machine.
+		prov1 := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":       "public_nginx_stream_sni",
+			"machine":        map[string]any{"name": "shared-edge", "region": "US", "public_ip": "198.51.100.60"},
+			"domain":         "site1.example.com",
+			"certificate_id": certResp.ID,
+			"protocols": map[string]any{
+				"http_port": 7443,
+				"vless_ws": map[string]any{
+					"enabled":     true,
+					"tag":         "vless-ws-1",
+					"listen_port": 10080,
+					"ws_path":     "/ws1",
+				},
+				"vless_reality": map[string]any{
+					"enabled":          true,
+					"tag":              "vless-reality-1",
+					"listen_port":      10443,
+					"server_name":      "www.apple.com",
+					"handshake_server": "www.apple.com",
+					"handshake_port":   443,
+				},
+			},
+		}, authHdr)
+		if prov1.Code != http.StatusCreated {
+			t.Fatalf("1st site provision = %d: %s", prov1.Code, prov1.Body.String())
+		}
+		var resp1 wizardProvisionResponse
+		_ = json.Unmarshal(prov1.Body.Bytes(), &resp1)
+
+		// Duplicate domain SNI on reused machine -> 409.
+		colSNI := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":       "public_nginx_stream_sni",
+			"machine_id":     resp1.Machine.ID,
+			"domain":         "site1.example.com",
+			"certificate_id": certResp.ID,
+			"protocols": map[string]any{
+				"http_port": 7444,
+				"vless_ws": map[string]any{
+					"enabled":     true,
+					"tag":         "vless-ws-dup-sni",
+					"listen_port": 10081,
+					"ws_path":     "/ws2",
+				},
+			},
+		}, authHdr)
+		if colSNI.Code != http.StatusConflict {
+			t.Fatalf("duplicate domain SNI = %d, want 409: %s", colSNI.Code, colSNI.Body.String())
+		}
+
+		// Explicit http_port 7443 collision -> 409.
+		colHTTP := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":       "public_nginx_stream_sni",
+			"machine_id":     resp1.Machine.ID,
+			"domain":         "site2.example.com",
+			"certificate_id": certResp.ID,
+			"protocols": map[string]any{
+				"http_port": 7443,
+				"vless_ws": map[string]any{
+					"enabled":     true,
+					"tag":         "vless-ws-dup-http",
+					"listen_port": 10081,
+					"ws_path":     "/ws2",
+				},
+			},
+		}, authHdr)
+		if colHTTP.Code != http.StatusConflict {
+			t.Fatalf("explicit http_port 7443 collision = %d, want 409: %s", colHTTP.Code, colHTTP.Body.String())
+		}
+
+		// Duplicate Reality SNI on reused machine -> 409.
+		colRealitySNI := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":       "public_nginx_stream_sni",
+			"machine_id":     resp1.Machine.ID,
+			"domain":         "site2.example.com",
+			"certificate_id": certResp.ID,
+			"protocols": map[string]any{
+				"http_port": 7444,
+				"vless_reality": map[string]any{
+					"enabled":          true,
+					"tag":              "vless-reality-2",
+					"listen_port":      10444,
+					"server_name":      "www.apple.com",
+					"handshake_server": "www.apple.com",
+					"handshake_port":   443,
+				},
+			},
+		}, authHdr)
+		if colRealitySNI.Code != http.StatusConflict {
+			t.Fatalf("duplicate reality SNI = %d, want 409: %s", colRealitySNI.Code, colRealitySNI.Body.String())
+		}
+
+		// Valid 2nd site on reused machine (omitted http_port -> auto-allocates 7444), with distinct Reality SNI.
+		prov2 := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", map[string]any{
+			"template":       "public_nginx_stream_sni",
+			"machine_id":     resp1.Machine.ID,
+			"domain":         "site2.example.com",
+			"certificate_id": certResp.ID,
+			"protocols": map[string]any{
+				"vless_ws": map[string]any{
+					"enabled":     true,
+					"tag":         "vless-ws-2",
+					"listen_port": 10081,
+					"ws_path":     "/ws2",
+				},
+				"vless_reality": map[string]any{
+					"enabled":          true,
+					"tag":              "vless-reality-2",
+					"listen_port":      10444,
+					"server_name":      "learn.microsoft.com",
+					"handshake_server": "learn.microsoft.com",
+					"handshake_port":   443,
+				},
+			},
+		}, authHdr)
+		if prov2.Code != http.StatusCreated {
+			t.Fatalf("2nd site provision = %d: %s", prov2.Code, prov2.Body.String())
+		}
+		var resp2 wizardProvisionResponse
+		_ = json.Unmarshal(prov2.Body.Bytes(), &resp2)
+		if resp2.MachineIsNew || resp2.MachineToken != "" {
+			t.Fatalf("reused machine must not return machine_token")
+		}
+
+		// Store must have exactly ONE stream_sni_router and TWO http_site configs.
+		ncs, err := st.ListNginxConfigsByMachine(ctx, resp1.Machine.ID)
+		if err != nil {
+			t.Fatalf("ListNginxConfigsByMachine: %v", err)
+		}
+		streamCount := 0
+		httpCount := 0
+		for _, nc := range ncs {
+			if nc.Kind == domain.NginxKindStreamSNI {
+				streamCount++
+			} else if nc.Kind == domain.NginxKindHTTPSite {
+				httpCount++
+			}
+		}
+		if streamCount != 1 || httpCount != 2 {
+			t.Fatalf("expected 1 stream_sni_router and 2 http_site configs, got stream=%d http=%d", streamCount, httpCount)
+		}
+
+		// Hub.CompileDesiredState must produce a single :443 stream router containing all 4 SNI routes.
+		desired, err := hub.CompileDesiredState(ctx, resp1.Machine.ID)
+		if err != nil {
+			t.Fatalf("Hub.CompileDesiredState(reused nginx) failed: %v", err)
+		}
+		if desired.Nginx == nil || len(desired.Nginx.Streams) != 1 || len(desired.Nginx.Sites) != 2 {
+			t.Fatalf("unexpected DesiredNginx counts: %+v", desired.Nginx)
+		}
+		streamContent := desired.Nginx.Streams[0].Content
+		for _, expectedRoute := range []string{
+			"site1.example.com 127.0.0.1:7443;",
+			"www.apple.com 127.0.0.1:10443;",
+			"site2.example.com 127.0.0.1:7444;",
+			"learn.microsoft.com 127.0.0.1:10444;",
+		} {
+			if !strings.Contains(streamContent, expectedRoute) {
+				t.Fatalf("merged stream_sni_router missing route %q:\n%s", expectedRoute, streamContent)
+			}
+		}
+	})
 }

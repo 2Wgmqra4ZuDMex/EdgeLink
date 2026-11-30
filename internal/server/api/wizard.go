@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +32,10 @@ const (
 	wizardTemplateNatReverseLanding    = "nat_reverse_landing"
 )
 
-var wizardDNSLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+var (
+	wizardDNSLabelRe        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	wizardNginxListenPortRe = regexp.MustCompile(`(?i)^listen\s+["']?(?:[^\s"']*:)?(\d+)["']?(?:\s|$)`)
+)
 
 // ============================================================================
 // Wizard Request & Response Schemas
@@ -317,11 +322,10 @@ type wizardPlan struct {
 
 	dnsPlan *wizardDNSPlan
 
-	existingCert     *domain.Certificate
-	plannedCertID    string
-	certInput        *cert.CertificateInput
-	certPlan         *wizardCertPlan
-	needsCertBinding bool
+	existingCert  *domain.Certificate
+	plannedCertID string
+	certInput     *cert.CertificateInput
+	certPlan      *wizardCertPlan
 
 	targetInbounds []domain.Inbound
 	nginxActions   []wizardNginxAction
@@ -694,7 +698,6 @@ func (s *Server) planPublicNginxStreamSNI(ctx context.Context, req wizardRequest
 	if err := validateCertCoversHost(plan.certPlan.Domains, hostDomain); err != nil {
 		return err
 	}
-	plan.needsCertBinding = true
 
 	prot := req.Protocols
 	if prot == nil {
@@ -714,11 +717,7 @@ func (s *Server) planPublicNginxStreamSNI(ctx context.Context, req wizardRequest
 		return fmt.Errorf("%w: at least one protocol (vless_ws, vless_reality, or hysteria2) must be enabled", domain.ErrInvalidInput)
 	}
 
-	httpPort := prot.HTTPPort
-	if httpPort == 0 {
-		httpPort = 7443
-	}
-	if httpPort < 1 || httpPort > 65535 || httpPort == 443 {
+	if prot.HTTPPort < 0 || prot.HTTPPort > 65535 || prot.HTTPPort == 443 {
 		return fmt.Errorf("%w: protocols.http_port must be in [1, 65535] and not 443", domain.ErrInvalidInput)
 	}
 	if strings.TrimSpace(prot.DecoyURL) != "" {
@@ -732,6 +731,86 @@ func (s *Server) planPublicNginxStreamSNI(ctx context.Context, req wizardRequest
 	if err != nil {
 		return err
 	}
+	var (
+		existingTargetNginx   []domain.NginxConfig
+		existingTargetTunnels []domain.ReverseTunnel
+	)
+	if !plan.targetMachineIsNew {
+		existingTargetNginx, err = s.store.ListNginxConfigsByMachine(ctx, plan.targetMachine.ID)
+		if err != nil {
+			return err
+		}
+		existingTargetTunnels, err = s.store.ListReverseTunnelsByMachine(ctx, plan.targetMachine.ID)
+		if err != nil {
+			return err
+		}
+	}
+
+	usedTargetAllPorts := make(map[int]string)
+	usedTargetNonInboundPorts := make(map[int]string)
+	usedTargetUDPPorts := make(map[int]string)
+	for _, inb := range existingInbounds {
+		if inb.ListenPort > 0 {
+			usedTargetAllPorts[inb.ListenPort] = fmt.Sprintf("inbound %q", inb.Tag)
+			if inb.Protocol == domain.ProtocolHysteria2 {
+				usedTargetUDPPorts[inb.ListenPort] = fmt.Sprintf("UDP inbound %q", inb.Tag)
+			}
+		}
+	}
+	for _, nc := range existingTargetNginx {
+		if !nc.Enabled {
+			continue
+		}
+		for _, p := range collectNginxConfigPorts(nc) {
+			if _, exists := usedTargetAllPorts[p]; !exists {
+				usedTargetAllPorts[p] = fmt.Sprintf("nginx config %q", nc.Name)
+			}
+			if _, exists := usedTargetNonInboundPorts[p]; !exists {
+				usedTargetNonInboundPorts[p] = fmt.Sprintf("nginx config %q", nc.Name)
+			}
+		}
+	}
+	for _, tun := range existingTargetTunnels {
+		if tun.EntryMachineID != plan.targetMachine.ID {
+			continue
+		}
+		if tun.EntryLocalPort > 0 {
+			if _, exists := usedTargetAllPorts[tun.EntryLocalPort]; !exists {
+				usedTargetAllPorts[tun.EntryLocalPort] = fmt.Sprintf("reverse tunnel %q entry_local_port", tun.Name)
+			}
+			if _, exists := usedTargetNonInboundPorts[tun.EntryLocalPort]; !exists {
+				usedTargetNonInboundPorts[tun.EntryLocalPort] = fmt.Sprintf("reverse tunnel %q entry_local_port", tun.Name)
+			}
+		}
+		if tun.Transport == domain.TunnelTransportWireGuard {
+			if wgPort, ok := parseWireGuardEndpointPort(tun.EntryListenEndpoint); ok {
+				if _, exists := usedTargetUDPPorts[wgPort]; !exists {
+					usedTargetUDPPorts[wgPort] = fmt.Sprintf("wireguard tunnel %q", tun.Name)
+				}
+			}
+		}
+	}
+
+	httpPort := prot.HTTPPort
+	if httpPort == 0 {
+		excludePorts := []int{443}
+		if enableWS && prot.VLESSWS.ListenPort > 0 {
+			excludePorts = append(excludePorts, prot.VLESSWS.ListenPort)
+		}
+		if enableReality && prot.VLESSReality.ListenPort > 0 {
+			excludePorts = append(excludePorts, prot.VLESSReality.ListenPort)
+		}
+		if enableHy2 && prot.Hysteria2.ListenPort > 0 {
+			excludePorts = append(excludePorts, prot.Hysteria2.ListenPort)
+		}
+		allocPort, ok := firstFreePort(7443, 65535, usedTargetAllPorts, excludePorts...)
+		if !ok {
+			return fmt.Errorf("%w: no free protocols.http_port available on machine %s", domain.ErrConflict, plan.targetMachine.ID)
+		}
+		httpPort = allocPort
+	} else if reason, occupied := usedTargetAllPorts[httpPort]; occupied {
+		return fmt.Errorf("%w: protocols.http_port %d collides with existing %s on machine %s", domain.ErrConflict, httpPort, reason, plan.targetMachine.ID)
+	}
 	plannedInbounds := make([]domain.Inbound, 0, 3)
 
 	var vlessWSInbound *domain.Inbound
@@ -743,6 +822,9 @@ func (s *Server) planPublicNginxStreamSNI(ctx context.Context, req wizardRequest
 		}
 		if port == httpPort {
 			return fmt.Errorf("%w: vless_ws.listen_port (%d) must not equal protocols.http_port", domain.ErrConflict, port)
+		}
+		if reason, occupied := usedTargetNonInboundPorts[port]; occupied {
+			return fmt.Errorf("%w: vless_ws.listen_port %d collides with existing %s on machine %s", domain.ErrConflict, port, reason, plan.targetMachine.ID)
 		}
 		wsPath = strings.TrimSpace(prot.VLESSWS.WSPath)
 		if wsPath == "" {
@@ -800,6 +882,9 @@ func (s *Server) planPublicNginxStreamSNI(ctx context.Context, req wizardRequest
 		if port == httpPort {
 			return fmt.Errorf("%w: vless_reality.listen_port (%d) must not equal protocols.http_port", domain.ErrConflict, port)
 		}
+		if reason, occupied := usedTargetNonInboundPorts[port]; occupied {
+			return fmt.Errorf("%w: vless_reality.listen_port %d collides with existing %s on machine %s", domain.ErrConflict, port, reason, plan.targetMachine.ID)
+		}
 		inb, pubKey, shortID, sni, fp, err := s.buildRealityInbound(
 			plan.targetMachine.ID,
 			firstNonEmpty(prot.VLESSReality.Tag, "vless-reality"),
@@ -846,6 +931,9 @@ func (s *Server) planPublicNginxStreamSNI(ctx context.Context, req wizardRequest
 		port := prot.Hysteria2.ListenPort
 		if port == 0 {
 			port = 8443
+		}
+		if reason, occupied := usedTargetUDPPorts[port]; occupied {
+			return fmt.Errorf("%w: hysteria2.listen_port %d collides with existing %s on machine %s", domain.ErrConflict, port, reason, plan.targetMachine.ID)
 		}
 		inb, extraJSON, err := buildHysteria2Inbound(
 			plan.targetMachine.ID,
@@ -935,41 +1023,109 @@ func (s *Server) planPublicNginxStreamSNI(ctx context.Context, req wizardRequest
 		}
 	}
 
-	// Build Nginx stream_sni_router on 0.0.0.0:443 with proxy_protocol: false
+	// Build or merge into Nginx stream_sni_router on 0.0.0.0:443 with proxy_protocol: false
 	httpBackend := fmt.Sprintf("127.0.0.1:%d", httpPort)
-	streamRoutes := []compiler.StreamSNIRoute{
-		{
-			SNI:     hostDomain,
-			Backend: httpBackend,
-		},
+	var (
+		targetRouter   *domain.NginxConfig
+		conflicting443 *domain.NginxConfig
+	)
+	for i := range existingTargetNginx {
+		nc := &existingTargetNginx[i]
+		if !nc.Enabled || nc.Kind == domain.NginxKindSnippet {
+			continue
+		}
+		if !slices.Contains(collectNginxConfigPorts(*nc), 443) {
+			continue
+		}
+		if nc.Kind == domain.NginxKindStreamSNI && nc.TemplateID == compiler.NginxTemplateStreamSNIRouter {
+			if targetRouter == nil {
+				targetRouter = nc
+			}
+		} else if conflicting443 == nil {
+			conflicting443 = nc
+		}
 	}
-	if realityInbound != nil {
-		streamRoutes = append(streamRoutes, compiler.StreamSNIRoute{
-			SNI:       realitySNI,
-			InboundID: realityInbound.ID,
-		})
-	}
-	streamVars := compiler.StreamSNIRouterVars{
-		Routes:         streamRoutes,
-		DefaultBackend: httpBackend,
-		ProxyProtocol:  false,
-	}
-	streamVarsBytes, _ := json.Marshal(streamVars)
-	streamCfg := domain.NginxConfig{
-		ID:               uuid.NewString(),
-		MachineID:        plan.targetMachine.ID,
-		Kind:             domain.NginxKindStreamSNI,
-		Name:             "wizard-stream-sni",
-		Domains:          []string{hostDomain},
-		ListenPorts:      []int{443},
-		TemplateID:       compiler.NginxTemplateStreamSNIRouter,
-		TemplateVarsJSON: string(streamVarsBytes),
-		Enabled:          true,
+	if targetRouter == nil && conflicting443 != nil {
+		return fmt.Errorf("%w: port 443 is already bound by existing nginx config %q on machine %s",
+			domain.ErrConflict, conflicting443.Name, plan.targetMachine.ID)
 	}
 
-	plan.nginxActions = []wizardNginxAction{
-		{cfg: httpSite},
-		{cfg: streamCfg},
+	if targetRouter != nil {
+		prevCopy := *targetRouter
+		prevCopy.Domains = append([]string(nil), targetRouter.Domains...)
+		prevCopy.ListenPorts = append([]int(nil), targetRouter.ListenPorts...)
+
+		var vars compiler.StreamSNIRouterVars
+		if err := json.Unmarshal([]byte(targetRouter.TemplateVarsJSON), &vars); err != nil {
+			return fmt.Errorf("%w: existing stream_sni_router has invalid template_vars_json", domain.ErrInvalidInput)
+		}
+		for _, existingRoute := range vars.Routes {
+			if strings.EqualFold(existingRoute.SNI, hostDomain) {
+				return fmt.Errorf("%w: sni %q is already routed in nginx config %q", domain.ErrConflict, hostDomain, targetRouter.Name)
+			}
+			if realityInbound != nil && strings.EqualFold(existingRoute.SNI, realitySNI) {
+				return fmt.Errorf("%w: reality sni %q is already routed in nginx config %q", domain.ErrConflict, realitySNI, targetRouter.Name)
+			}
+		}
+		vars.Routes = append(vars.Routes, compiler.StreamSNIRoute{
+			SNI:     hostDomain,
+			Backend: httpBackend,
+		})
+		if realityInbound != nil {
+			vars.Routes = append(vars.Routes, compiler.StreamSNIRoute{
+				SNI:       realitySNI,
+				InboundID: realityInbound.ID,
+			})
+		}
+		streamVarsBytes, _ := json.Marshal(vars)
+		updated := *targetRouter
+		updated.TemplateVarsJSON = string(streamVarsBytes)
+		updated.Domains = mergeUniqueDomainsCaseInsensitive(targetRouter.Domains, []string{hostDomain})
+		updated.ListenPorts = append([]int(nil), targetRouter.ListenPorts...)
+
+		plan.nginxActions = []wizardNginxAction{
+			{cfg: httpSite},
+			{
+				isUpdate: true,
+				cfg:      updated,
+				previous: &prevCopy,
+			},
+		}
+	} else {
+		streamRoutes := []compiler.StreamSNIRoute{
+			{
+				SNI:     hostDomain,
+				Backend: httpBackend,
+			},
+		}
+		if realityInbound != nil {
+			streamRoutes = append(streamRoutes, compiler.StreamSNIRoute{
+				SNI:       realitySNI,
+				InboundID: realityInbound.ID,
+			})
+		}
+		streamVars := compiler.StreamSNIRouterVars{
+			Routes:         streamRoutes,
+			DefaultBackend: httpBackend,
+			ProxyProtocol:  false,
+		}
+		streamVarsBytes, _ := json.Marshal(streamVars)
+		streamCfg := domain.NginxConfig{
+			ID:               uuid.NewString(),
+			MachineID:        plan.targetMachine.ID,
+			Kind:             domain.NginxKindStreamSNI,
+			Name:             "wizard-stream-sni",
+			Domains:          []string{hostDomain},
+			ListenPorts:      []int{443},
+			TemplateID:       compiler.NginxTemplateStreamSNIRouter,
+			TemplateVarsJSON: string(streamVarsBytes),
+			Enabled:          true,
+		}
+
+		plan.nginxActions = []wizardNginxAction{
+			{cfg: httpSite},
+			{cfg: streamCfg},
+		}
 	}
 	plan.summary = fmt.Sprintf("Provision public Nginx+SNI edge node %s (%s) with %d inbound(s) and %d nginx config(s)",
 		plan.targetMachine.Name, hostDomain, len(plan.targetInbounds), len(plan.nginxActions))
@@ -1061,7 +1217,6 @@ func (s *Server) planPublicSingboxDirect(ctx context.Context, req wizardRequest,
 		if err := validateCertCoversHost(plan.certPlan.Domains, hostDomain); err != nil {
 			return err
 		}
-		plan.needsCertBinding = true
 
 		port := prot.Hysteria2.ListenPort
 		if port == 0 {
@@ -1139,7 +1294,6 @@ func (s *Server) planPublicSingboxDirect(ctx context.Context, req wizardRequest,
 			if err := validateCertCoversHost(plan.certPlan.Domains, hostDomain); err != nil {
 				return err
 			}
-			plan.needsCertBinding = true
 			certPtr = strPtr(plan.plannedCertID)
 			sb, _ := json.Marshal(map[string]any{"server_name": hostDomain})
 			settingsJSON = string(sb)
@@ -1287,7 +1441,6 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		if err := validateCertCoversHost(plan.certPlan.Domains, sniHost); err != nil {
 			return err
 		}
-		plan.needsCertBinding = true
 		sb, _ := json.Marshal(map[string]any{"server_name": sniHost})
 		landingInb = domain.Inbound{
 			ID:            uuid.NewString(),
@@ -1363,6 +1516,51 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		return fmt.Errorf("%w: tunnel.entry_local_port must be between 1 and 65535", domain.ErrInvalidInput)
 	}
 
+	entryTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, entryID)
+	if err != nil {
+		return err
+	}
+	entryInbounds, err := s.store.ListInboundsByMachine(ctx, entryID)
+	if err != nil {
+		return err
+	}
+
+	// Collision guards on entry_machine_id:
+	// (a) entry_local_port vs existing reverse_tunnels on Entry machine
+	for _, existing := range entryTunnels {
+		if existing.EntryMachineID == entryID && existing.EntryLocalPort == entryLocalPort {
+			return fmt.Errorf("%w: entry_local_port %d is already used by tunnel %q on entry machine %s",
+				domain.ErrConflict, entryLocalPort, existing.Name, entryID)
+		}
+	}
+	// (b) entry_local_port vs existing Entry inbounds.listen_port
+	for _, existingInb := range entryInbounds {
+		if existingInb.ListenPort == entryLocalPort {
+			return fmt.Errorf("%w: entry_local_port %d collides with existing inbound %q on entry machine %s",
+				domain.ErrConflict, entryLocalPort, existingInb.Tag, entryID)
+		}
+	}
+
+	// Collect Entry UDP ports for WireGuard listen_port auto-allocation / collision guard.
+	usedEntryUDPPorts := make(map[int]string)
+	for _, existing := range entryTunnels {
+		if existing.EntryMachineID != entryID || existing.Transport != domain.TunnelTransportWireGuard {
+			continue
+		}
+		if p, ok := parseWireGuardEndpointPort(existing.EntryListenEndpoint); ok {
+			if _, exists := usedEntryUDPPorts[p]; !exists {
+				usedEntryUDPPorts[p] = fmt.Sprintf("wireguard tunnel %q", existing.Name)
+			}
+		}
+	}
+	for _, existingInb := range entryInbounds {
+		if existingInb.Protocol == domain.ProtocolHysteria2 && existingInb.ListenPort > 0 {
+			if _, exists := usedEntryUDPPorts[existingInb.ListenPort]; !exists {
+				usedEntryUDPPorts[existingInb.ListenPort] = fmt.Sprintf("UDP inbound %q", existingInb.Tag)
+			}
+		}
+	}
+
 	tunID := uuid.NewString()
 	endpoint := strings.TrimSpace(tunIn.EntryListenEndpoint)
 	if endpoint == "" {
@@ -1371,7 +1569,11 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 			return fmt.Errorf("%w: tunnel.entry_listen_endpoint is required", domain.ErrInvalidInput)
 		}
 		if transport == domain.TunnelTransportWireGuard {
-			endpoint = net.JoinHostPort(entryHost, "51820")
+			allocPort, ok := firstFreePort(51820, 65535, usedEntryUDPPorts)
+			if !ok {
+				return fmt.Errorf("%w: no free WireGuard UDP listen_port available on entry machine %s", domain.ErrConflict, entryID)
+			}
+			endpoint = net.JoinHostPort(entryHost, strconv.Itoa(allocPort))
 		} else {
 			endpoint = fmt.Sprintf("wss://%s:9443/el-tun-%s", entryHost, tunID[:8])
 		}
@@ -1380,30 +1582,18 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		return fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
 	}
 
-	// Collision guards on entry_machine_id:
-	// (a) entry_local_port vs existing reverse_tunnels on Entry machine
-	entryTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, entryID)
-	if err != nil {
-		return err
-	}
-	for _, existing := range entryTunnels {
-		if existing.EntryMachineID == entryID && existing.EntryLocalPort == entryLocalPort {
-			return fmt.Errorf("%w: entry_local_port %d is already used by tunnel %q on entry machine %s",
-				domain.ErrConflict, entryLocalPort, existing.Name, entryID)
+	// (c) duplicate WireGuard UDP listen_port on Entry machine
+	if transport == domain.TunnelTransportWireGuard {
+		wgPort, ok := parseWireGuardEndpointPort(endpoint)
+		if !ok {
+			return fmt.Errorf("%w: invalid wireguard entry_listen_endpoint %q", domain.ErrInvalidInput, endpoint)
+		}
+		if reason, occupied := usedEntryUDPPorts[wgPort]; occupied {
+			return fmt.Errorf("%w: wireguard UDP listen_port %d collides with existing %s on entry machine %s",
+				domain.ErrConflict, wgPort, reason, entryID)
 		}
 	}
-	// (b) entry_local_port vs existing Entry inbounds.listen_port
-	entryInbounds, err := s.store.ListInboundsByMachine(ctx, entryID)
-	if err != nil {
-		return err
-	}
-	for _, existingInb := range entryInbounds {
-		if existingInb.ListenPort == entryLocalPort {
-			return fmt.Errorf("%w: entry_local_port %d collides with existing inbound %q on entry machine %s",
-				domain.ErrConflict, entryLocalPort, existingInb.Tag, entryID)
-		}
-	}
-	// (c) duplicate wss_yamux (scheme, host, port, wsPath) on Entry machine
+	// (d) duplicate wss_yamux (scheme, host, port, wsPath) on Entry machine
 	if transport == domain.TunnelTransportWSSYamux {
 		candKey, err := normalizeWSSYamuxRouteKey(endpoint)
 		if err != nil {
@@ -1461,6 +1651,11 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 	var nodeSNI = landingSNI
 	localBackend := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
 
+	existingEntryNginx, err := s.store.ListNginxConfigsByMachine(ctx, entryID)
+	if err != nil {
+		return err
+	}
+
 	switch fwdMode {
 	case "stream_sni":
 		publicPort := ef.PublicPort
@@ -1478,10 +1673,6 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 			return fmt.Errorf("%w: invalid entry_forward.sni: %v", domain.ErrInvalidInput, err)
 		}
 
-		existingEntryNginx, err := s.store.ListNginxConfigsByMachine(ctx, entryID)
-		if err != nil {
-			return err
-		}
 		var targetRouter *domain.NginxConfig
 		for i := range existingEntryNginx {
 			nc := &existingEntryNginx[i]
@@ -1505,6 +1696,8 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 
 		if targetRouter != nil {
 			prevCopy := *targetRouter
+			prevCopy.Domains = append([]string(nil), targetRouter.Domains...)
+			prevCopy.ListenPorts = append([]int(nil), targetRouter.ListenPorts...)
 			var vars compiler.StreamSNIRouterVars
 			if err := json.Unmarshal([]byte(targetRouter.TemplateVarsJSON), &vars); err != nil {
 				return fmt.Errorf("%w: existing entry stream_sni_router has invalid template_vars_json", domain.ErrInvalidInput)
@@ -1521,6 +1714,8 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 			vb, _ := json.Marshal(vars)
 			updated := *targetRouter
 			updated.TemplateVarsJSON = string(vb)
+			updated.Domains = mergeUniqueDomainsCaseInsensitive(targetRouter.Domains, []string{sni})
+			updated.ListenPorts = append([]int(nil), targetRouter.ListenPorts...)
 			plan.nginxActions = append(plan.nginxActions, wizardNginxAction{
 				isUpdate: true,
 				cfg:      updated,
@@ -1556,23 +1751,44 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		}
 
 	case "direct_port":
-		publicPort := ef.PublicPort
-		if publicPort == 0 {
-			publicPort = 20443
-			if publicPort == entryLocalPort {
-				publicPort = 20444
+		usedEntryTCPPorts := make(map[int]string)
+		for _, existingInb := range entryInbounds {
+			if existingInb.ListenPort > 0 {
+				usedEntryTCPPorts[existingInb.ListenPort] = fmt.Sprintf("entry inbound %q", existingInb.Tag)
 			}
 		}
-		if publicPort < 1 || publicPort > 65535 {
+		for _, nc := range existingEntryNginx {
+			if !nc.Enabled {
+				continue
+			}
+			for _, p := range collectNginxConfigPorts(nc) {
+				if _, exists := usedEntryTCPPorts[p]; !exists {
+					usedEntryTCPPorts[p] = fmt.Sprintf("nginx config %q", nc.Name)
+				}
+			}
+		}
+		for _, existing := range entryTunnels {
+			if existing.EntryMachineID == entryID && existing.EntryLocalPort > 0 {
+				if _, exists := usedEntryTCPPorts[existing.EntryLocalPort]; !exists {
+					usedEntryTCPPorts[existing.EntryLocalPort] = fmt.Sprintf("reverse tunnel %q entry_local_port", existing.Name)
+				}
+			}
+		}
+		usedEntryTCPPorts[entryLocalPort] = "current tunnel entry_local_port"
+
+		publicPort := ef.PublicPort
+		if publicPort < 0 || publicPort > 65535 {
 			return fmt.Errorf("%w: entry_forward.public_port must be between 1 and 65535", domain.ErrInvalidInput)
 		}
-		if publicPort == entryLocalPort {
-			return fmt.Errorf("%w: entry_forward.public_port (%d) must differ from tunnel.entry_local_port", domain.ErrConflict, publicPort)
-		}
-		for _, existingInb := range entryInbounds {
-			if existingInb.Enabled && existingInb.ListenPort == publicPort {
-				return fmt.Errorf("%w: entry_forward.public_port %d collides with existing entry inbound %q", domain.ErrConflict, publicPort, existingInb.Tag)
+		if publicPort == 0 {
+			allocPort, ok := firstFreePort(20443, 65535, usedEntryTCPPorts)
+			if !ok {
+				return fmt.Errorf("%w: no free direct_port available on entry machine %s", domain.ErrConflict, entryID)
 			}
+			publicPort = allocPort
+		} else if reason, occupied := usedEntryTCPPorts[publicPort]; occupied {
+			return fmt.Errorf("%w: entry_forward.public_port %d collides with existing %s on entry machine %s",
+				domain.ErrConflict, publicPort, reason, entryID)
 		}
 		rawContent := fmt.Sprintf("server {\n    listen 0.0.0.0:%d;\n    proxy_pass %s;\n}\n", publicPort, localBackend)
 		plan.nginxActions = append(plan.nginxActions, wizardNginxAction{
@@ -2632,6 +2848,123 @@ func normalizeWizardDomains(in []string) []string {
 		out = append(out, d)
 	}
 	return out
+}
+
+func mergeUniqueDomainsCaseInsensitive(existing, added []string) []string {
+	combined := make([]string, 0, len(existing)+len(added))
+	combined = append(combined, existing...)
+	combined = append(combined, added...)
+	return normalizeWizardDomains(combined)
+}
+
+func parseWireGuardEndpointPort(endpoint string) (int, bool) {
+	raw := strings.TrimSpace(endpoint)
+	if raw == "" {
+		return 0, false
+	}
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		scheme := strings.ToLower(raw[:idx])
+		if scheme != "wg" && scheme != "udp" {
+			return 0, false
+		}
+		raw = raw[idx+3:]
+	}
+	if strings.ContainsAny(raw, "/?#") {
+		return 0, false
+	}
+	_, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
+func collectNginxConfigPorts(nc domain.NginxConfig) []int {
+	if !nc.Enabled || nc.Kind == domain.NginxKindSnippet {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(nc.ListenPorts)+2)
+	out := make([]int, 0, len(nc.ListenPorts)+2)
+	addPort := func(p int) {
+		if p < 1 || p > 65535 {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range nc.ListenPorts {
+		addPort(p)
+	}
+	tpl := strings.TrimSpace(nc.TemplateID)
+	if tpl == compiler.NginxTemplateRaw || tpl == "" {
+		for _, line := range strings.Split(nc.RawContent, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+				trimmed = strings.TrimSpace(trimmed[:idx])
+			}
+			normalized := strings.ReplaceAll(strings.ReplaceAll(trimmed, "{", ";"), "}", ";")
+			for _, stmt := range strings.Split(normalized, ";") {
+				s := strings.TrimSpace(stmt)
+				if s == "" {
+					continue
+				}
+				if m := wizardNginxListenPortRe.FindStringSubmatch(s); len(m) >= 2 {
+					if p, err := strconv.Atoi(m[1]); err == nil {
+						addPort(p)
+					}
+				}
+			}
+		}
+	} else {
+		if len(nc.ListenPorts) == 0 {
+			addPort(443)
+		}
+		if nc.Kind == domain.NginxKindHTTPSite && strings.TrimSpace(nc.TemplateVarsJSON) != "" {
+			var vars struct {
+				RedirectHTTP bool `json:"redirect_http"`
+			}
+			if json.Unmarshal([]byte(nc.TemplateVarsJSON), &vars) == nil && vars.RedirectHTTP {
+				addPort(80)
+			}
+		}
+	}
+	return out
+}
+
+func firstFreePort(start, max int, used map[int]string, extraExclude ...int) (int, bool) {
+	if start < 1 {
+		start = 1
+	}
+	if max > 65535 {
+		max = 65535
+	}
+	for p := start; p <= max; p++ {
+		if _, occupied := used[p]; occupied {
+			continue
+		}
+		excluded := false
+		for _, ex := range extraExclude {
+			if ex == p {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		return p, true
+	}
+	return 0, false
 }
 
 func strPtr(s string) *string {

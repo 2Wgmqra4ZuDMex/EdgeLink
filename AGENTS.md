@@ -26,8 +26,19 @@
 ## Edge DNS Mode Safety Guardrail
 - Do not switch an Edge Node's `dns_mode` to `unbound_local` or `knot_local` unless a local resolver is verified listening on `127.0.0.1:53` (until Phase 2.3 `DNSManager` auto-management is implemented).
 
+## Edge Nginx & On-Demand Infra Invariant
+- Debian 12 (`nginx 1.22.1`) and Ubuntu 24.04 (`nginx 1.24.0`) stock Nginx do **not** support standalone `http2 on;` (introduced in Nginx `1.25.1`). Adapt HTTP/2 directives to the node's reported `nginx_version` (`listen <port> ssl http2;` for `< 1.25.1`, `http2 on;` for `>= 1.25.1`) rather than assuming `>= 1.25.1`.
+- Never emit `listen [::]:<port>;` unless explicitly opted in (`enable_ipv6: true`), because IPv4-only edge hosts (`disable_ipv6=1`) fail socket bind on IPv6.
+- Never emit `default_server` on generated port-80 blocks so EdgeLink coexists safely with stock `/etc/nginx/sites-enabled/default`.
+- Keep managed Nginx files isolated under `/etc/edgelink/nginx/{http,stream,snippets}`, never modify or delete host-owned sites, and include any touched host include bridge (`nginx.conf` / `conf.d/zz-edgelink-http.conf`) in the atomic byte-for-byte rollback snapshot.
+- On-demand Edge infra auto-install (`nginx` + stream module, and Phase 2.3 `unbound`) must **only** run when enabled configs exist for that machine, using `DEBIAN_FRONTEND=noninteractive` with a bounded timeout; unconfigured/pure-proxy machines must skip without invoking package managers.
+
+## Frontend (`web/`) Stack & UX Invariant
+- `web/` uses shadcn/ui v4 primitives backed by `@base-ui/react`: always use the `render={...}` prop (never Radix `asChild`).
+- Default admin workflows to graphical templates with dropdown pickers (machines, certificates, existing inbounds) and live preview; place raw config / manual directive editors inside a collapsible Advanced Mode so routine operations require no hand-written syntax.
+
 ## API Compatibility & Verification Baseline
 - Keep existing Phase 1 HTTP APIs (including `GET /api/traffic/logs`) and `internal/pkg/protocol` WebSocket frames backwards-compatible.
 - Before claiming backend or frontend work complete, run and confirm:
   - Backend: `CGO_ENABLED=0 go vet ./...` and `CGO_ENABLED=0 go test -count=1 ./...`
-  - Frontend (`web/`): `npx tsc --noEmit`, `node --test`, and `npm run build`
+  - Frontend (`web/`): `npx tsc --noEmit`, `node --test src/lib/__tests__/*.test.ts`, and `npm run build`

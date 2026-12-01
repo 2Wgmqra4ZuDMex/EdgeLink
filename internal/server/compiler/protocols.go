@@ -84,6 +84,25 @@ func (vlessAdapter) BuildInbound(ctx context.Context, in domain.Inbound, users [
 		compiledUsers = append(compiledUsers, userObj)
 	}
 
+	relayUsers, err := parseRelayUsers(settings, in.Tag, domain.ProtocolVLESS, users, tlsMode != domain.TLSModeNone && isTCP)
+	if err != nil {
+		return nil, err
+	}
+	for _, ru := range relayUsers {
+		userObj := map[string]any{
+			"name": ru.Name,
+			"uuid": ru.Credential,
+		}
+		effectiveFlow := ru.Flow
+		if effectiveFlow == "" {
+			effectiveFlow = flow
+		}
+		if tlsMode != domain.TLSModeNone && isTCP && effectiveFlow != "" {
+			userObj["flow"] = effectiveFlow
+		}
+		compiledUsers = append(compiledUsers, userObj)
+	}
+
 	inboundObj := map[string]any{
 		"type":        "vless",
 		"tag":         in.Tag,
@@ -179,6 +198,17 @@ func (hysteria2Adapter) BuildInbound(ctx context.Context, in domain.Inbound, use
 		})
 	}
 
+	relayUsers, err := parseRelayUsers(settings, in.Tag, domain.ProtocolHysteria2, users, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, ru := range relayUsers {
+		compiledUsers = append(compiledUsers, map[string]any{
+			"name":     ru.Name,
+			"password": ru.Credential,
+		})
+	}
+
 	inboundObj := map[string]any{
 		"type":        "hysteria2",
 		"tag":         in.Tag,
@@ -243,6 +273,17 @@ func (trojanAdapter) BuildInbound(ctx context.Context, in domain.Inbound, users 
 		compiledUsers = append(compiledUsers, map[string]any{
 			"name":     ScopedStatsUserName(in.Tag, u.UUID),
 			"password": u.UUID,
+		})
+	}
+
+	relayUsers, err := parseRelayUsers(settings, in.Tag, domain.ProtocolTrojan, users, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, ru := range relayUsers {
+		compiledUsers = append(compiledUsers, map[string]any{
+			"name":     ru.Name,
+			"password": ru.Credential,
 		})
 	}
 
@@ -711,4 +752,178 @@ func boolVal(m map[string]any, key string) (bool, bool, error) {
 		return false, true, fmt.Errorf("expected boolean, got %T", v)
 	}
 	return b, true, nil
+}
+
+type relayUserEntry struct {
+	Name       string
+	Credential string
+	Flow       string
+}
+
+// ValidateInboundRelayUsers validates any relay_users entries in settingsJSON
+// against the given inbound protocol without requiring certificates or active users.
+func ValidateInboundRelayUsers(protocol domain.InboundProtocol, settingsJSON, tag string) error {
+	settings, err := parseJSONObject(settingsJSON, "settings_json")
+	if err != nil {
+		return fmt.Errorf("%w: inbound %q: %v", domain.ErrInvalidInput, tag, err)
+	}
+	_, err = parseRelayUsers(settings, tag, protocol, nil, true)
+	return err
+}
+
+func parseRelayUsers(settings map[string]any, inboundTag string, protocol domain.InboundProtocol, activeUsers []domain.User, allowFlow bool) ([]relayUserEntry, error) {
+	if settings == nil {
+		return nil, nil
+	}
+	raw, exists := settings["relay_users"]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+
+	var rawItems []map[string]any
+	switch v := raw.(type) {
+	case []map[string]any:
+		rawItems = v
+	case []any:
+		rawItems = make([]map[string]any, 0, len(v))
+		for i, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok || m == nil {
+				return nil, fmt.Errorf("%w: inbound %q relay_users[%d] must be a JSON object", domain.ErrInvalidInput, inboundTag, i)
+			}
+			rawItems = append(rawItems, m)
+		}
+	default:
+		return nil, fmt.Errorf("%w: inbound %q relay_users must be a JSON array", domain.ErrInvalidInput, inboundTag)
+	}
+
+	activeCreds := make(map[string]struct{}, len(activeUsers))
+	usedNames := make(map[string]struct{}, len(activeUsers))
+	for _, u := range activeUsers {
+		if u.UUID == "" {
+			continue
+		}
+		activeCreds[u.UUID] = struct{}{}
+		usedNames[ScopedStatsUserName(inboundTag, u.UUID)] = struct{}{}
+	}
+
+	type parsedRelayCandidate struct {
+		OrigName   string
+		Credential string
+		Flow       string
+	}
+	candidates := make([]parsedRelayCandidate, 0, len(rawItems))
+
+	for i, item := range rawItems {
+		var name string
+		if rawName, hasName := item["name"]; hasName && rawName != nil {
+			s, ok := rawName.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: inbound %q relay_users[%d].name must be a string", domain.ErrInvalidInput, inboundTag, i)
+			}
+			name = strings.TrimSpace(s)
+		}
+
+		var cred string
+		var flow string
+		switch protocol {
+		case domain.ProtocolVLESS:
+			rawUUID, hasUUID := item["uuid"]
+			if !hasUUID || rawUUID == nil {
+				return nil, fmt.Errorf("%w: inbound %q relay_users[%d] requires uuid", domain.ErrInvalidInput, inboundTag, i)
+			}
+			uuidStr, ok := rawUUID.(string)
+			if !ok || strings.TrimSpace(uuidStr) == "" {
+				return nil, fmt.Errorf("%w: inbound %q relay_users[%d].uuid must be a non-empty string", domain.ErrInvalidInput, inboundTag, i)
+			}
+			cred = strings.TrimSpace(uuidStr)
+
+			if rawFlow, hasFlow := item["flow"]; hasFlow && rawFlow != nil {
+				flowStr, ok := rawFlow.(string)
+				if !ok {
+					return nil, fmt.Errorf("%w: inbound %q relay_users[%d].flow must be a string", domain.ErrInvalidInput, inboundTag, i)
+				}
+				if allowFlow {
+					flow = strings.TrimSpace(flowStr)
+				}
+			}
+
+		case domain.ProtocolTrojan, domain.ProtocolHysteria2:
+			rawPass, hasPass := item["password"]
+			if !hasPass || rawPass == nil {
+				return nil, fmt.Errorf("%w: inbound %q relay_users[%d] requires password", domain.ErrInvalidInput, inboundTag, i)
+			}
+			passStr, ok := rawPass.(string)
+			if !ok || strings.TrimSpace(passStr) == "" {
+				return nil, fmt.Errorf("%w: inbound %q relay_users[%d].password must be a non-empty string", domain.ErrInvalidInput, inboundTag, i)
+			}
+			cred = strings.TrimSpace(passStr)
+
+		default:
+			return nil, fmt.Errorf("%w: inbound %q protocol %q does not support relay_users", domain.ErrInvalidInput, inboundTag, protocol)
+		}
+
+		if _, isActive := activeCreds[cred]; isActive {
+			continue
+		}
+		candidates = append(candidates, parsedRelayCandidate{
+			OrigName:   name,
+			Credential: cred,
+			Flow:       flow,
+		})
+	}
+
+	// Sort deterministically by (Credential, OrigName, Flow) BEFORE deduplication and
+	// colliding-name disambiguation so input order never alters compiled JSON/SHA-256.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Credential != candidates[j].Credential {
+			return candidates[i].Credential < candidates[j].Credential
+		}
+		if candidates[i].OrigName != candidates[j].OrigName {
+			return candidates[i].OrigName < candidates[j].OrigName
+		}
+		return candidates[i].Flow < candidates[j].Flow
+	})
+
+	seenRelayCreds := make(map[string]struct{}, len(candidates))
+	entries := make([]relayUserEntry, 0, len(candidates))
+	for _, cand := range candidates {
+		if _, dup := seenRelayCreds[cand.Credential]; dup {
+			continue
+		}
+		seenRelayCreds[cand.Credential] = struct{}{}
+
+		name := cand.OrigName
+		if name == "" {
+			name = "relay::" + cand.Credential
+		}
+		if _, collision := usedNames[name]; collision {
+			base := "relay::" + name + "::" + cand.Credential
+			name = base
+			for suffix := 2; ; suffix++ {
+				if _, again := usedNames[name]; !again {
+					break
+				}
+				name = fmt.Sprintf("%s#%d", base, suffix)
+			}
+		}
+		usedNames[name] = struct{}{}
+
+		entries = append(entries, relayUserEntry{
+			Name:       name,
+			Credential: cand.Credential,
+			Flow:       cand.Flow,
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Name != entries[j].Name {
+			return entries[i].Name < entries[j].Name
+		}
+		if entries[i].Credential != entries[j].Credential {
+			return entries[i].Credential < entries[j].Credential
+		}
+		return entries[i].Flow < entries[j].Flow
+	})
+	return entries, nil
 }

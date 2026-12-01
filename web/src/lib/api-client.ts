@@ -1,15 +1,29 @@
 import { buildApiUrl } from "@/lib/admin-path";
 import type {
   AccessCredentialView,
+  AccessLogSummary,
+  AlertChannelInput,
+  AlertChannelView,
+  AlertEvent,
+  AlertRule,
+  AlertRulePayload,
   AuthLoginResponse,
   AuthSetupResponse,
   AuthStatusResponse,
   CertDeployment,
   CertificateView,
+  ChainListItem,
+  ChainPresetsResponse,
+  ChainPreviewResponse,
+  ChainProvisionResponse,
+  ChainRequest,
   ControlActionResponse,
   CreateMachineResponse,
   DNSMode,
   DNSPreviewResponse,
+  DNSProviderInfo,
+  DeployProviderInfo,
+  DeployerType,
   Edge443Mode,
   Inbound,
   Machine,
@@ -26,6 +40,7 @@ import type {
   Outbound,
   OutboundPayload,
   RealityKeypairResponse,
+  ReleaseInfo,
   ResetStrategy,
   ReverseTunnel,
   ReverseTunnelPayload,
@@ -36,6 +51,7 @@ import type {
   TrafficLog,
   TrafficRange,
   TrafficSummary,
+  UpgradeMachineRequest,
   UserGroup,
   UserResponse,
   UserRole,
@@ -239,7 +255,7 @@ export interface CertificatePayload {
 }
 
 export interface CertDeploymentPayload {
-  deployer_type: string;
+  deployer_type: DeployerType | string;
   target_machine_id?: string | null;
   target_path_cert?: string;
   target_path_key?: string;
@@ -334,6 +350,27 @@ export const api = {
         method: "POST",
         body: data ? JSON.stringify(data) : undefined,
       }),
+    upgrade: (id: string, payload: UpgradeMachineRequest = {}) =>
+      request<ControlActionResponse>(`/machines/${encodeURIComponent(id)}/upgrade`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    nginxLogSummary: (
+      id: string,
+      params?: { window_minutes?: number; max_lines?: number },
+    ) => {
+      const search = new URLSearchParams();
+      if (params?.window_minutes !== undefined) {
+        search.set("window_minutes", String(params.window_minutes));
+      }
+      if (params?.max_lines !== undefined) {
+        search.set("max_lines", String(params.max_lines));
+      }
+      const qs = search.toString();
+      return request<AccessLogSummary>(
+        `/machines/${encodeURIComponent(id)}/nginx/logs/summary${qs ? `?${qs}` : ""}`,
+      );
+    },
   },
   ops: {
     createSession: (machineId: string, payload: OpsSessionCreateRequest) =>
@@ -541,6 +578,7 @@ export const api = {
   },
   credentials: {
     list: () => request<AccessCredentialView[]>("/credentials"),
+    providers: () => request<DNSProviderInfo[]>("/credentials/providers"),
     create: (payload: CredentialPayload) =>
       request<AccessCredentialView>("/credentials", {
         method: "POST",
@@ -598,6 +636,7 @@ export const api = {
       const qs = certificateId ? `?certificate_id=${encodeURIComponent(certificateId)}` : "";
       return request<CertDeployment[]>(`/cert-deployments${qs}`);
     },
+    providers: () => request<DeployProviderInfo[]>("/cert-deployments/providers"),
     trigger: (id: string) =>
       request<CertDeployment>(`/cert-deployments/${encodeURIComponent(id)}/trigger`, {
         method: "POST",
@@ -652,5 +691,72 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload),
       }),
+  },
+  chains: {
+    list: () => request<ChainListItem[]>("/chains"),
+    presets: () => request<ChainPresetsResponse>("/chains/presets"),
+    preview: (payload: ChainRequest) =>
+      request<ChainPreviewResponse>("/chains/preview", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    provision: (payload: ChainRequest) =>
+      request<ChainProvisionResponse>("/chains/provision", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+  },
+  releases: {
+    latest: () => request<ReleaseInfo>("/releases/latest"),
+  },
+  alerts: {
+    channels: {
+      list: () => request<AlertChannelView[]>("/alerts/channels"),
+      get: (id: string) =>
+        request<AlertChannelView>(`/alerts/channels/${encodeURIComponent(id)}`),
+      create: (payload: AlertChannelInput) =>
+        request<AlertChannelView>("/alerts/channels", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+      update: (id: string, payload: AlertChannelInput) =>
+        request<AlertChannelView>(`/alerts/channels/${encodeURIComponent(id)}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        }),
+      delete: (id: string) =>
+        request<{ deleted: boolean }>(`/alerts/channels/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        }),
+      test: (id: string) =>
+        request<{ ok: boolean }>(`/alerts/channels/${encodeURIComponent(id)}/test`, {
+          method: "POST",
+        }),
+    },
+    rules: {
+      list: () => request<AlertRule[]>("/alerts/rules"),
+      get: (id: string) =>
+        request<AlertRule>(`/alerts/rules/${encodeURIComponent(id)}`),
+      create: (payload: AlertRulePayload) =>
+        request<AlertRule>("/alerts/rules", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+      update: (id: string, payload: AlertRulePayload) =>
+        request<AlertRule>(`/alerts/rules/${encodeURIComponent(id)}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        }),
+      delete: (id: string) =>
+        request<{ deleted: boolean }>(`/alerts/rules/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        }),
+    },
+    events: {
+      list: (limit = 100) =>
+        request<AlertEvent[]>(
+          `/alerts/events?limit=${encodeURIComponent(String(limit))}`,
+        ),
+    },
   },
 };

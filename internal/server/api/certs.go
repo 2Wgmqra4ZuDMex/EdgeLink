@@ -13,6 +13,8 @@ import (
 
 func writeCertOpError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrMachineOffline):
+		writeJSONError(w, http.StatusServiceUnavailable, sanitizeErrorMessage(err, "target machine is offline"))
 	case errors.Is(err, domain.ErrInvalidInput),
 		errors.Is(err, domain.ErrNotFound),
 		errors.Is(err, domain.ErrConflict),
@@ -294,6 +296,14 @@ func (s *Server) routeCertDeployments(w http.ResponseWriter, r *http.Request, re
 		}
 		writeJSON(w, http.StatusOK, deps)
 	case 1:
+		if rest[0] == "providers" {
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			writeJSON(w, http.StatusOK, cert.SupportedDeployProviders())
+			return
+		}
 		if r.Method != http.MethodDelete {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
@@ -307,7 +317,7 @@ func (s *Server) routeCertDeployments(w http.ResponseWriter, r *http.Request, re
 		if rest[1] == "trigger" && r.Method == http.MethodPost {
 			dep, err := s.certSvc.TriggerDeployment(r.Context(), rest[0])
 			if err != nil {
-				writeDomainError(w, err)
+				writeCertOpError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, dep)

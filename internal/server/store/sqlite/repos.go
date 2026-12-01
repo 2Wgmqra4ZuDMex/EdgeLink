@@ -2259,24 +2259,32 @@ func (s *Store) RecordTrafficBatch(ctx context.Context, machineID, reportID stri
 // and reports whether the batch was newly applied plus any user group IDs where a user
 // newly transitioned from active to inactive/over-quota during this batch.
 func (s *Store) RecordTrafficBatchDetailed(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []domain.TrafficUsageRecord) (bool, []string, error) {
+	applied, newlyInactiveGroups, _, err := s.RecordTrafficBatchWithUsers(ctx, machineID, reportID, windowStart, windowEnd, records)
+	return applied, newlyInactiveGroups, err
+}
+
+// RecordTrafficBatchWithUsers persists traffic deltas atomically, deduplicating by reportID,
+// and reports whether the batch was newly applied, any user group IDs affected by quota
+// exhaustion, and the specific users that transitioned from active to inactive/over-quota.
+func (s *Store) RecordTrafficBatchWithUsers(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []domain.TrafficUsageRecord) (bool, []string, []domain.User, error) {
 	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(reportID) == "" {
-		return false, nil, fmt.Errorf("%w: machine_id and report_id are required", domain.ErrInvalidInput)
+		return false, nil, nil, fmt.Errorf("%w: machine_id and report_id are required", domain.ErrInvalidInput)
 	}
 	for i, rec := range records {
 		if rec.UpBytes < 0 || rec.DownBytes < 0 {
-			return false, nil, fmt.Errorf("%w: negative traffic bytes at record %d", domain.ErrInvalidInput, i)
+			return false, nil, nil, fmt.Errorf("%w: negative traffic bytes at record %d", domain.ErrInvalidInput, i)
 		}
 	}
 
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		return false, nil, fmt.Errorf("sqlite: begin RecordTrafficBatch tx: %w", err)
+		return false, nil, nil, fmt.Errorf("sqlite: begin RecordTrafficBatch tx: %w", err)
 	}
 	defer tx.Rollback()
 
 	var machineExists int
 	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM machines WHERE id = ?`, machineID).Scan(&machineExists); err != nil {
-		return false, nil, translateErr(err, false)
+		return false, nil, nil, translateErr(err, false)
 	}
 
 	now := time.Now().UTC()
@@ -2295,17 +2303,17 @@ func (s *Store) RecordTrafficBatchDetailed(ctx context.Context, machineID, repor
 		nowNs,
 	)
 	if err != nil {
-		return false, nil, translateErr(err, false)
+		return false, nil, nil, translateErr(err, false)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	if affected == 0 {
 		if err := tx.Commit(); err != nil {
-			return false, nil, translateErr(err, false)
+			return false, nil, nil, translateErr(err, false)
 		}
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 
 	recordedAtNs := nowNs
@@ -2335,7 +2343,7 @@ func (s *Store) RecordTrafficBatchDetailed(ctx context.Context, machineID, repor
 				continue
 			}
 			if err != nil {
-				return false, nil, translateErr(err, false)
+				return false, nil, nil, translateErr(err, false)
 			}
 			tu = &trackedUser{
 				user:      *u,
@@ -2348,7 +2356,7 @@ func (s *Store) RecordTrafficBatchDetailed(ctx context.Context, machineID, repor
 
 		nodeID, rate, err := resolveNodeAndRateTx(ctx, tx, machineID, rec.InboundTag, tu.user.GroupID)
 		if err != nil {
-			return false, nil, err
+			return false, nil, nil, err
 		}
 
 		billedUp := scaleTrafficBytes(rec.UpBytes, rate)
@@ -2380,7 +2388,7 @@ func (s *Store) RecordTrafficBatchDetailed(ctx context.Context, machineID, repor
 			nowNs,
 			tu.user.ID,
 		); err != nil {
-			return false, nil, translateErr(err, false)
+			return false, nil, nil, translateErr(err, false)
 		}
 
 		tu.user.TrafficUsedUp = saturatingAddSigned(tu.user.TrafficUsedUp, billedUp)
@@ -2400,18 +2408,28 @@ func (s *Store) RecordTrafficBatchDetailed(ctx context.Context, machineID, repor
 			rate,
 			recordedAtNs,
 		); err != nil {
-			return false, nil, translateErr(err, false)
+			return false, nil, nil, translateErr(err, false)
 		}
 	}
 
 	groupSet := make(map[string]struct{})
+	var newlyExhaustedUsers []domain.User
 	for _, tu := range tracked {
-		if tu == nil || !tu.wasActive || tu.user.GroupID == "" {
+		if tu == nil || !tu.wasActive {
 			continue
 		}
 		if !tu.user.IsActive(now) {
-			groupSet[tu.user.GroupID] = struct{}{}
+			tu.user.UpdatedAt = now
+			newlyExhaustedUsers = append(newlyExhaustedUsers, tu.user)
+			if tu.user.GroupID != "" {
+				groupSet[tu.user.GroupID] = struct{}{}
+			}
 		}
+	}
+	if len(newlyExhaustedUsers) > 1 {
+		sort.Slice(newlyExhaustedUsers, func(i, j int) bool {
+			return newlyExhaustedUsers[i].ID < newlyExhaustedUsers[j].ID
+		})
 	}
 	var newlyInactiveGroups []string
 	if len(groupSet) > 0 {
@@ -2423,9 +2441,9 @@ func (s *Store) RecordTrafficBatchDetailed(ctx context.Context, machineID, repor
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, nil, translateErr(err, false)
+		return false, nil, nil, translateErr(err, false)
 	}
-	return true, newlyInactiveGroups, nil
+	return true, newlyInactiveGroups, newlyExhaustedUsers, nil
 }
 
 func saturatingAddSigned(cur, delta int64) int64 {

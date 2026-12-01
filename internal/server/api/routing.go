@@ -43,17 +43,7 @@ type outboundUpdateRequest struct {
 }
 
 func isValidOutboundType(t domain.OutboundType) bool {
-	switch t {
-	case domain.OutboundTypeDirect,
-		domain.OutboundTypeBlock,
-		domain.OutboundTypeSocks,
-		domain.OutboundTypeVLESS,
-		domain.OutboundTypeWireGuard,
-		domain.OutboundTypeSelector:
-		return true
-	default:
-		return false
-	}
+	return t.Valid()
 }
 
 func (s *Server) routeOutbounds(w http.ResponseWriter, r *http.Request, rest []string) {
@@ -351,6 +341,21 @@ func (s *Server) handleDeleteOutbound(w http.ResponseWriter, r *http.Request, id
 
 	tag := strings.TrimSpace(cur.Tag)
 	if tag != "direct" && tag != "block" && tag != "reject" {
+		for _, item := range outbounds {
+			if item.ID == cur.ID || !item.Enabled {
+				continue
+			}
+			if item.Type == domain.OutboundTypeSelector || item.Type == domain.OutboundTypeURLTest {
+				if settings, perr := parseSettingsObject(item.SettingsJSON); perr == nil {
+					for _, member := range parseStringSliceAny(settings["outbounds"]) {
+						if member == tag {
+							writeDomainError(w, fmt.Errorf("%w: outbound %q is referenced by enabled group outbound %q", domain.ErrConflict, tag, item.Tag))
+							return
+						}
+					}
+				}
+			}
+		}
 		rules, err := s.store.ListRouteRulesByMachine(ctx, cur.MachineID)
 		if err != nil {
 			writeDomainError(w, err)
@@ -376,7 +381,20 @@ func (s *Server) handleDeleteOutbound(w http.ResponseWriter, r *http.Request, id
 }
 
 func (s *Server) validateOutboundDetour(ctx context.Context, candidate *domain.Outbound, machineOutbounds []domain.Outbound) error {
+	candSettings, err := parseSettingsObject(candidate.SettingsJSON)
+	if err != nil {
+		return fmt.Errorf("%w: outbound %q settings_json: %v", domain.ErrInvalidInput, candidate.Tag, err)
+	}
+	if rawDetour, hasDetour := candSettings["detour"]; hasDetour && rawDetour != nil {
+		if d, ok := rawDetour.(string); !ok || strings.TrimSpace(d) != "" {
+			return fmt.Errorf("%w: outbound %q cannot specify settings_json.detour; use detour_outbound_id", domain.ErrInvalidInput, candidate.Tag)
+		}
+	}
+
 	if candidate.DetourOutboundID != nil && strings.TrimSpace(*candidate.DetourOutboundID) != "" {
+		if candidate.Type == domain.OutboundTypeBlock || candidate.Type == domain.OutboundTypeSelector || candidate.Type == domain.OutboundTypeURLTest {
+			return fmt.Errorf("%w: %s outbound %q cannot set detour_outbound_id", domain.ErrInvalidInput, candidate.Type, candidate.Tag)
+		}
 		detourID := strings.TrimSpace(*candidate.DetourOutboundID)
 		if detourID == candidate.ID {
 			return fmt.Errorf("%w: outbound %q cannot detour to itself", domain.ErrInvalidInput, candidate.Tag)
@@ -391,11 +409,68 @@ func (s *Server) validateOutboundDetour(ctx context.Context, candidate *domain.O
 		if target.MachineID != candidate.MachineID {
 			return fmt.Errorf("%w: detour_outbound_id %q belongs to machine %q, not %q", domain.ErrInvalidInput, detourID, target.MachineID, candidate.MachineID)
 		}
-		if target.Type == domain.OutboundTypeBlock {
-			return fmt.Errorf("%w: outbound %q cannot detour through block outbound %q", domain.ErrInvalidInput, candidate.Tag, target.Tag)
+		if target.Type == domain.OutboundTypeBlock || target.Type == domain.OutboundTypeSelector || target.Type == domain.OutboundTypeURLTest {
+			return fmt.Errorf("%w: outbound %q cannot detour through %s outbound %q", domain.ErrInvalidInput, candidate.Tag, target.Type, target.Tag)
 		}
 	}
-	return validateAllOutboundDetourDAG(machineOutbounds)
+	if err := validateAllOutboundDetourDAG(machineOutbounds); err != nil {
+		return err
+	}
+	return validateAllOutboundGroups(candidate, machineOutbounds)
+}
+
+func parseSettingsObject(raw string) (map[string]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return map[string]any{}, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return map[string]any{}, nil
+	}
+	return obj, nil
+}
+
+func validateAllOutboundGroups(candidate *domain.Outbound, machineOutbounds []domain.Outbound) error {
+	knownTags := make(map[string]struct{}, len(machineOutbounds)+1)
+	knownTags["direct"] = struct{}{}
+	for _, out := range machineOutbounds {
+		if out.Type == domain.OutboundTypeBlock {
+			continue
+		}
+		if t := strings.TrimSpace(out.Tag); t != "" {
+			knownTags[t] = struct{}{}
+		}
+	}
+
+	groupMembersByTag := make(map[string][]string)
+	for _, out := range machineOutbounds {
+		if out.Type != domain.OutboundTypeSelector && out.Type != domain.OutboundTypeURLTest {
+			continue
+		}
+		tag := strings.TrimSpace(out.Tag)
+		settings, err := parseSettingsObject(out.SettingsJSON)
+		if err != nil {
+			if out.ID == candidate.ID {
+				return fmt.Errorf("%w: outbound %q settings_json: %v", domain.ErrInvalidInput, tag, err)
+			}
+			continue
+		}
+		members, err := compiler.ValidateGroupOutboundSettings(tag, settings, knownTags)
+		if err != nil {
+			if out.ID == candidate.ID || out.Enabled {
+				return err
+			}
+			continue
+		}
+		groupMembersByTag[tag] = members
+	}
+	return compiler.ValidateGroupDAG(groupMembersByTag)
 }
 
 func validateAllOutboundDetourDAG(outbounds []domain.Outbound) error {
@@ -732,7 +807,7 @@ func (s *Server) validateRouteRuleCandidate(ctx context.Context, rule *domain.Ro
 	}
 	if matched != nil {
 		knownTag = true
-		isDirect = matched.Type == domain.OutboundTypeDirect
+		isDirect = isTrueDirectOutbound(*matched)
 		isDisabled = !matched.Enabled
 	} else {
 		switch targetTag {
@@ -758,13 +833,72 @@ func (s *Server) validateRouteRuleCandidate(ctx context.Context, rule *domain.Ro
 				return fmt.Errorf("%w: route rule cannot set action \"resolve\" on non-direct outbound %q", domain.ErrInvalidInput, targetTag)
 			}
 		}
-		if rawStrategy, hasStrategy := matchObj["domain_strategy"]; hasStrategy && rawStrategy != nil {
-			if stratStr, ok := rawStrategy.(string); !ok || strings.TrimSpace(stratStr) != "" {
-				return fmt.Errorf("%w: route rule cannot set domain_strategy on non-direct outbound %q", domain.ErrInvalidInput, targetTag)
+		for _, stratKey := range []string{"domain_strategy", "strategy"} {
+			if rawStrategy, hasStrategy := matchObj[stratKey]; hasStrategy && rawStrategy != nil {
+				if stratStr, ok := rawStrategy.(string); !ok || strings.TrimSpace(stratStr) != "" {
+					return fmt.Errorf("%w: route rule cannot set %s on non-direct outbound %q", domain.ErrInvalidInput, stratKey, targetTag)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+func isTrueDirectOutbound(out domain.Outbound) bool {
+	if out.Type != domain.OutboundTypeDirect {
+		return false
+	}
+	if out.DetourOutboundID != nil && strings.TrimSpace(*out.DetourOutboundID) != "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(out.SettingsJSON)
+	if trimmed == "" {
+		return true
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var settings map[string]any
+	if err := dec.Decode(&settings); err != nil {
+		return false
+	}
+	if settings == nil {
+		return true
+	}
+	if rawDetour, ok := settings["detour"]; ok && rawDetour != nil {
+		if d, ok := rawDetour.(string); !ok || strings.TrimSpace(d) != "" {
+			return false
+		}
+	}
+	if rawAddr, ok := settings["override_address"]; ok && rawAddr != nil {
+		if addr, ok := rawAddr.(string); ok && strings.TrimSpace(addr) != "" {
+			return false
+		}
+	}
+	if rawPort, ok := settings["override_port"]; ok && rawPort != nil {
+		switch p := rawPort.(type) {
+		case json.Number:
+			if n, err := p.Int64(); err == nil && n > 0 {
+				return false
+			}
+		case float64:
+			if p > 0 {
+				return false
+			}
+		case int:
+			if p > 0 {
+				return false
+			}
+		case int64:
+			if p > 0 {
+				return false
+			}
+		case string:
+			if strings.TrimSpace(p) != "" && strings.TrimSpace(p) != "0" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ============================================================================

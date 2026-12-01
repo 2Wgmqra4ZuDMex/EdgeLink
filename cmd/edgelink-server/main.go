@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"edgelink/internal/pkg/crypto"
+	"edgelink/internal/server/alert"
 	"edgelink/internal/server/api"
 	"edgelink/internal/server/cert"
 	"edgelink/internal/server/cluster"
 	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/entitlement"
 	"edgelink/internal/server/store/sqlite"
 	"edgelink/web"
 )
@@ -98,19 +100,25 @@ func main() {
 		logger.Fatalf("open sqlite store (%s): %v", dbPath, err)
 	}
 
+	hookBus := entitlement.NewHookBus(256)
+	alertSvc := alert.NewService(st, masterKey, hookBus, alert.WithLogger(logger))
 	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
-	certSvc := cert.NewService(st, masterKey, cert.WithLogger(logger))
+	certSvc := cert.NewService(st, masterKey, cert.WithLogger(logger), cert.WithHookBus(hookBus))
 	hub := cluster.NewHub(
 		st,
 		comp,
 		cluster.WithLogger(logger),
+		cluster.WithMasterKey(masterKey),
 		cluster.WithCertBundleProvider(certSvc.BuildMachineCerts),
+		cluster.WithHookBus(hookBus),
 	)
-	certSvc.SetNotifier(hub.NotifyMachine)
+	certSvc.SetNotifier(hub.NotifyMachineStrict)
 
 	webFS, err := web.DistFS()
 	if err != nil {
 		_ = hub.Close()
+		hookBus.Close()
+		_ = alertSvc.Close()
 		_ = st.Close()
 		logger.Fatalf("load embedded web fs: %v", err)
 	}
@@ -120,11 +128,19 @@ func main() {
 		MasterKey:       masterKey,
 		WebFS:           webFS,
 		CertService:     certSvc,
+		AlertService:    alertSvc,
+		HookBus:         hookBus,
+		ReleaseConfig: api.ReleaseConfig{
+			Repo:              firstEnv("RELEASE_REPO", "EDGELINK_RELEASE_REPO"),
+			ReleaseAPIBaseURL: firstEnv("RELEASE_API_BASE_URL", "EDGELINK_RELEASE_API_BASE_URL"),
+		},
 		CookieSecure:    cookieSecure,
 		SubProfileTitle: subProfileTitle,
 	})
 	if err != nil {
 		_ = hub.Close()
+		hookBus.Close()
+		_ = alertSvc.Close()
 		_ = st.Close()
 		logger.Fatalf("init api server: %v", err)
 	}
@@ -165,6 +181,10 @@ func main() {
 	}
 	if err := hub.Close(); err != nil {
 		logger.Printf("hub close error: %v", err)
+	}
+	hookBus.Close()
+	if err := alertSvc.Close(); err != nil {
+		logger.Printf("alert service close error: %v", err)
 	}
 	if err := st.Close(); err != nil {
 		logger.Printf("store close error: %v", err)

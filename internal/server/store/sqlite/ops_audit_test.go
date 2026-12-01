@@ -109,9 +109,14 @@ func TestMigrationV4AndOpsAudit(t *testing.T) {
 		_ = reopened.Close()
 		t.Fatalf("count schema_migrations failed: %v", err)
 	}
-	if migCount != 4 {
+	if migCount < 4 {
 		_ = reopened.Close()
-		t.Fatalf("expected 4 migrations on upgraded DB, got %d", migCount)
+		t.Fatalf("expected at least 4 migrations on upgraded DB, got %d", migCount)
+	}
+	var v4Applied int
+	if err := reopened.readDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&v4Applied); err != nil || v4Applied != 1 {
+		_ = reopened.Close()
+		t.Fatalf("expected migration v4 applied, got count=%d err=%v", v4Applied, err)
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("close reopened DB failed: %v", err)

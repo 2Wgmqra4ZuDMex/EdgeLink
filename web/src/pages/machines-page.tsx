@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ActivityIcon,
+  ArrowUpCircleIcon,
   KeyRoundIcon,
   PencilIcon,
   PlusIcon,
@@ -51,6 +52,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AgentUpgradeDialog } from "@/components/machines/agent-upgrade-dialog";
 import { MachineFormDialog } from "@/components/machines/machine-form-dialog";
 import { MachineInstallDialog } from "@/components/machines/machine-install-dialog";
 import { ReverseSSHDialog } from "@/components/ops/reverse-ssh-dialog";
@@ -67,12 +69,17 @@ import {
   formatUptime,
   safeJsonParse,
 } from "@/lib/format";
+import {
+  isNewerReleaseVersion,
+  normalizeAgentArch,
+} from "@/lib/phase3-helpers";
 import type {
   CreateMachineResponse,
   Machine,
   MachineCapabilities,
   MachineTelemetry,
   OpsAuditLog,
+  ReleaseInfo,
 } from "@/types/api";
 
 export function MachinesPage() {
@@ -90,14 +97,22 @@ export function MachinesPage() {
   const [auditLoading, setAuditLoading] = useState(false);
   const [terminalMachine, setTerminalMachine] = useState<Machine | null>(null);
   const [reverseSSHMachine, setReverseSSHMachine] = useState<Machine | null>(null);
+  const [upgradeMachine, setUpgradeMachine] = useState<Machine | null>(null);
+  const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
   const [deleting, setDeleting] = useState<Machine | null>(null);
   const [deletePending, setDeletePending] = useState(false);
 
   const loadMachines = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await api.machines.list();
+      const [list, release] = await Promise.all([
+        api.machines.list(),
+        api.releases.latest().catch(() => null),
+      ]);
       setMachines(list);
+      if (release) {
+        setLatestRelease(release);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载边缘服务器失败");
     } finally {
@@ -297,6 +312,16 @@ export function MachinesPage() {
               <TableBody>
                 {machines.map((m) => {
                   const opsReady = m.status === "online" && m.ops_ssh_enabled;
+                  const rowCaps = safeJsonParse<MachineCapabilities>(
+                    m.capabilities_json,
+                    {},
+                  );
+                  const rowArch =
+                    normalizeAgentArch(rowCaps.arch) || rowCaps.arch || "";
+                  const hasAgentUpdate = isNewerReleaseVersion(
+                    rowCaps.agent_version,
+                    latestRelease?.tag_name,
+                  );
                   return (
                     <TableRow key={m.id}>
                       <TableCell>
@@ -334,14 +359,41 @@ export function MachinesPage() {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <SyncStateBadge
-                          desired={m.desired_version}
-                          applied={m.applied_version}
-                          lastError={m.last_error}
-                        />
+                        <div className="flex flex-col gap-1">
+                          <SyncStateBadge
+                            desired={m.desired_version}
+                            applied={m.applied_version}
+                            lastError={m.last_error}
+                          />
+                          <div className="flex flex-wrap items-center gap-1 text-xs">
+                            <span className="font-mono text-muted-foreground">
+                              Agent: {rowCaps.agent_version || "—"}
+                              {rowArch ? ` (${rowArch})` : ""}
+                            </span>
+                            {hasAgentUpdate && latestRelease ? (
+                              <Badge variant="default" className="text-[10px]">
+                                可升 {latestRelease.tag_name}
+                              </Badge>
+                            ) : null}
+                          </div>
+                        </div>
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={m.status !== "online"}
+                            title={
+                              m.status === "online"
+                                ? "远程升级边缘服务器 Agent"
+                                : "边缘服务器离线，无法下发升级指令"
+                            }
+                            onClick={() => setUpgradeMachine(m)}
+                          >
+                            <ArrowUpCircleIcon data-icon="inline-start" />
+                            一键升级
+                          </Button>
                           <Button
                             variant="outline"
                             size="xs"
@@ -460,6 +512,18 @@ export function MachinesPage() {
           }
         }}
         machine={reverseSSHMachine}
+      />
+
+      <AgentUpgradeDialog
+        open={upgradeMachine !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setUpgradeMachine(null);
+          }
+        }}
+        machine={upgradeMachine}
+        initialRelease={latestRelease}
+        onUpgraded={() => void loadMachines()}
       />
 
       <Sheet
@@ -621,6 +685,15 @@ export function MachinesPage() {
                           <RotateCwIcon data-icon="inline-start" />
                         )}
                         重载 DNS
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={inspecting.status !== "online"}
+                        onClick={() => setUpgradeMachine(inspecting)}
+                      >
+                        <ArrowUpCircleIcon data-icon="inline-start" />
+                        一键升级 Agent
                       </Button>
                     </div>
                   </div>

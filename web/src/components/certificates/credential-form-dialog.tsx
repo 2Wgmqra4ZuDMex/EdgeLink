@@ -1,5 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { InfoIcon } from "lucide-react";
 import { toast } from "sonner";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,7 +28,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api-client";
+import { validateCredentialDraft } from "@/lib/phase3-helpers";
 import type { AccessCredentialView, DNSProviderType } from "@/types/api";
 
 interface CredentialFormDialogProps {
@@ -35,11 +40,12 @@ interface CredentialFormDialogProps {
   onSaved: () => void;
 }
 
-const PROVIDER_ITEMS = [
+const PROVIDER_ITEMS: { label: string; value: DNSProviderType }[] = [
   { label: "Cloudflare DNS (API Token)", value: "cloudflare" },
   { label: "阿里云 DNS (Aliyun)", value: "alidns" },
   { label: "腾讯云 DNSPod (TC3)", value: "dnspod" },
   { label: "通用 HTTP Webhook", value: "webhook" },
+  { label: "通用 SSH 主机 (证书部署)", value: "ssh" },
 ];
 
 export function CredentialFormDialog({
@@ -60,6 +66,13 @@ export function CredentialFormDialog({
   const [tcSecretKey, setTcSecretKey] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [bearerToken, setBearerToken] = useState("");
+  const [sshHost, setSshHost] = useState("");
+  const [sshPort, setSshPort] = useState("22");
+  const [sshUsername, setSshUsername] = useState("");
+  const [sshPrivateKey, setSshPrivateKey] = useState("");
+  const [sshPassword, setSshPassword] = useState("");
+  const [sshPassphrase, setSshPassphrase] = useState("");
+  const [sshHostKeyFingerprint, setSshHostKeyFingerprint] = useState("");
   const [acmeEmail, setAcmeEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -70,9 +83,11 @@ export function CredentialFormDialog({
     if (credential) {
       setName(credential.name);
       setProviderType((credential.provider_type as DNSProviderType) || "cloudflare");
+      setSshPort("");
     } else {
       setName("");
       setProviderType("cloudflare");
+      setSshPort("22");
     }
     setCfToken("");
     setCfZoneId("");
@@ -82,52 +97,50 @@ export function CredentialFormDialog({
     setTcSecretKey("");
     setWebhookUrl("");
     setBearerToken("");
+    setSshHost("");
+    setSshUsername("");
+    setSshPrivateKey("");
+    setSshPassword("");
+    setSshPassphrase("");
+    setSshHostKeyFingerprint("");
     setAcmeEmail("");
   }, [open, credential]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) {
-      toast.error("请输入凭证名称");
-      return;
-    }
 
-    const secret: Record<string, string> = {};
+    const secretFields: Record<string, string> = {};
     if (providerType === "cloudflare") {
-      if (cfToken.trim()) {
-        secret.api_token = cfToken.trim();
-      }
-      if (cfZoneId.trim()) {
-        secret.zone_id = cfZoneId.trim();
-      }
+      secretFields.api_token = cfToken;
+      secretFields.zone_id = cfZoneId;
     } else if (providerType === "alidns") {
-      if (aliKeyId.trim()) {
-        secret.access_key_id = aliKeyId.trim();
-      }
-      if (aliKeySecret.trim()) {
-        secret.access_key_secret = aliKeySecret.trim();
-      }
+      secretFields.access_key_id = aliKeyId;
+      secretFields.access_key_secret = aliKeySecret;
     } else if (providerType === "dnspod") {
-      if (tcSecretId.trim()) {
-        secret.secret_id = tcSecretId.trim();
-      }
-      if (tcSecretKey.trim()) {
-        secret.secret_key = tcSecretKey.trim();
-      }
+      secretFields.secret_id = tcSecretId;
+      secretFields.secret_key = tcSecretKey;
     } else if (providerType === "webhook") {
-      if (webhookUrl.trim()) {
-        secret.webhook_url = webhookUrl.trim();
-      }
-      if (bearerToken.trim()) {
-        secret.bearer_token = bearerToken.trim();
-      }
-    }
-    if (acmeEmail.trim()) {
-      secret.email = acmeEmail.trim();
+      secretFields.webhook_url = webhookUrl;
+      secretFields.bearer_token = bearerToken;
+    } else if (providerType === "ssh") {
+      secretFields.host = sshHost;
+      secretFields.port = sshPort;
+      secretFields.username = sshUsername;
+      secretFields.private_key = sshPrivateKey;
+      secretFields.password = sshPassword;
+      secretFields.passphrase = sshPassphrase;
+      secretFields.host_key_fingerprint = sshHostKeyFingerprint;
     }
 
-    if (!isEdit && Object.keys(secret).length === 0) {
-      toast.error("请填写凭证密钥字段");
+    const validated = validateCredentialDraft({
+      isEdit,
+      name,
+      provider_type: providerType,
+      secretFields,
+      acme_email: acmeEmail,
+    });
+    if (validated.error) {
+      toast.error(validated.error);
       return;
     }
 
@@ -136,14 +149,14 @@ export function CredentialFormDialog({
       const payload = {
         name: name.trim(),
         provider_type: providerType,
-        secret: Object.keys(secret).length > 0 ? secret : undefined,
+        secret: validated.secret,
       };
       if (credential) {
         await api.credentials.update(credential.id, payload);
-        toast.success(`DNS 凭证 ${payload.name} 已更新`);
+        toast.success(`凭证 ${payload.name} 已更新`);
       } else {
         await api.credentials.create(payload);
-        toast.success(`DNS 凭证 ${payload.name} 已创建`);
+        toast.success(`凭证 ${payload.name} 已创建`);
       }
       onOpenChange(false);
       onSaved();
@@ -156,15 +169,36 @@ export function CredentialFormDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>{isEdit ? "编辑 DNS / 分发凭证" : "新增 DNS / 分发凭证"}</DialogTitle>
+          <DialogTitle>{isEdit ? "编辑访问与分发凭证" : "新增访问与分发凭证"}</DialogTitle>
           <DialogDescription>
-            所有密钥经中心节点 AES-256-GCM 加密落库，绝不暴露给任何边缘服务器或接口响应。
+            所有密钥经中心节点 AES-256-GCM 加密落库，绝不暴露给任何无关边缘服务器或接口响应。
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
+          {isEdit && credential ? (
+            <Alert>
+              <InfoIcon />
+              <AlertDescription className="flex flex-col gap-2">
+                <span>
+                  密钥已脱敏保存。全部留空保存将保留原密钥不变；若修改任意密钥字段，请完整填写该类型的必填密钥字段。
+                </span>
+                {credential.secret_keys.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-xs text-muted-foreground">已保存字段：</span>
+                    {credential.secret_keys.map((keyName) => (
+                      <Badge key={keyName} variant="secondary" className="font-mono text-xs">
+                        {keyName}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="cred-name">凭证名称</FieldLabel>
@@ -172,7 +206,7 @@ export function CredentialFormDialog({
                 id="cred-name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如: Cloudflare 主账号 / 阿里云 DNS"
+                placeholder="例如: Cloudflare 主账号 / 阿里云 / 远程 Nginx SSH"
                 required
               />
             </Field>
@@ -182,7 +216,13 @@ export function CredentialFormDialog({
               <Select
                 items={PROVIDER_ITEMS}
                 value={providerType}
-                onValueChange={(v) => setProviderType((v as DNSProviderType) || "cloudflare")}
+                onValueChange={(v) => {
+                  const next = (v as DNSProviderType) || "cloudflare";
+                  setProviderType(next);
+                  if (!isEdit && next === "ssh" && !sshPort.trim()) {
+                    setSshPort("22");
+                  }
+                }}
               >
                 <SelectTrigger id="cred-provider" className="w-full">
                   <SelectValue />
@@ -210,7 +250,7 @@ export function CredentialFormDialog({
                     type="password"
                     value={cfToken}
                     onChange={(e) => setCfToken(e.target.value)}
-                    placeholder="需要 Zone:DNS:Edit 权限"
+                    placeholder="需要 Zone:DNS:Edit 或 SSL 权限"
                   />
                 </Field>
                 <Field>
@@ -296,19 +336,112 @@ export function CredentialFormDialog({
               </>
             ) : null}
 
-            <Field>
-              <FieldLabel htmlFor="acme-email">ACME 联系邮箱 (可选)</FieldLabel>
-              <Input
-                id="acme-email"
-                type="email"
-                value={acmeEmail}
-                onChange={(e) => setAcmeEmail(e.target.value)}
-                placeholder="admin@example.com（留空使用默认邮箱）"
-              />
-              <FieldDescription>
-                用于 Let's Encrypt / ZeroSSL 账户注册及续期告警通知。
-              </FieldDescription>
-            </Field>
+            {providerType === "ssh" ? (
+              <>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <Field className="sm:col-span-2">
+                    <FieldLabel htmlFor="ssh-host">主机地址 (Host)</FieldLabel>
+                    <Input
+                      id="ssh-host"
+                      value={sshHost}
+                      onChange={(e) => setSshHost(e.target.value)}
+                      placeholder={isEdit ? "留空保持原配置不变" : "198.51.100.10 或 host.example.com"}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="ssh-port">端口 (可选)</FieldLabel>
+                    <Input
+                      id="ssh-port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={sshPort}
+                      onChange={(e) => setSshPort(e.target.value)}
+                      placeholder="22"
+                    />
+                  </Field>
+                </div>
+
+                <Field>
+                  <FieldLabel htmlFor="ssh-username">用户名 (Username)</FieldLabel>
+                  <Input
+                    id="ssh-username"
+                    value={sshUsername}
+                    onChange={(e) => setSshUsername(e.target.value)}
+                    placeholder={isEdit ? "留空保持原配置不变" : "root 或 deploy"}
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="ssh-private-key">SSH 私钥 (与密码二选一)</FieldLabel>
+                  <Textarea
+                    id="ssh-private-key"
+                    rows={4}
+                    className="font-mono text-xs"
+                    value={sshPrivateKey}
+                    onChange={(e) => setSshPrivateKey(e.target.value)}
+                    placeholder={
+                      isEdit
+                        ? "留空保持原私钥不变"
+                        : "-----BEGIN OPENSSH PRIVATE KEY-----\n..."
+                    }
+                  />
+                </Field>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="ssh-password">SSH 密码 (可选)</FieldLabel>
+                    <Input
+                      id="ssh-password"
+                      type="password"
+                      value={sshPassword}
+                      onChange={(e) => setSshPassword(e.target.value)}
+                      placeholder={isEdit ? "留空保持不变" : "若无私钥可填密码"}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="ssh-passphrase">私钥口令 (可选)</FieldLabel>
+                    <Input
+                      id="ssh-passphrase"
+                      type="password"
+                      value={sshPassphrase}
+                      onChange={(e) => setSshPassphrase(e.target.value)}
+                      placeholder="仅加密私钥需要"
+                    />
+                  </Field>
+                </div>
+
+                <Field>
+                  <FieldLabel htmlFor="ssh-fp">主机公钥指纹 SHA256 (可选)</FieldLabel>
+                  <Input
+                    id="ssh-fp"
+                    className="font-mono text-xs"
+                    value={sshHostKeyFingerprint}
+                    onChange={(e) => setSshHostKeyFingerprint(e.target.value)}
+                    placeholder="SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  />
+                  <FieldDescription>
+                    用于严格主机公钥固定校验；也可在具体证书分发目标中按主机覆盖配置。
+                  </FieldDescription>
+                </Field>
+              </>
+            ) : null}
+
+            {providerType !== "ssh" ? (
+              <Field>
+                <FieldLabel htmlFor="acme-email">ACME 联系邮箱 (可选)</FieldLabel>
+                <Input
+                  id="acme-email"
+                  type="email"
+                  value={acmeEmail}
+                  onChange={(e) => setAcmeEmail(e.target.value)}
+                  placeholder="admin@example.com（留空使用默认邮箱）"
+                />
+                <FieldDescription>
+                  用于 Let's Encrypt / ZeroSSL 账户注册及续期告警通知。
+                </FieldDescription>
+              </Field>
+            ) : null}
           </FieldGroup>
 
           <DialogFooter>

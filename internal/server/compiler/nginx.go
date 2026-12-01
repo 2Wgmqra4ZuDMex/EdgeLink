@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
@@ -48,16 +49,30 @@ type NginxCompileInput struct {
 	SnippetsDir string
 }
 
+// HTTPSecurityPolicy configures rate limiting, connection limits, IP access control,
+// bot/sensitive-path blocking, and access logging for compiled HTTP sites.
+type HTTPSecurityPolicy struct {
+	RateLimitRPS        int      `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst      int      `json:"rate_limit_burst,omitempty"`
+	MaxConnsPerIP       int      `json:"max_conns_per_ip,omitempty"`
+	BlockBadBots        bool     `json:"block_bad_bots,omitempty"`
+	BlockSensitivePaths bool     `json:"block_sensitive_paths,omitempty"`
+	IPBlacklist         []string `json:"ip_blacklist,omitempty"`
+	IPWhitelist         []string `json:"ip_whitelist,omitempty"`
+	AccessLogEnabled    bool     `json:"access_log_enabled,omitempty"`
+}
+
 // HTTPDecoyVars configures an HTTPS decoy / reverse-proxy site.
 type HTTPDecoyVars struct {
-	UpstreamURL     string   `json:"upstream_url,omitempty"`
-	RootDir         string   `json:"root_dir,omitempty"`
-	ListenAddr      string   `json:"listen_addr,omitempty"`
-	RedirectHTTP    bool     `json:"redirect_http,omitempty"`
-	ProxyProtocol   bool     `json:"proxy_protocol,omitempty"`
-	EnableIPv6      bool     `json:"enable_ipv6,omitempty"`
-	HTTP2           *bool    `json:"http2,omitempty"`
-	IncludeSnippets []string `json:"include_snippets,omitempty"`
+	UpstreamURL     string              `json:"upstream_url,omitempty"`
+	RootDir         string              `json:"root_dir,omitempty"`
+	ListenAddr      string              `json:"listen_addr,omitempty"`
+	RedirectHTTP    bool                `json:"redirect_http,omitempty"`
+	ProxyProtocol   bool                `json:"proxy_protocol,omitempty"`
+	EnableIPv6      bool                `json:"enable_ipv6,omitempty"`
+	HTTP2           *bool               `json:"http2,omitempty"`
+	IncludeSnippets []string            `json:"include_snippets,omitempty"`
+	Security        *HTTPSecurityPolicy `json:"security,omitempty"`
 }
 
 // HTTPTransportRoute maps a transport path to an inbound or explicit local backend.
@@ -80,6 +95,7 @@ type HTTPProxyTransportVars struct {
 	EnableIPv6      bool                 `json:"enable_ipv6,omitempty"`
 	HTTP2           *bool                `json:"http2,omitempty"`
 	IncludeSnippets []string             `json:"include_snippets,omitempty"`
+	Security        *HTTPSecurityPolicy  `json:"security,omitempty"`
 }
 
 // StreamSNIRoute maps an SNI hostname to an inbound or explicit TCP backend.
@@ -267,9 +283,9 @@ func compileNginxConfigInternal(
 			}
 			content, err = compileRawNginxSite(cfg, machine, inbounds, certPaths)
 		case NginxTemplateHTTPDecoy:
-			content, err = compileHTTPDecoy(cfg, machine, inbounds, certPaths, snippetsDir)
+			content, err = compileHTTPDecoy(cfg, filename, machine, inbounds, certPaths, snippetsDir)
 		case NginxTemplateHTTPProxyTransport:
-			content, err = compileHTTPProxyTransport(cfg, machine, inbounds, inboundsByID, certPaths, snippetsDir)
+			content, err = compileHTTPProxyTransport(cfg, filename, machine, inbounds, inboundsByID, certPaths, snippetsDir)
 		default:
 			return protocol.DesiredNginxFile{}, fmt.Errorf("%w: http_site does not support template %q", domain.ErrInvalidInput, cfg.TemplateID)
 		}
@@ -331,7 +347,7 @@ func compileRawNginxContent(cfg domain.NginxConfig, certPaths map[string]CertPat
 	return raw, nil
 }
 
-func compileHTTPDecoy(cfg domain.NginxConfig, machine domain.Machine, inbounds []domain.Inbound, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
+func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
 	var vars HTTPDecoyVars
 	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
 		return "", err
@@ -356,6 +372,10 @@ func compileHTTPDecoy(cfg domain.NginxConfig, machine domain.Machine, inbounds [
 			return "", err
 		}
 	}
+	secPolicy, err := validateHTTPSecurityPolicy(vars.Security)
+	if err != nil {
+		return "", err
+	}
 
 	ports, err := validateListenPorts(cfg.ListenPorts, []int{443})
 	if err != nil {
@@ -366,6 +386,7 @@ func compileHTTPDecoy(cfg domain.NginxConfig, machine domain.Machine, inbounds [
 	}
 
 	return renderHTTPSiteConfig(httpSiteRenderOpts{
+		siteSlug:        strings.TrimSuffix(filename, ".conf"),
 		domains:         domains,
 		ports:           ports,
 		listenAddr:      vars.ListenAddr,
@@ -380,10 +401,11 @@ func compileHTTPDecoy(cfg domain.NginxConfig, machine domain.Machine, inbounds [
 		certPaths:       certPaths,
 		upstreamURL:     vars.UpstreamURL,
 		rootDir:         vars.RootDir,
+		security:        secPolicy,
 	})
 }
 
-func compileHTTPProxyTransport(cfg domain.NginxConfig, machine domain.Machine, inbounds []domain.Inbound, inboundsByID map[string]domain.Inbound, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
+func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, inboundsByID map[string]domain.Inbound, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
 	var vars HTTPProxyTransportVars
 	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
 		return "", err
@@ -407,6 +429,10 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, machine domain.Machine, i
 		if err := validateNginxRootDir(vars.RootDir); err != nil {
 			return "", err
 		}
+	}
+	secPolicy, err := validateHTTPSecurityPolicy(vars.Security)
+	if err != nil {
+		return "", err
 	}
 	if len(vars.Routes) == 0 {
 		return "", fmt.Errorf("%w: http_proxy_transport requires at least one route", domain.ErrInvalidInput)
@@ -435,6 +461,7 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, machine domain.Machine, i
 	}
 
 	return renderHTTPSiteConfig(httpSiteRenderOpts{
+		siteSlug:        strings.TrimSuffix(filename, ".conf"),
 		domains:         domains,
 		ports:           ports,
 		listenAddr:      vars.ListenAddr,
@@ -450,6 +477,7 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, machine domain.Machine, i
 		upstreamURL:     vars.UpstreamURL,
 		rootDir:         vars.RootDir,
 		routes:          resolvedRoutes,
+		security:        secPolicy,
 	})
 }
 
@@ -539,7 +567,19 @@ func compileStreamSNIRouter(cfg domain.NginxConfig, machine domain.Machine, inbo
 	return b.String(), nil
 }
 
+type validatedHTTPSecurityPolicy struct {
+	rateLimitRPS        int
+	rateLimitBurst      int
+	maxConnsPerIP       int
+	blockBadBots        bool
+	blockSensitivePaths bool
+	ipBlacklist         []string
+	ipWhitelist         []string
+	accessLogEnabled    bool
+}
+
 type httpSiteRenderOpts struct {
+	siteSlug        string
 	domains         []string
 	ports           []int
 	listenAddr      string
@@ -555,6 +595,7 @@ type httpSiteRenderOpts struct {
 	upstreamURL     string
 	rootDir         string
 	routes          []HTTPTransportRoute
+	security        *validatedHTTPSecurityPolicy
 }
 
 func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
@@ -578,6 +619,23 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 	}
 
 	var b strings.Builder
+	zoneSuffix := ""
+	if opts.security != nil {
+		zoneSuffix = sanitizeNginxZoneIdent(opts.siteSlug)
+		zonesWritten := false
+		if opts.security.rateLimitRPS > 0 {
+			fmt.Fprintf(&b, "limit_req_zone $binary_remote_addr zone=edgelink_req_%s:10m rate=%dr/s;\n", zoneSuffix, opts.security.rateLimitRPS)
+			zonesWritten = true
+		}
+		if opts.security.maxConnsPerIP > 0 {
+			fmt.Fprintf(&b, "limit_conn_zone $binary_remote_addr zone=edgelink_conn_%s:10m;\n", zoneSuffix)
+			zonesWritten = true
+		}
+		if zonesWritten {
+			b.WriteByte('\n')
+		}
+	}
+
 	serverNames := strings.Join(opts.domains, " ")
 
 	if len(tlsPorts) > 0 {
@@ -609,6 +667,11 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 		if len(opts.includeSnippets) > 0 {
 			b.WriteByte('\n')
 		}
+		if opts.security != nil {
+			if writeHTTPSecurityDirectives(&b, opts.siteSlug, zoneSuffix, opts.security) {
+				b.WriteByte('\n')
+			}
+		}
 
 		hasRootRoute := false
 		for _, r := range opts.routes {
@@ -639,6 +702,9 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			for _, snip := range opts.includeSnippets {
 				fmt.Fprintf(&b, "    include %s;\n", path.Join(opts.snippetsDir, snip))
 			}
+			if opts.security != nil {
+				writeHTTPSecurityDirectives(&b, opts.siteSlug, zoneSuffix, opts.security)
+			}
 			hasRootRoute := false
 			for _, r := range opts.routes {
 				if r.Path == "/" {
@@ -654,6 +720,162 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 	}
 
 	return b.String(), nil
+}
+
+var sensitiveNginxBlockPaths = []string{
+	"/.env",
+	"/.git",
+	"/.htaccess",
+	"/wp-login.php",
+	"/wp-admin",
+	"/xmlrpc.php",
+	"/phpmyadmin",
+}
+
+func writeHTTPSecurityDirectives(b *strings.Builder, siteSlug, zoneSuffix string, sec *validatedHTTPSecurityPolicy) bool {
+	if sec == nil {
+		return false
+	}
+	wrote := false
+	if sec.accessLogEnabled {
+		slug := strings.TrimSpace(siteSlug)
+		if slug == "" {
+			slug = "site"
+		}
+		fmt.Fprintf(b, "    access_log /var/log/edgelink/nginx/%s.access.log;\n", slug)
+		wrote = true
+	}
+	for _, ip := range sec.ipBlacklist {
+		fmt.Fprintf(b, "    deny %s;\n", ip)
+		wrote = true
+	}
+	for _, ip := range sec.ipWhitelist {
+		fmt.Fprintf(b, "    allow %s;\n", ip)
+		wrote = true
+	}
+	if len(sec.ipWhitelist) > 0 {
+		b.WriteString("    deny all;\n")
+		wrote = true
+	}
+	if sec.rateLimitRPS > 0 {
+		b.WriteString("    limit_req_status 429;\n")
+		if sec.rateLimitBurst > 0 {
+			fmt.Fprintf(b, "    limit_req zone=edgelink_req_%s burst=%d nodelay;\n", zoneSuffix, sec.rateLimitBurst)
+		} else {
+			fmt.Fprintf(b, "    limit_req zone=edgelink_req_%s nodelay;\n", zoneSuffix)
+		}
+		wrote = true
+	}
+	if sec.maxConnsPerIP > 0 {
+		b.WriteString("    limit_conn_status 429;\n")
+		fmt.Fprintf(b, "    limit_conn edgelink_conn_%s %d;\n", zoneSuffix, sec.maxConnsPerIP)
+		wrote = true
+	}
+	if sec.blockBadBots {
+		b.WriteString("    if ($http_user_agent ~* \"(sqlmap|nikto|nmap|masscan|zgrab|gobuster|dirbuster|wpscan|acunetix|nessus|nuclei|feroxbuster|ffuf|havij|jaeles|openvas|scrapy|ahrefsbot|semrushbot|mj12bot|dotbot|bytespider)\") {\n")
+		b.WriteString("        return 444;\n")
+		b.WriteString("    }\n")
+		wrote = true
+	}
+	if sec.blockSensitivePaths {
+		for _, p := range sensitiveNginxBlockPaths {
+			fmt.Fprintf(b, "    location ^~ %s {\n        return 444;\n    }\n", p)
+		}
+		wrote = true
+	}
+	return wrote
+}
+
+func validateHTTPSecurityPolicy(sec *HTTPSecurityPolicy) (*validatedHTTPSecurityPolicy, error) {
+	if sec == nil {
+		return nil, nil
+	}
+	if sec.RateLimitRPS < 0 || sec.RateLimitRPS > 10000 {
+		return nil, fmt.Errorf("%w: security.rate_limit_rps %d out of range [0, 10000]", domain.ErrInvalidInput, sec.RateLimitRPS)
+	}
+	if sec.RateLimitBurst < 0 || sec.RateLimitBurst > 50000 {
+		return nil, fmt.Errorf("%w: security.rate_limit_burst %d out of range [0, 50000]", domain.ErrInvalidInput, sec.RateLimitBurst)
+	}
+	if sec.MaxConnsPerIP < 0 || sec.MaxConnsPerIP > 10000 {
+		return nil, fmt.Errorf("%w: security.max_conns_per_ip %d out of range [0, 10000]", domain.ErrInvalidInput, sec.MaxConnsPerIP)
+	}
+	blacklist, err := validateNginxIPOrCIDRList(sec.IPBlacklist, "ip_blacklist")
+	if err != nil {
+		return nil, err
+	}
+	whitelist, err := validateNginxIPOrCIDRList(sec.IPWhitelist, "ip_whitelist")
+	if err != nil {
+		return nil, err
+	}
+	return &validatedHTTPSecurityPolicy{
+		rateLimitRPS:        sec.RateLimitRPS,
+		rateLimitBurst:      sec.RateLimitBurst,
+		maxConnsPerIP:       sec.MaxConnsPerIP,
+		blockBadBots:        sec.BlockBadBots,
+		blockSensitivePaths: sec.BlockSensitivePaths,
+		ipBlacklist:         blacklist,
+		ipWhitelist:         whitelist,
+		accessLogEnabled:    sec.AccessLogEnabled,
+	}, nil
+}
+
+func validateNginxIPOrCIDRList(entries []string, field string) ([]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, raw := range entries {
+		if raw == "" || hasUnsafeNginxToken(raw) {
+			return nil, fmt.Errorf("%w: invalid %s entry %q", domain.ErrInvalidInput, field, raw)
+		}
+		var canonical string
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			if addr.Zone() != "" {
+				return nil, fmt.Errorf("%w: invalid %s entry %q: IPv6 zone not allowed", domain.ErrInvalidInput, field, raw)
+			}
+			canonical = addr.String()
+		} else if prefix, err := netip.ParsePrefix(raw); err == nil {
+			if prefix.Addr().Zone() != "" {
+				return nil, fmt.Errorf("%w: invalid %s entry %q: IPv6 zone not allowed", domain.ErrInvalidInput, field, raw)
+			}
+			canonical = prefix.Masked().String()
+		} else {
+			return nil, fmt.Errorf("%w: invalid %s entry %q: must be IP or CIDR", domain.ErrInvalidInput, field, raw)
+		}
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+	return out, nil
+}
+
+func sanitizeNginxZoneIdent(siteSlug string) string {
+	var b strings.Builder
+	prevUnderscore := false
+	for _, r := range strings.ToLower(siteSlug) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevUnderscore = false
+		default:
+			if !prevUnderscore && b.Len() > 0 {
+				b.WriteByte('_')
+				prevUnderscore = true
+			}
+		}
+		if b.Len() >= 40 {
+			break
+		}
+	}
+	clean := strings.Trim(b.String(), "_")
+	if clean == "" {
+		clean = "site"
+	}
+	sum := sha256.Sum256([]byte(siteSlug))
+	return clean + "_" + hex.EncodeToString(sum[:3])
 }
 
 func writeHTTPTransportLocation(b *strings.Builder, r HTTPTransportRoute) {

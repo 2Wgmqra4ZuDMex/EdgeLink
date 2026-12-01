@@ -114,6 +114,7 @@ type Config struct {
 
 type cmdRunner func(ctx context.Context, env []string, bin string, args ...string) (string, error)
 type pathLookup func(file string) (string, error)
+type fileStat func(name string) (os.FileInfo, error)
 
 // UnboundHostManager atomically reconciles /etc/unbound/unbound.conf.d/zz-edgelink.conf
 // with on-demand installation, unbound-checkconf verification, 127.0.0.1:53 readiness
@@ -124,6 +125,7 @@ type UnboundHostManager struct {
 	goos              string
 	lookPath          pathLookup
 	runCmd            cmdRunner
+	stat              fileStat
 	aliveProbe        func(context.Context) bool
 	probeFunc         func(context.Context) error
 	readinessTimeout  time.Duration
@@ -157,10 +159,18 @@ func NewUnboundHostManager(cfg Config) *UnboundHostManager {
 		goos:              runtime.GOOS,
 		lookPath:          exec.LookPath,
 		runCmd:            execCmdRunner,
+		stat:              os.Stat,
 		probeFunc:         cfg.ProbeFunc,
 		readinessTimeout:  defaultReadyTimeout,
 		readinessInterval: defaultReadyInterval,
 	}
+}
+
+func (m *UnboundHostManager) statPath(path string) (os.FileInfo, error) {
+	if m.stat != nil {
+		return m.stat(path)
+	}
+	return os.Stat(path)
 }
 
 func execCmdRunner(ctx context.Context, env []string, bin string, args ...string) (string, error) {

@@ -25,6 +25,7 @@ import (
 
 	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/nginx"
+	"edgelink/internal/agent/updater"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/protocol"
 )
@@ -293,13 +294,24 @@ func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, 
 	}
 }
 
+type mockConn struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+}
+
+func (mc *mockConn) writeMessage(messageType int, data []byte) error {
+	mc.writeMu.Lock()
+	defer mc.writeMu.Unlock()
+	return mc.conn.WriteMessage(messageType, data)
+}
+
 type mockHub struct {
 	srv            *http.Server
 	ln             *pipeListener
 	url            string
 	upgrader       websocket.Upgrader
 	mu             sync.Mutex
-	conns          []*websocket.Conn
+	conns          []*mockConn
 	headers        []http.Header
 	received       []*protocol.Envelope
 	autoWelcome    bool
@@ -323,9 +335,10 @@ func newMockHub(t *testing.T) *mockHub {
 		if err != nil {
 			return
 		}
+		mc := &mockConn{conn: conn}
 		h.mu.Lock()
 		h.headers = append(h.headers, r.Header.Clone())
-		h.conns = append(h.conns, conn)
+		h.conns = append(h.conns, mc)
 		autoWelcome := h.autoWelcome
 		h.mu.Unlock()
 
@@ -352,7 +365,7 @@ func newMockHub(t *testing.T) *mockHub {
 					DesiredVersion:       1,
 				})
 				wb, _ := protocol.EncodeEnvelope(wEnv)
-				_ = conn.WriteMessage(websocket.TextMessage, wb)
+				_ = mc.writeMessage(websocket.TextMessage, wb)
 			} else if env.Type == protocol.TypeTrafficReport {
 				rep, err := protocol.DecodePayload[protocol.TrafficReportPayload](env)
 				if err == nil {
@@ -363,7 +376,7 @@ func newMockHub(t *testing.T) *mockHub {
 								Accepted: accepted,
 							})
 							ab, _ := protocol.EncodeEnvelope(ackEnv)
-							_ = conn.WriteMessage(websocket.TextMessage, ab)
+							_ = mc.writeMessage(websocket.TextMessage, ab)
 						}
 					} else if autoAck {
 						ackEnv, _ := protocol.NewEnvelope(protocol.TypeTrafficAck, "mach-test", protocol.TrafficAckPayload{
@@ -371,7 +384,7 @@ func newMockHub(t *testing.T) *mockHub {
 							Accepted: true,
 						})
 						ab, _ := protocol.EncodeEnvelope(ackEnv)
-						_ = conn.WriteMessage(websocket.TextMessage, ab)
+						_ = mc.writeMessage(websocket.TextMessage, ab)
 					}
 				}
 			}
@@ -383,8 +396,8 @@ func newMockHub(t *testing.T) *mockHub {
 	}()
 	t.Cleanup(func() {
 		h.mu.Lock()
-		for _, c := range h.conns {
-			_ = c.Close()
+		for _, mc := range h.conns {
+			_ = mc.conn.Close()
 		}
 		h.mu.Unlock()
 		_ = h.srv.Close()
@@ -411,15 +424,15 @@ func (h *mockHub) sendToLatest(t *testing.T, msgType string, payload any) {
 		t.Fatalf("EncodeEnvelope: %v", err)
 	}
 	h.mu.Lock()
-	var conn *websocket.Conn
+	var mc *mockConn
 	if len(h.conns) > 0 {
-		conn = h.conns[len(h.conns)-1]
+		mc = h.conns[len(h.conns)-1]
 	}
 	h.mu.Unlock()
-	if conn == nil {
+	if mc == nil {
 		t.Fatal("no active connection in mockHub")
 	}
-	if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+	if err := mc.writeMessage(websocket.TextMessage, b); err != nil {
 		t.Fatalf("WriteMessage: %v", err)
 	}
 }
@@ -438,10 +451,10 @@ func (h *mockHub) findEnvelopes(msgType string) []*protocol.Envelope {
 
 func (h *mockHub) closeAllConns() {
 	h.mu.Lock()
-	conns := append([]*websocket.Conn(nil), h.conns...)
+	conns := append([]*mockConn(nil), h.conns...)
 	h.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
+	for _, mc := range conns {
+		_ = mc.conn.Close()
 	}
 }
 
@@ -2105,4 +2118,1057 @@ func TestClient_TunnelReconcileOrderTelemetryAndClose(t *testing.T) {
 	if cc != 1 {
 		t.Fatalf("expected tunnelMgr.Close called once, got %d", cc)
 	}
+}
+
+type orderRecordingDriver struct {
+	*mockDriver
+	eventsMu *sync.Mutex
+	events   *[]string
+}
+
+func (d *orderRecordingDriver) ApplyConfig(ctx context.Context, configJSON []byte, sha256Hex string) error {
+	d.eventsMu.Lock()
+	*d.events = append(*d.events, "singbox")
+	d.eventsMu.Unlock()
+	return d.mockDriver.ApplyConfig(ctx, configJSON, sha256Hex)
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestClient_PersistsAndRestoresTunnelsAcrossRestart(t *testing.T) {
+	hub := newMockHub(t)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+
+	wantTun := protocol.DesiredTunnel{
+		ID:         "tun-persist-1",
+		Role:       "client",
+		Transport:  "wss_yamux",
+		Endpoint:   "wss://entry.example.com:8443/tunnel",
+		LocalPort:  18443,
+		TargetAddr: "127.0.0.1:24443",
+		Secret:     "persist-secret-token",
+	}
+	cfgBytes := []byte(`{"inbounds":[{"tag":"vless-persist-1"}]}`)
+	cfgSHA := shaHex(cfgBytes)
+
+	// 1. Initial client receives SyncDesiredState with Singbox + 1 wss_yamux DesiredTunnel.
+	drv1 := &mockDriver{}
+	tunMock1 := &mockTunnelManager{}
+	cl1, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-persist-1",
+		StatePath:         stateFile,
+		HeartbeatInterval: 80 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		Tunnel:            tunMock1,
+	}, drv1)
+	if err != nil {
+		t.Fatalf("NewClient cl1: %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- cl1.Run(ctx1) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+	}, "cl1 auth.hello")
+
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		Tunnels:        []protocol.DesiredTunnel{wantTun},
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+	}, "cl1 apply.result")
+	res1, err := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[0])
+	if err != nil || res1.Status != "applied" || res1.AppliedVersion != 1 {
+		t.Fatalf("unexpected cl1 apply.result: %+v (err=%v)", res1, err)
+	}
+
+	cancel1()
+	_ = cl1.Close()
+	if err := <-done1; err != nil {
+		t.Fatalf("cl1 Run exit: %v", err)
+	}
+
+	// Verify state.json permissions (0600 on POSIX) and persisted Tunnels.
+	stInfo, err := os.Stat(stateFile)
+	if err != nil {
+		t.Fatalf("stat state.json: %v", err)
+	}
+	if runtime.GOOS != "windows" && stInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("state.json mode = %o, want 0600", stInfo.Mode().Perm())
+	}
+	rawState1, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read state.json: %v", err)
+	}
+	var st1 LocalState
+	if err := json.Unmarshal(rawState1, &st1); err != nil {
+		t.Fatalf("unmarshal state.json: %v", err)
+	}
+	if len(st1.Tunnels) != 1 || st1.Tunnels[0] != wantTun {
+		t.Fatalf("persisted Tunnels = %+v, want [%+v]", st1.Tunnels, wantTun)
+	}
+
+	// 2. Restart a brand-new Client with the same StatePath and an offline dialer:
+	//    tunnelMgr.Reconcile MUST run with persisted DesiredTunnel BEFORE driver.ApplyConfig.
+	offlineDialer := &websocket.Dialer{
+		NetDialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("offline")
+		},
+	}
+	var eventsMu sync.Mutex
+	var events []string
+	drv2 := &orderRecordingDriver{
+		mockDriver: &mockDriver{},
+		eventsMu:   &eventsMu,
+		events:     &events,
+	}
+	tunMock2 := &mockTunnelManager{
+		reconcileFn: func(_ context.Context, _ []protocol.DesiredTunnel) error {
+			eventsMu.Lock()
+			events = append(events, "tunnels")
+			eventsMu.Unlock()
+			return nil
+		},
+	}
+	cl2, err := NewClient(Config{
+		ServerURL:    "http://127.0.0.1:1",
+		MachineToken: "tok-persist-1",
+		StatePath:    stateFile,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 100 * time.Millisecond,
+		Dialer:       offlineDialer,
+		Tunnel:       tunMock2,
+	}, drv2)
+	if err != nil {
+		t.Fatalf("NewClient cl2: %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- cl2.Run(ctx2) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		return len(events) >= 2
+	}, "startup reconcile order [tunnels, singbox]")
+
+	cancel2()
+	_ = cl2.Close()
+	if err := <-done2; err != nil {
+		t.Fatalf("cl2 Run exit: %v", err)
+	}
+
+	eventsMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	eventsMu.Unlock()
+	if len(gotEvents) != 2 || gotEvents[0] != "tunnels" || gotEvents[1] != "singbox" {
+		t.Fatalf("startup reconcile order = %v, want [tunnels singbox]", gotEvents)
+	}
+	tunMock2.mu.Lock()
+	restoredTunnels := append([]protocol.DesiredTunnel(nil), tunMock2.lastDesired...)
+	tunMock2.mu.Unlock()
+	if len(restoredTunnels) != 1 || restoredTunnels[0] != wantTun {
+		t.Fatalf("startup tunnelMgr.Reconcile got %+v, want [%+v]", restoredTunnels, wantTun)
+	}
+
+	// 3. Startup tunnelMgr.Reconcile error logs a warning, preserves state.json, and still applies sing-box.
+	var logBuf syncLogBuffer
+	drvErr := &mockDriver{}
+	tunErr := &mockTunnelManager{
+		reconcileErr: errors.New("startup tunnel bind failure"),
+	}
+	clErr, err := NewClient(Config{
+		ServerURL:    "http://127.0.0.1:1",
+		MachineToken: "tok-persist-1",
+		StatePath:    stateFile,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 100 * time.Millisecond,
+		Dialer:       offlineDialer,
+		Tunnel:       tunErr,
+		Logger:       log.New(&logBuf, "", 0),
+	}, drvErr)
+	if err != nil {
+		t.Fatalf("NewClient clErr: %v", err)
+	}
+	ctxErr, cancelErr := context.WithCancel(context.Background())
+	doneErr := make(chan error, 1)
+	go func() { doneErr <- clErr.Run(ctxErr) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		calls, running, _, _ := drvErr.snapshot()
+		return calls == 1 && running
+	}, "startup ApplyConfig despite tunnel reconcile error")
+
+	cancelErr()
+	_ = clErr.Close()
+	if err := <-doneErr; err != nil {
+		t.Fatalf("clErr Run exit: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "startup reverse tunnel reconcile warning") {
+		t.Fatalf("expected startup reverse tunnel reconcile warning log, got %q", logBuf.String())
+	}
+	rawAfterWarn, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read state.json after warn: %v", err)
+	}
+	var stAfterWarn LocalState
+	if err := json.Unmarshal(rawAfterWarn, &stAfterWarn); err != nil {
+		t.Fatalf("unmarshal state.json after warn: %v", err)
+	}
+	if len(stAfterWarn.Tunnels) != 1 || stAfterWarn.Tunnels[0] != wantTun {
+		t.Fatalf("state.json tunnels wiped on startup warning: %+v", stAfterWarn.Tunnels)
+	}
+
+	// 4. Subsequent desired state with Tunnels: nil (both Singbox == nil and Singbox skipped paths) clears tunnels in state.json.
+	drv3 := &mockDriver{}
+	tunMock3 := &mockTunnelManager{}
+	cl3, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-persist-1",
+		StatePath:         stateFile,
+		HeartbeatInterval: 80 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		Tunnel:            tunMock3,
+	}, drv3)
+	if err != nil {
+		t.Fatalf("NewClient cl3: %v", err)
+	}
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	done3 := make(chan error, 1)
+	go func() { done3 <- cl3.Run(ctx3) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 2
+	}, "cl3 auth.hello")
+
+	// 4a. Singbox == nil path clears persisted tunnels.
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 2,
+		Tunnels:        nil,
+		Singbox:        nil,
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+	}, "cl3 apply.result v2 (Singbox nil)")
+
+	rawAfterNil, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read state.json after nil: %v", err)
+	}
+	var stAfterNil LocalState
+	if err := json.Unmarshal(rawAfterNil, &stAfterNil); err != nil {
+		t.Fatalf("unmarshal state.json after nil: %v", err)
+	}
+	if len(stAfterNil.Tunnels) != 0 || strings.Contains(string(rawAfterNil), "\"tunnels\"") {
+		t.Fatalf("expected tunnels cleared in state.json (Singbox nil), got %s", string(rawAfterNil))
+	}
+
+	// 4b. Singbox skipped path updates and then clears persisted tunnels.
+	wantTun2 := wantTun
+	wantTun2.ID = "tun-persist-2"
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 3,
+		Tunnels:        []protocol.DesiredTunnel{wantTun2},
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 3
+	}, "cl3 apply.result v3 (Singbox skipped, add tun-persist-2)")
+
+	rawAfterV3, _ := os.ReadFile(stateFile)
+	var stAfterV3 LocalState
+	_ = json.Unmarshal(rawAfterV3, &stAfterV3)
+	if len(stAfterV3.Tunnels) != 1 || stAfterV3.Tunnels[0] != wantTun2 {
+		t.Fatalf("expected tun-persist-2 persisted on singbox skip path, got %+v", stAfterV3.Tunnels)
+	}
+
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 4,
+		Tunnels:        nil,
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 4
+	}, "cl3 apply.result v4 (Singbox skipped, clear tunnels)")
+
+	rawAfterV4, _ := os.ReadFile(stateFile)
+	var stAfterV4 LocalState
+	_ = json.Unmarshal(rawAfterV4, &stAfterV4)
+	if len(stAfterV4.Tunnels) != 0 || strings.Contains(string(rawAfterV4), "\"tunnels\"") {
+		t.Fatalf("expected tunnels cleared in state.json (singbox skip path), got %s", string(rawAfterV4))
+	}
+
+	cancel3()
+	_ = cl3.Close()
+	if err := <-done3; err != nil {
+		t.Fatalf("cl3 Run exit: %v", err)
+	}
+}
+
+type mockUpdater struct {
+	mu            sync.Mutex
+	requests      []updater.UpgradeRequest
+	res           updater.UpgradeResult
+	err           error
+	scheduleCalls int
+	onSchedule    func()
+}
+
+func (m *mockUpdater) Upgrade(_ context.Context, req updater.UpgradeRequest) (updater.UpgradeResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requests = append(m.requests, req)
+	if m.err != nil {
+		return updater.UpgradeResult{}, m.err
+	}
+	return m.res, nil
+}
+
+func (m *mockUpdater) ScheduleRestart() {
+	m.mu.Lock()
+	m.scheduleCalls++
+	cb := m.onSchedule
+	m.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+func TestClient_UpgradeAgentControlAction(t *testing.T) {
+	// 1. Updater == nil -> returns control.ack (success: false).
+	t.Run("disabled when updater is nil", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		drv := &mockDriver{version: "sing-box version 1.11.0-mock"}
+		cl, err := NewClient(Config{
+			ServerURL:    hub.url,
+			MachineToken: "tok-upgrade-disabled",
+			StatePath:    filepath.Join(dir, "state.json"),
+			Dialer:       hub.dialer(),
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+			RequestID: "req-disabled",
+			Action:    "upgrade_agent",
+			Params: map[string]string{
+				"target_version": "v0.4.0",
+				"download_url":   "https://example.com/agent",
+				"sha256":         strings.Repeat("a", 64),
+			},
+		})
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
+		}, "control.ack disabled")
+
+		ackEnv := hub.findEnvelopes(protocol.TypeControlAck)[0]
+		ack, err := protocol.DecodePayload[protocol.ControlAckPayload](ackEnv)
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if ack.RequestID != "req-disabled" || ack.Success || !strings.Contains(ack.Message, "disabled") {
+			t.Fatalf("unexpected disabled ack: %+v", ack)
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
+
+	// 2. Upgrade failure -> control.ack (success: false), ScheduleRestart NOT called.
+	t.Run("failure sends negative ack and never schedules restart", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		drv := &mockDriver{version: "sing-box version 1.11.0-mock"}
+		up := &mockUpdater{err: errors.New("sha256 mismatch")}
+
+		cl, err := NewClient(Config{
+			ServerURL:    hub.url,
+			MachineToken: "tok-upgrade-fail",
+			StatePath:    filepath.Join(dir, "state.json"),
+			Dialer:       hub.dialer(),
+			Updater:      up,
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+			RequestID: "req-fail",
+			Action:    "upgrade_agent",
+			Params: map[string]string{
+				"target_version": "v0.4.0",
+				"download_url":   "https://example.com/agent",
+				"sha256":         strings.Repeat("b", 64),
+			},
+		})
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
+		}, "control.ack fail")
+
+		ackEnv := hub.findEnvelopes(protocol.TypeControlAck)[0]
+		ack, err := protocol.DecodePayload[protocol.ControlAckPayload](ackEnv)
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if ack.RequestID != "req-fail" || ack.Success || !strings.Contains(ack.Message, "sha256 mismatch") {
+			t.Fatalf("unexpected fail ack: %+v", ack)
+		}
+		up.mu.Lock()
+		sched := up.scheduleCalls
+		up.mu.Unlock()
+		if sched != 0 {
+			t.Fatalf("expected ScheduleRestart calls = 0 on failure, got %d", sched)
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
+
+	// 3. Upgrade success -> control.ack (success: true) with UpgradeResult, followed by ScheduleRestart.
+	t.Run("success enqueues ack before scheduling restart", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		drv := &mockDriver{version: "sing-box version 1.11.0-mock"}
+
+		var eventsMu sync.Mutex
+		var order []string
+		scheduledCh := make(chan struct{}, 1)
+		up := &mockUpdater{
+			res: updater.UpgradeResult{
+				TargetVersion:  "v0.4.0",
+				PreviousPath:   "/usr/local/bin/edgelink-agent",
+				BackupPath:     "/usr/local/bin/edgelink-agent.bak",
+				SHA256:         strings.Repeat("c", 64),
+				Bytes:          12345,
+				SmokeOutput:    "edgelink-agent v0.4.0",
+				RestartPending: true,
+			},
+			onSchedule: func() {
+				eventsMu.Lock()
+				order = append(order, "schedule_restart")
+				eventsMu.Unlock()
+				select {
+				case scheduledCh <- struct{}{}:
+				default:
+				}
+			},
+		}
+
+		cl, err := NewClient(Config{
+			ServerURL:    hub.url,
+			MachineToken: "tok-upgrade-ok",
+			StatePath:    filepath.Join(dir, "state.json"),
+			Dialer:       hub.dialer(),
+			Updater:      up,
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+			RequestID: "req-ok",
+			Action:    "upgrade_agent",
+			Params: map[string]string{
+				"target_version": "v0.4.0",
+				"download_url":   "https://example.com/agent",
+				"sha256":         strings.Repeat("c", 64),
+				"auth_token":     "bearer-tok",
+			},
+		})
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
+		}, "control.ack ok")
+
+		select {
+		case <-scheduledCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ScheduleRestart")
+		}
+
+		ackEnv := hub.findEnvelopes(protocol.TypeControlAck)[0]
+		ack, err := protocol.DecodePayload[protocol.ControlAckPayload](ackEnv)
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if ack.RequestID != "req-ok" || !ack.Success || ack.Action != "upgrade_agent" {
+			t.Fatalf("unexpected success ack: %+v", ack)
+		}
+		var res updater.UpgradeResult
+		if err := json.Unmarshal(ack.Data, &res); err != nil {
+			t.Fatalf("unmarshal ack.Data: %v", err)
+		}
+		if res.TargetVersion != "v0.4.0" || res.Bytes != 12345 || !res.RestartPending {
+			t.Fatalf("unexpected UpgradeResult in ack.Data: %+v", res)
+		}
+		up.mu.Lock()
+		reqs := append([]updater.UpgradeRequest(nil), up.requests...)
+		sched := up.scheduleCalls
+		up.mu.Unlock()
+		if len(reqs) != 1 || reqs[0].AuthToken != "bearer-tok" || reqs[0].TargetVersion != "v0.4.0" {
+			t.Fatalf("unexpected UpgradeRequest passed to updater: %+v", reqs)
+		}
+		if sched != 1 {
+			t.Fatalf("expected ScheduleRestart called once, got %d", sched)
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
+
+	// 4. Enqueue failure (disconnected or full sendCh) -> ScheduleRestart must NOT be called.
+	t.Run("skips ScheduleRestart if control.ack fails to enqueue", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			fullSendCh bool
+		}{
+			{name: "disconnected sendCh nil", fullSendCh: false},
+			{name: "full sendCh", fullSendCh: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				drv := &mockDriver{version: "sing-box version 1.11.0-mock"}
+				up := &mockUpdater{
+					res: updater.UpgradeResult{
+						TargetVersion:  "v0.4.0",
+						SHA256:         strings.Repeat("d", 64),
+						Bytes:          1024,
+						SmokeOutput:    "edgelink-agent v0.4.0",
+						RestartPending: true,
+					},
+				}
+				cl, err := NewClient(Config{
+					ServerURL:    "https://center.example.com",
+					MachineToken: "tok-enqueue-fail",
+					StatePath:    filepath.Join(dir, "state.json"),
+					Updater:      up,
+				}, drv)
+				if err != nil {
+					t.Fatalf("NewClient: %v", err)
+				}
+				if tc.fullSendCh {
+					ch := make(chan []byte, 1)
+					ch <- []byte("already-full")
+					cl.setActiveConn(nil, ch)
+				}
+
+				cl.handleUpgradeAction(context.Background(), protocol.ControlActionPayload{
+					RequestID: "req-drop-ack",
+					Action:    "upgrade_agent",
+					Params: map[string]string{
+						"target_version": "v0.4.0",
+						"download_url":   "https://example.com/agent",
+						"sha256":         strings.Repeat("d", 64),
+					},
+				})
+
+				up.mu.Lock()
+				sched := up.scheduleCalls
+				up.mu.Unlock()
+				if sched != 0 {
+					t.Fatalf("expected ScheduleRestart NOT called when enqueueEnvelope fails, got %d", sched)
+				}
+			})
+		}
+	})
+}
+
+func TestClient_NginxLogSummaryControlAction(t *testing.T) {
+	t.Run("analyzes allowlisted access log and returns AccessLogSummary JSON", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		logDir := filepath.Join(dir, "nginx-logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatalf("mkdir logDir: %v", err)
+		}
+		now := time.Now().UTC()
+		logBody := strings.Join([]string{
+			fmt.Sprintf("203.0.113.10 - - [%s] \"GET /index.html HTTP/1.1\" 200 128 \"-\" \"Mozilla/5.0\"", now.Add(-5*time.Minute).Format("02/Jan/2006:15:04:05 -0700")),
+			fmt.Sprintf("198.51.100.77 - - [%s] \"GET /.env HTTP/1.1\" 444 0 \"-\" \"sqlmap/1.7\"", now.Add(-2*time.Minute).Format("02/Jan/2006:15:04:05 -0700")),
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(logDir, "site.access.log"), []byte(logBody), 0o644); err != nil {
+			t.Fatalf("write access log: %v", err)
+		}
+
+		drv := &mockDriver{version: "sing-box version 1.11.0-mock"}
+		cl, err := NewClient(Config{
+			ServerURL:    hub.url,
+			MachineToken: "tok-log-summary",
+			StatePath:    filepath.Join(dir, "state.json"),
+			Dialer:       hub.dialer(),
+			NginxLogDirs: []string{logDir},
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+			RequestID: "req-log-ok",
+			Action:    "nginx_log_summary",
+			Params: map[string]string{
+				"window_minutes": "60",
+				"max_lines":      "500",
+			},
+		})
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
+		}, "control.ack ok")
+
+		ackEnv := hub.findEnvelopes(protocol.TypeControlAck)[0]
+		ack, err := protocol.DecodePayload[protocol.ControlAckPayload](ackEnv)
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if ack.RequestID != "req-log-ok" || !ack.Success || ack.Action != "nginx_log_summary" {
+			t.Fatalf("unexpected control.ack: %+v", ack)
+		}
+		var summary nginx.AccessLogSummary
+		if err := json.Unmarshal(ack.Data, &summary); err != nil {
+			t.Fatalf("unmarshal AccessLogSummary: %v", err)
+		}
+		if summary.WindowMinutes != 60 || summary.TotalRequests != 2 || summary.BlockedCount != 1 {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+		if len(summary.RecentSuspicious) != 1 || summary.RecentSuspicious[0].ClientIP != "198.51.100.77" {
+			t.Fatalf("unexpected RecentSuspicious: %+v", summary.RecentSuspicious)
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
+
+	t.Run("missing log dir returns zeroed summary and required JSON keys", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		missingDir := filepath.Join(dir, "missing-logs")
+		drv := &mockDriver{version: "sing-box version 1.11.0-mock"}
+		cl, err := NewClient(Config{
+			ServerURL:    hub.url,
+			MachineToken: "tok-log-empty",
+			StatePath:    filepath.Join(dir, "state.json"),
+			Dialer:       hub.dialer(),
+			NginxLogDirs: []string{missingDir},
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+			RequestID: "req-log-empty",
+			Action:    "nginx_log_summary",
+		})
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
+		}, "control.ack empty")
+
+		ack, err := protocol.DecodePayload[protocol.ControlAckPayload](hub.findEnvelopes(protocol.TypeControlAck)[0])
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if !ack.Success {
+			t.Fatalf("expected success=true for missing/empty log dir, got %+v", ack)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(ack.Data, &obj); err != nil {
+			t.Fatalf("unmarshal ack.Data: %v", err)
+		}
+		for _, key := range []string{"window_minutes", "total_requests", "blocked_count", "status_counts", "top_ips", "top_paths"} {
+			if _, ok := obj[key]; !ok {
+				t.Fatalf("missing required key %q in ack.Data=%s", key, string(ack.Data))
+			}
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
+
+	t.Run("rejects traversal, outside log_dir, and invalid params with negative ack", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		logDir := filepath.Join(dir, "nginx-logs")
+		_ = os.MkdirAll(logDir, 0o755)
+
+		drv := &mockDriver{version: "sing-box version 1.11.0-mock"}
+		cl, err := NewClient(Config{
+			ServerURL:    hub.url,
+			MachineToken: "tok-log-bad",
+			StatePath:    filepath.Join(dir, "state.json"),
+			Dialer:       hub.dialer(),
+			NginxLogDirs: []string{logDir},
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		badCases := []struct {
+			reqID  string
+			params map[string]string
+		}{
+			{reqID: "req-trav", params: map[string]string{"log_dir": "../../etc"}},
+			{reqID: "req-outside", params: map[string]string{"log_dir": "/etc"}},
+			{reqID: "req-bad-win", params: map[string]string{"window_minutes": "0"}},
+			{reqID: "req-over-max-win", params: map[string]string{"window_minutes": "43201"}},
+			{reqID: "req-overflow-win", params: map[string]string{"window_minutes": "200000000"}},
+			{reqID: "req-bad-lines", params: map[string]string{"max_lines": "-5"}},
+		}
+
+		for i, tc := range badCases {
+			hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+				RequestID: tc.reqID,
+				Action:    "nginx_log_summary",
+				Params:    tc.params,
+			})
+			wantCount := i + 1
+			waitCond(t, 3*time.Second, func() bool {
+				return len(hub.findEnvelopes(protocol.TypeControlAck)) >= wantCount
+			}, "control.ack "+tc.reqID)
+
+			ack, err := protocol.DecodePayload[protocol.ControlAckPayload](hub.findEnvelopes(protocol.TypeControlAck)[i])
+			if err != nil {
+				t.Fatalf("DecodePayload(%s): %v", tc.reqID, err)
+			}
+			if ack.RequestID != tc.reqID || ack.Success {
+				t.Fatalf("%s: expected negative control.ack, got %+v", tc.reqID, ack)
+			}
+		}
+
+		// Boundary: window_minutes == 43200 (30 days) must succeed.
+		hub.sendToLatest(t, protocol.TypeControlAction, protocol.ControlActionPayload{
+			RequestID: "req-max-win-ok",
+			Action:    "nginx_log_summary",
+			Params:    map[string]string{"window_minutes": "43200"},
+		})
+		wantOKCount := len(badCases) + 1
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeControlAck)) >= wantOKCount
+		}, "control.ack req-max-win-ok")
+		okAck, err := protocol.DecodePayload[protocol.ControlAckPayload](hub.findEnvelopes(protocol.TypeControlAck)[len(badCases)])
+		if err != nil {
+			t.Fatalf("DecodePayload(req-max-win-ok): %v", err)
+		}
+		if okAck.RequestID != "req-max-win-ok" || !okAck.Success {
+			t.Fatalf("req-max-win-ok: expected success=true, got %+v", okAck)
+		}
+		var maxWinSummary nginx.AccessLogSummary
+		if err := json.Unmarshal(okAck.Data, &maxWinSummary); err != nil {
+			t.Fatalf("unmarshal req-max-win-ok summary: %v", err)
+		}
+		if maxWinSummary.WindowMinutes != 43200 {
+			t.Fatalf("req-max-win-ok WindowMinutes = %d, want 43200", maxWinSummary.WindowMinutes)
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
+}
+
+func TestClient_ClearsCertsSHA256AndRollsBackTunnelsOnSingboxFailure(t *testing.T) {
+	t.Run("clears certs_sha256 on empty Certs when Singbox is nil or skipped", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		stateFile := filepath.Join(dir, "state.json")
+		certPath := filepath.Join(dir, "certs", "edge.crt")
+		keyPath := filepath.Join(dir, "certs", "edge.key")
+
+		drv := &mockDriver{}
+		cl, err := NewClient(Config{
+			ServerURL:         hub.url,
+			MachineToken:      "tok-certs-clear",
+			StatePath:         stateFile,
+			HeartbeatInterval: 200 * time.Millisecond,
+			TrafficInterval:   5 * time.Second,
+			ReconnectMin:      30 * time.Millisecond,
+			ReconnectMax:      100 * time.Millisecond,
+			Dialer:            hub.dialer(),
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		cfgBytes := []byte(`{"inbounds":[{"tag":"vless-cert"}]}`)
+		cfgSHA := shaHex(cfgBytes)
+		certs := []protocol.DesiredCert{{
+			ID: "c1", CertPEM: "CERT", KeyPEM: "KEY", PathCert: certPath, PathKey: keyPath,
+		}}
+
+		// v1: sets CertsSHA256.
+		hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+			DesiredVersion: 1,
+			Certs:          certs,
+			Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+		})
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+		}, "apply.result v1")
+
+		readState := func() LocalState {
+			raw, err := os.ReadFile(stateFile)
+			if err != nil {
+				t.Fatalf("read state.json: %v", err)
+			}
+			var st LocalState
+			if err := json.Unmarshal(raw, &st); err != nil {
+				t.Fatalf("unmarshal state.json: %v", err)
+			}
+			return st
+		}
+		if st1 := readState(); st1.CertsSHA256 == "" {
+			t.Fatalf("expected non-empty CertsSHA256 at v1")
+		}
+
+		// v2: Singbox == nil and Certs == nil -> CertsSHA256 cleared.
+		hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+			DesiredVersion: 2,
+			Certs:          nil,
+			Singbox:        nil,
+		})
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+		}, "apply.result v2")
+		if st2 := readState(); st2.CertsSHA256 != "" {
+			t.Fatalf("expected CertsSHA256 cleared when Singbox == nil, got %q", st2.CertsSHA256)
+		}
+
+		// v3: re-seed CertsSHA256.
+		hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+			DesiredVersion: 3,
+			Certs:          certs,
+			Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+		})
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 3
+		}, "apply.result v3")
+		if st3 := readState(); st3.CertsSHA256 == "" {
+			t.Fatalf("expected non-empty CertsSHA256 at v3")
+		}
+
+		// v4: Singbox unchanged (skip path) and Certs == nil -> CertsSHA256 cleared.
+		hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+			DesiredVersion: 4,
+			Certs:          nil,
+			Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfgBytes, SHA256: cfgSHA},
+		})
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 4
+		}, "apply.result v4")
+		if st4 := readState(); st4.CertsSHA256 != "" {
+			t.Fatalf("expected CertsSHA256 cleared on singbox skip path, got %q", st4.CertsSHA256)
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
+
+	t.Run("rolls back tunnelMgr to previous tunnels when singbox ApplyConfig or Reload fails", func(t *testing.T) {
+		hub := newMockHub(t)
+		dir := t.TempDir()
+		stateFile := filepath.Join(dir, "state.json")
+		certPath := filepath.Join(dir, "certs", "edge.crt")
+		keyPath := filepath.Join(dir, "certs", "edge.key")
+
+		drv := &mockDriver{}
+		tunMock := &mockTunnelManager{}
+		cl, err := NewClient(Config{
+			ServerURL:         hub.url,
+			MachineToken:      "tok-tun-rb",
+			StatePath:         stateFile,
+			HeartbeatInterval: 200 * time.Millisecond,
+			TrafficInterval:   5 * time.Second,
+			ReconnectMin:      30 * time.Millisecond,
+			ReconnectMax:      100 * time.Millisecond,
+			Dialer:            hub.dialer(),
+			Tunnel:            tunMock,
+		}, drv)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+		}, "auth.hello")
+
+		tun1 := protocol.DesiredTunnel{
+			ID: "tun-1", Role: "client", Transport: "wss_yamux",
+			Endpoint: "wss://entry.example.com:8443/t", TargetAddr: "127.0.0.1:10001", Secret: "s1",
+		}
+		tun2 := protocol.DesiredTunnel{
+			ID: "tun-2", Role: "client", Transport: "wss_yamux",
+			Endpoint: "wss://entry.example.com:8443/t", TargetAddr: "127.0.0.1:10002", Secret: "s2",
+		}
+		cfg1 := []byte(`{"inbounds":[{"tag":"v1"}]}`)
+		sha1 := shaHex(cfg1)
+		cfg2 := []byte(`{"inbounds":[{"tag":"v2-bad"}]}`)
+		sha2 := shaHex(cfg2)
+
+		// v1 applies cleanly with tun1.
+		hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+			DesiredVersion: 1,
+			Tunnels:        []protocol.DesiredTunnel{tun1},
+			Certs: []protocol.DesiredCert{{
+				ID: "c1", CertPEM: "C1", KeyPEM: "K1", PathCert: certPath, PathKey: keyPath,
+			}},
+			Singbox: &protocol.DesiredSingbox{ConfigJSON: cfg1, SHA256: sha1},
+		})
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+		}, "apply.result v1")
+
+		// v2 fails in driver.ApplyConfig -> must roll back tunnelMgr to [tun1].
+		drv.mu.Lock()
+		drv.applyErr = errors.New("apply boom")
+		drv.mu.Unlock()
+
+		hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+			DesiredVersion: 2,
+			Tunnels:        []protocol.DesiredTunnel{tun2},
+			Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfg2, SHA256: sha2},
+		})
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+		}, "apply.result v2 rollback")
+
+		res2, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[1])
+		if res2.Status != "rolled_back" || res2.AppliedVersion != 1 {
+			t.Fatalf("expected rolled_back at v1, got %+v", res2)
+		}
+		tunMock.mu.Lock()
+		callsAfterApplyFail := tunMock.reconcileCalls
+		lastAfterApplyFail := append([]protocol.DesiredTunnel(nil), tunMock.lastDesired...)
+		tunMock.mu.Unlock()
+		if callsAfterApplyFail != 3 || len(lastAfterApplyFail) != 1 || lastAfterApplyFail[0].ID != "tun-1" {
+			t.Fatalf("expected tunnelMgr rolled back to tun-1 (calls=%d), got %+v", callsAfterApplyFail, lastAfterApplyFail)
+		}
+
+		// v3 fails in driver.Reload (unchanged Singbox + rotated Certs) -> must roll back tunnelMgr to [tun1].
+		drv.mu.Lock()
+		drv.applyErr = nil
+		drv.reloadErr = errors.New("reload boom")
+		drv.mu.Unlock()
+
+		hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+			DesiredVersion: 3,
+			Tunnels:        []protocol.DesiredTunnel{tun2},
+			Certs: []protocol.DesiredCert{{
+				ID: "c1", CertPEM: "C2", KeyPEM: "K2", PathCert: certPath, PathKey: keyPath,
+			}},
+			Singbox: &protocol.DesiredSingbox{ConfigJSON: cfg1, SHA256: sha1},
+		})
+		waitCond(t, 3*time.Second, func() bool {
+			return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 3
+		}, "apply.result v3 reload rollback")
+
+		res3, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[2])
+		if res3.Status != "rolled_back" || res3.AppliedVersion != 1 {
+			t.Fatalf("expected reload rolled_back at v1, got %+v", res3)
+		}
+		tunMock.mu.Lock()
+		callsAfterReloadFail := tunMock.reconcileCalls
+		lastAfterReloadFail := append([]protocol.DesiredTunnel(nil), tunMock.lastDesired...)
+		tunMock.mu.Unlock()
+		if callsAfterReloadFail != 5 || len(lastAfterReloadFail) != 1 || lastAfterReloadFail[0].ID != "tun-1" {
+			t.Fatalf("expected tunnelMgr rolled back to tun-1 after reload fail (calls=%d), got %+v", callsAfterReloadFail, lastAfterReloadFail)
+		}
+
+		cancel()
+		_ = cl.Close()
+		<-done
+	})
 }

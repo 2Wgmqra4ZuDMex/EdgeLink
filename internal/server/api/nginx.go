@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -441,8 +442,11 @@ func (s *Server) handleMachineControl(w http.ResponseWriter, r *http.Request, ma
 	}
 
 	action := strings.TrimSpace(req.Action)
+	timeout := controlActionTimeout
 	switch action {
-	case "reload_nginx", "reload_dns", "restart_singbox", "reload_singbox", "check_status":
+	case "reload_nginx", "reload_dns", "restart_singbox", "reload_singbox", "check_status", "nginx_log_summary":
+	case "upgrade_agent":
+		timeout = upgradeActionTimeout
 	default:
 		writeJSONError(w, http.StatusBadRequest, "unsupported control action")
 		return
@@ -457,7 +461,7 @@ func (s *Server) handleMachineControl(w http.ResponseWriter, r *http.Request, ma
 		return
 	}
 
-	ctrlCtx, cancel := context.WithTimeout(ctx, controlActionTimeout)
+	ctrlCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ack, err := s.hub.SendControlAction(ctrlCtx, machineID, action, req.Params)
@@ -473,6 +477,80 @@ func (s *Server) handleMachineControl(w http.ResponseWriter, r *http.Request, ma
 		return
 	}
 	writeJSON(w, http.StatusOK, ack)
+}
+
+func (s *Server) handleGetMachineNginxLogSummary(w http.ResponseWriter, r *http.Request, machineID string) {
+	ctx := r.Context()
+	q := r.URL.Query()
+
+	windowMinutes := 60
+	if rawWin := strings.TrimSpace(q.Get("window_minutes")); rawWin != "" {
+		v, err := strconv.Atoi(rawWin)
+		if err != nil || v < 1 || v > 43200 {
+			writeJSONError(w, http.StatusBadRequest, "window_minutes must be an integer between 1 and 43200")
+			return
+		}
+		windowMinutes = v
+	}
+
+	maxLines := 5000
+	if rawMax := strings.TrimSpace(q.Get("max_lines")); rawMax != "" {
+		v, err := strconv.Atoi(rawMax)
+		if err != nil || v <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "max_lines must be a positive integer")
+			return
+		}
+		if v > 10000 {
+			v = 10000
+		}
+		maxLines = v
+	}
+
+	if _, err := s.store.GetMachine(ctx, machineID); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if s.hub == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "cluster hub unavailable")
+		return
+	}
+
+	ctrlCtx, cancel := context.WithTimeout(ctx, controlActionTimeout)
+	defer cancel()
+
+	params := map[string]string{
+		"window_minutes": strconv.Itoa(windowMinutes),
+		"max_lines":      strconv.Itoa(maxLines),
+	}
+	ack, err := s.hub.SendControlAction(ctrlCtx, machineID, "nginx_log_summary", params)
+	if err != nil {
+		switch {
+		case errors.Is(err, cluster.ErrMachineOffline):
+			writeJSONError(w, http.StatusServiceUnavailable, "machine is offline")
+		case errors.Is(err, context.DeadlineExceeded):
+			writeJSONError(w, http.StatusGatewayTimeout, "nginx log summary request timed out")
+		default:
+			writeJSONError(w, http.StatusServiceUnavailable, sanitizeErrorMessage(err, "nginx log summary failed"))
+		}
+		return
+	}
+	if ack == nil || !ack.Success {
+		msg := "agent failed to analyze nginx access logs"
+		if ack != nil && strings.TrimSpace(ack.Message) != "" {
+			msg = strings.TrimSpace(ack.Message)
+		}
+		writeJSONError(w, http.StatusBadGateway, msg)
+		return
+	}
+
+	trimmed := bytes.TrimSpace(ack.Data)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		writeJSONError(w, http.StatusBadGateway, "agent returned invalid nginx log summary payload")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(trimmed)
 }
 
 func (s *Server) resolveValidatedCertID(w http.ResponseWriter, ctx context.Context, raw *string) (*string, bool) {

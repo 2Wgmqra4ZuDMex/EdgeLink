@@ -2,12 +2,18 @@ package dnsmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
 
-const installTimeout = 3 * time.Minute
+const (
+	installTimeout     = 3 * time.Minute
+	unboundRootKeyPath = "/var/lib/unbound/root.key"
+	unboundHelperPath  = "/usr/libexec/unbound-helper"
+)
 
 func (m *UnboundHostManager) ensureInstalled(ctx context.Context) (bool, error) {
 	installCtx, cancel := context.WithTimeout(ctx, installTimeout)
@@ -52,8 +58,13 @@ func (m *UnboundHostManager) installUnboundPackage(ctx context.Context) error {
 		if out, uerr := m.runCmd(ctx, env, pkgBin, "update", "-qq"); uerr != nil {
 			return fmt.Errorf("apt-get update -qq failed: %w (%s)", uerr, strings.TrimSpace(out))
 		}
-		if out, ierr := m.runCmd(ctx, env, pkgBin, "install", "-y", "--no-install-recommends", "unbound"); ierr != nil {
-			return fmt.Errorf("apt-get install -y --no-install-recommends unbound failed: %w (%s)", ierr, strings.TrimSpace(out))
+		if out, ierr := m.runCmd(ctx, env, pkgBin, "install", "-y", "--no-install-recommends", "unbound", "dns-root-data"); ierr != nil {
+			return fmt.Errorf("apt-get install -y --no-install-recommends unbound dns-root-data failed: %w (%s)", ierr, strings.TrimSpace(out))
+		}
+		if _, statErr := m.statPath(unboundRootKeyPath); errors.Is(statErr, os.ErrNotExist) {
+			if info, hErr := m.statPath(unboundHelperPath); hErr == nil && !info.IsDir() {
+				_, _ = m.runCmd(ctx, nil, unboundHelperPath, "root_trust_anchor_update")
+			}
 		}
 		return nil
 	case "dnf", "yum":

@@ -1452,3 +1452,391 @@ func TestCompileNginx_AdaptsHTTP2DirectiveToNginxVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestNginxSecurityPolicyAndBoundedLogAnalyzer(t *testing.T) {
+	ctx := context.Background()
+	certID := "cert-sec"
+	machine := domain.Machine{
+		ID:               "m-sec",
+		Edge443Mode:      domain.Edge443ModeNginxStreamSNI,
+		CapabilitiesJSON: `{"nginx_version":"1.24.0"}`,
+	}
+
+	t.Run("Security nil produces byte-identical v0.3.0 output", func(t *testing.T) {
+		wantDecoy := strings.Join([]string{
+			"server {",
+			"    listen 443 ssl http2;",
+			"    server_name decoy.example.com;",
+			"",
+			"    ssl_certificate /etc/edgelink/certs/cert-sec/fullchain.pem;",
+			"    ssl_certificate_key /etc/edgelink/certs/cert-sec/privkey.pem;",
+			"    ssl_protocols TLSv1.2 TLSv1.3;",
+			"    ssl_session_cache shared:SSL:10m;",
+			"    ssl_session_timeout 1d;",
+			"",
+			"    location / {",
+			"        proxy_pass https://example.org;",
+			"        proxy_http_version 1.1;",
+			"        proxy_set_header Host $proxy_host;",
+			"        proxy_set_header X-Real-IP $remote_addr;",
+			"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+			"        proxy_ssl_server_name on;",
+			"    }",
+			"}",
+			"",
+			"server {",
+			"    listen 80;",
+			"    server_name decoy.example.com;",
+			"    return 301 https://$host$request_uri;",
+			"}",
+			"",
+		}, "\n")
+
+		desiredDecoy, err := CompileNginx(ctx, NginxCompileInput{
+			Machine: machine,
+			Configs: []domain.NginxConfig{
+				{
+					ID:               "cfg-decoy-nil",
+					MachineID:        "m-sec",
+					Kind:             domain.NginxKindHTTPSite,
+					Name:             "decoy-nil",
+					Domains:          []string{"decoy.example.com"},
+					ListenPorts:      []int{443},
+					CertificateID:    &certID,
+					TemplateID:       NginxTemplateHTTPDecoy,
+					TemplateVarsJSON: `{"upstream_url":"https://example.org","redirect_http":true}`,
+					Enabled:          true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CompileNginx(decoy nil): %v", err)
+		}
+		if got := desiredDecoy.Sites[0].Content; got != wantDecoy {
+			t.Fatalf("decoy Security==nil output changed:\n--- got ---\n%s\n--- want ---\n%s", got, wantDecoy)
+		}
+
+		desiredExplicitNull, err := CompileNginx(ctx, NginxCompileInput{
+			Machine: machine,
+			Configs: []domain.NginxConfig{
+				{
+					ID:               "cfg-decoy-nil",
+					MachineID:        "m-sec",
+					Kind:             domain.NginxKindHTTPSite,
+					Name:             "decoy-nil",
+					Domains:          []string{"decoy.example.com"},
+					ListenPorts:      []int{443},
+					CertificateID:    &certID,
+					TemplateID:       NginxTemplateHTTPDecoy,
+					TemplateVarsJSON: `{"upstream_url":"https://example.org","redirect_http":true,"security":null}`,
+					Enabled:          true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CompileNginx(decoy explicit null): %v", err)
+		}
+		if desiredExplicitNull.Sites[0].SHA256 != desiredDecoy.Sites[0].SHA256 {
+			t.Fatalf("explicit security:null sha256 = %s, want %s", desiredExplicitNull.Sites[0].SHA256, desiredDecoy.Sites[0].SHA256)
+		}
+
+		wantTransport := strings.Join([]string{
+			"server {",
+			"    listen 443 ssl http2;",
+			"    server_name proxy.example.com;",
+			"",
+			"    ssl_certificate /etc/edgelink/certs/cert-sec/fullchain.pem;",
+			"    ssl_certificate_key /etc/edgelink/certs/cert-sec/privkey.pem;",
+			"    ssl_protocols TLSv1.2 TLSv1.3;",
+			"    ssl_session_cache shared:SSL:10m;",
+			"    ssl_session_timeout 1d;",
+			"",
+			"    location /ws {",
+			"        proxy_redirect off;",
+			"        proxy_pass http://127.0.0.1:10443;",
+			"        proxy_http_version 1.1;",
+			"        proxy_set_header Upgrade $http_upgrade;",
+			"        proxy_set_header Connection \"upgrade\";",
+			"        proxy_set_header Host $host;",
+			"        proxy_set_header X-Real-IP $remote_addr;",
+			"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+			"        proxy_buffering off;",
+			"        proxy_read_timeout 3600s;",
+			"    }",
+			"    location / {",
+			"        proxy_pass https://example.org;",
+			"        proxy_http_version 1.1;",
+			"        proxy_set_header Host $proxy_host;",
+			"        proxy_set_header X-Real-IP $remote_addr;",
+			"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+			"        proxy_ssl_server_name on;",
+			"    }",
+			"}",
+			"",
+		}, "\n")
+
+		desiredTransport, err := CompileNginx(ctx, NginxCompileInput{
+			Machine: machine,
+			Configs: []domain.NginxConfig{
+				{
+					ID:               "cfg-proxy-nil",
+					MachineID:        "m-sec",
+					Kind:             domain.NginxKindHTTPSite,
+					Name:             "proxy-nil",
+					Domains:          []string{"proxy.example.com"},
+					ListenPorts:      []int{443},
+					CertificateID:    &certID,
+					TemplateID:       NginxTemplateHTTPProxyTransport,
+					TemplateVarsJSON: `{"upstream_url":"https://example.org","routes":[{"transport":"ws","path":"/ws","backend":"127.0.0.1:10443"}]}`,
+					Enabled:          true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CompileNginx(proxy_transport nil): %v", err)
+		}
+		if got := desiredTransport.Sites[0].Content; got != wantTransport {
+			t.Fatalf("proxy_transport Security==nil output changed:\n--- got ---\n%s\n--- want ---\n%s", got, wantTransport)
+		}
+	})
+
+	t.Run("full HTTPSecurityPolicy compilation on decoy and proxy_transport", func(t *testing.T) {
+		sec := &HTTPSecurityPolicy{
+			RateLimitRPS:        25,
+			RateLimitBurst:      40,
+			MaxConnsPerIP:       15,
+			BlockBadBots:        true,
+			BlockSensitivePaths: true,
+			IPWhitelist:         []string{"203.0.113.10", "10.0.0.5/24"},
+			IPBlacklist:         []string{"198.51.100.7", "192.0.2.0/24", "2001:db8::/32"},
+			AccessLogEnabled:    true,
+		}
+		decoyVars, _ := json.Marshal(HTTPDecoyVars{
+			UpstreamURL: "https://example.org",
+			Security:    sec,
+		})
+		proxyVars, _ := json.Marshal(HTTPProxyTransportVars{
+			UpstreamURL: "https://example.org",
+			Routes:      []HTTPTransportRoute{{Transport: "ws", Path: "/ws", Backend: "127.0.0.1:10443"}},
+			Security:    sec,
+		})
+
+		for _, tc := range []struct {
+			name     string
+			template string
+			varsJSON string
+			ports    []int
+		}{
+			{name: "http_decoy", template: NginxTemplateHTTPDecoy, varsJSON: string(decoyVars), ports: []int{443}},
+			{name: "http_proxy_transport", template: NginxTemplateHTTPProxyTransport, varsJSON: string(proxyVars), ports: []int{80, 443}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				desired, err := CompileNginx(ctx, NginxCompileInput{
+					Machine: machine,
+					Configs: []domain.NginxConfig{
+						{
+							ID:               "cfg-full-sec",
+							MachineID:        "m-sec",
+							Kind:             domain.NginxKindHTTPSite,
+							Name:             "Edge Secure Site",
+							Domains:          []string{"sec.example.com"},
+							ListenPorts:      tc.ports,
+							CertificateID:    &certID,
+							TemplateID:       tc.template,
+							TemplateVarsJSON: tc.varsJSON,
+							Enabled:          true,
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("CompileNginx(%s): %v", tc.name, err)
+				}
+				content := desired.Sites[0].Content
+				serverIdx := strings.Index(content, "server {")
+				if serverIdx <= 0 {
+					t.Fatalf("expected top-level zone directives before server { in:\n%s", content)
+				}
+				topLevel := content[:serverIdx]
+				if !strings.Contains(topLevel, "limit_req_zone $binary_remote_addr zone=edgelink_req_") || !strings.Contains(topLevel, "rate=25r/s;") {
+					t.Fatalf("missing top-level limit_req_zone in:\n%s", topLevel)
+				}
+				if !strings.Contains(topLevel, "limit_conn_zone $binary_remote_addr zone=edgelink_conn_") {
+					t.Fatalf("missing top-level limit_conn_zone in:\n%s", topLevel)
+				}
+
+				for _, want := range []string{
+					"    access_log /var/log/edgelink/nginx/edge-secure-site.access.log;",
+					"    allow 203.0.113.10;",
+					"    allow 10.0.0.0/24;",
+					"    deny 198.51.100.7;",
+					"    deny 192.0.2.0/24;",
+					"    deny 2001:db8::/32;",
+					"    deny all;",
+					"    limit_req_status 429;",
+					"    limit_req zone=edgelink_req_",
+					" burst=40 nodelay;",
+					"    limit_conn_status 429;",
+					"    limit_conn edgelink_conn_",
+					"    if ($http_user_agent ~*",
+					"        return 444;",
+					"    location ^~ /.env {",
+					"    location ^~ /.git {",
+					"    location ^~ /.htaccess {",
+					"    location ^~ /wp-login.php {",
+					"    location ^~ /wp-admin {",
+					"    location ^~ /xmlrpc.php {",
+					"    location ^~ /phpmyadmin {",
+				} {
+					if !strings.Contains(content, want) {
+						t.Fatalf("missing directive %q in:\n%s", want, content)
+					}
+				}
+				if strings.Contains(content, "curl") || strings.Contains(content, "wget") {
+					t.Fatalf("bad-bot filter must not block curl/wget:\n%s", content)
+				}
+				if strings.Contains(content, "[::]") {
+					t.Fatalf("IPv6 must remain disabled when enable_ipv6 is false:\n%s", content)
+				}
+				if strings.Contains(content, "default_server") {
+					t.Fatalf("port 80 must never emit default_server:\n%s", content)
+				}
+
+				denyIdx := strings.Index(content, "    deny 198.51.100.7;")
+				allowIdx := strings.Index(content, "    allow 203.0.113.10;")
+				denyAllIdx := strings.Index(content, "    deny all;")
+				if !(denyIdx >= 0 && denyIdx < allowIdx && allowIdx < denyAllIdx) {
+					t.Fatalf("expected deny -> allow -> deny all ordering in:\n%s", content)
+				}
+			})
+		}
+	})
+
+	t.Run("blacklist deny precedes overlapping whitelist CIDR allow before deny all", func(t *testing.T) {
+		secVars, _ := json.Marshal(HTTPDecoyVars{
+			UpstreamURL: "https://example.org",
+			Security: &HTTPSecurityPolicy{
+				IPWhitelist: []string{"10.0.0.0/8"},
+				IPBlacklist: []string{"10.0.0.5"},
+			},
+		})
+		desired, err := CompileNginx(ctx, NginxCompileInput{
+			Machine: machine,
+			Configs: []domain.NginxConfig{
+				{
+					ID: "cfg-overlap-acl", MachineID: "m-sec", Kind: domain.NginxKindHTTPSite, Name: "overlap-acl",
+					Domains: []string{"acl.example.com"}, ListenPorts: []int{80},
+					TemplateID: NginxTemplateHTTPDecoy, TemplateVarsJSON: string(secVars), Enabled: true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CompileNginx(overlap-acl): %v", err)
+		}
+		content := desired.Sites[0].Content
+		denyIdx := strings.Index(content, "    deny 10.0.0.5;")
+		allowIdx := strings.Index(content, "    allow 10.0.0.0/8;")
+		denyAllIdx := strings.Index(content, "    deny all;")
+		if !(denyIdx >= 0 && denyIdx < allowIdx && allowIdx < denyAllIdx) {
+			t.Fatalf("expected deny 10.0.0.5; before allow 10.0.0.0/8; before deny all; in:\n%s", content)
+		}
+	})
+
+	t.Run("colliding site names produce distinct zones and access logs", func(t *testing.T) {
+		secVars, _ := json.Marshal(HTTPDecoyVars{
+			UpstreamURL: "https://example.org",
+			Security: &HTTPSecurityPolicy{
+				RateLimitRPS:     10,
+				MaxConnsPerIP:    5,
+				AccessLogEnabled: true,
+			},
+		})
+		desired, err := CompileNginx(ctx, NginxCompileInput{
+			Machine: machine,
+			Configs: []domain.NginxConfig{
+				{
+					ID: "id-alpha-111", MachineID: "m-sec", Kind: domain.NginxKindHTTPSite, Name: "a.b",
+					Domains: []string{"a1.example.com"}, ListenPorts: []int{80},
+					TemplateID: NginxTemplateHTTPDecoy, TemplateVarsJSON: string(secVars), Enabled: true,
+				},
+				{
+					ID: "id-beta-222", MachineID: "m-sec", Kind: domain.NginxKindHTTPSite, Name: "a-b",
+					Domains: []string{"a2.example.com"}, ListenPorts: []int{80},
+					TemplateID: NginxTemplateHTTPDecoy, TemplateVarsJSON: string(secVars), Enabled: true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CompileNginx(collision): %v", err)
+		}
+		if len(desired.Sites) != 2 {
+			t.Fatalf("Sites count = %d, want 2", len(desired.Sites))
+		}
+		extractLine := func(content, prefix string) string {
+			for _, line := range strings.Split(content, "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+					return strings.TrimSpace(line)
+				}
+			}
+			return ""
+		}
+		req0 := extractLine(desired.Sites[0].Content, "limit_req_zone ")
+		req1 := extractLine(desired.Sites[1].Content, "limit_req_zone ")
+		if req0 == "" || req1 == "" || req0 == req1 {
+			t.Fatalf("expected distinct limit_req_zone lines, got %q and %q", req0, req1)
+		}
+		conn0 := extractLine(desired.Sites[0].Content, "limit_conn_zone ")
+		conn1 := extractLine(desired.Sites[1].Content, "limit_conn_zone ")
+		if conn0 == "" || conn1 == "" || conn0 == conn1 {
+			t.Fatalf("expected distinct limit_conn_zone lines, got %q and %q", conn0, conn1)
+		}
+		log0 := extractLine(desired.Sites[0].Content, "access_log ")
+		log1 := extractLine(desired.Sites[1].Content, "access_log ")
+		if log0 == "" || log1 == "" || log0 == log1 {
+			t.Fatalf("expected distinct access_log lines, got %q and %q", log0, log1)
+		}
+	})
+
+	t.Run("rejects invalid CIDRs, directive injection, and out-of-range numbers", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			sec  HTTPSecurityPolicy
+		}{
+			{name: "negative rps", sec: HTTPSecurityPolicy{RateLimitRPS: -1}},
+			{name: "excessive rps", sec: HTTPSecurityPolicy{RateLimitRPS: 10001}},
+			{name: "negative burst", sec: HTTPSecurityPolicy{RateLimitBurst: -1}},
+			{name: "excessive burst", sec: HTTPSecurityPolicy{RateLimitBurst: 50001}},
+			{name: "negative max conns", sec: HTTPSecurityPolicy{MaxConnsPerIP: -1}},
+			{name: "excessive max conns", sec: HTTPSecurityPolicy{MaxConnsPerIP: 10001}},
+			{name: "empty blacklist entry", sec: HTTPSecurityPolicy{IPBlacklist: []string{""}}},
+			{name: "invalid CIDR", sec: HTTPSecurityPolicy{IPBlacklist: []string{"1.2.3.4/33"}}},
+			{name: "not an IP", sec: HTTPSecurityPolicy{IPWhitelist: []string{"not-an-ip"}}},
+			{name: "IPv6 zone ID", sec: HTTPSecurityPolicy{IPBlacklist: []string{"fe80::1%eth0"}}},
+			{name: "semicolon injection", sec: HTTPSecurityPolicy{IPBlacklist: []string{"1.2.3.4; include /etc/passwd"}}},
+			{name: "newline injection", sec: HTTPSecurityPolicy{IPWhitelist: []string{"1.2.3.4\nallow all;"}}},
+			{name: "brace injection", sec: HTTPSecurityPolicy{IPBlacklist: []string{"1.2.3.4{}"}}},
+			{name: "pre-trim whitespace", sec: HTTPSecurityPolicy{IPBlacklist: []string{" 1.2.3.4"}}},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				varsJSON, _ := json.Marshal(HTTPDecoyVars{
+					UpstreamURL: "https://example.org",
+					Security:    &tc.sec,
+				})
+				_, err := CompileNginx(ctx, NginxCompileInput{
+					Machine: machine,
+					Configs: []domain.NginxConfig{
+						{
+							ID: "cfg-bad-sec", MachineID: "m-sec", Kind: domain.NginxKindHTTPSite, Name: "bad-sec",
+							Domains: []string{"bad.example.com"}, ListenPorts: []int{80},
+							TemplateID: NginxTemplateHTTPDecoy, TemplateVarsJSON: string(varsJSON), Enabled: true,
+						},
+					},
+				})
+				if !errors.Is(err, domain.ErrInvalidInput) {
+					t.Fatalf("%s: got err=%v, want domain.ErrInvalidInput", tc.name, err)
+				}
+			})
+		}
+	})
+}

@@ -84,7 +84,7 @@ func newWizardTestEnv(t *testing.T, storeWrap func(domain.Store) domain.Store, i
 		certOpts = append(certOpts, cert.WithIssuer(issuer))
 	}
 	certSvc := cert.NewService(activeStore, masterKey, certOpts...)
-	certSvc.SetNotifier(hub.NotifyMachine)
+	certSvc.SetNotifier(hub.NotifyMachineStrict)
 
 	webFS, err := web.DistFS()
 	if err != nil {

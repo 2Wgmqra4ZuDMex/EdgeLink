@@ -956,3 +956,153 @@ func TestAPIInputValidationAndErrorSanitization(t *testing.T) {
 		t.Fatalf("user quota counters must stay 1200 after log prune, got %d", uAfter.TrafficUsedUp+uAfter.TrafficUsedDown)
 	}
 }
+
+func TestInboundRelayUsersValidationOnCreateAndUpdate(t *testing.T) {
+	srv, st, _, _ := newTestAPIServer(t, "/ops")
+	ap := srv.AdminPath()
+	tok, _ := bootstrapAndLogin(t, srv)
+	hdr := map[string]string{"Authorization": "Bearer " + tok}
+
+	m := &domain.Machine{Name: "relay-val-m", TokenHash: crypto.HashToken("relay-val-tok")}
+	if err := st.CreateMachine(context.Background(), m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	// 1. Invalid relay_users on create (even with enabled=false and acme_cert without cert) -> 400.
+	badCreates := []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "vless_empty_uuid_disabled",
+			body: map[string]any{
+				"machine_id":    m.ID,
+				"tag":           "bad-vless-empty-uuid",
+				"protocol":      "vless",
+				"listen_port":   10443,
+				"tls_mode":      "none",
+				"enabled":       false,
+				"settings_json": `{"relay_users":[{"name":"r1","uuid":"  "}]}`,
+			},
+		},
+		{
+			name: "trojan_empty_password_acme_no_cert",
+			body: map[string]any{
+				"machine_id":    m.ID,
+				"tag":           "bad-trojan-empty-pw",
+				"protocol":      "trojan",
+				"listen_port":   10444,
+				"tls_mode":      "acme_cert",
+				"settings_json": `{"relay_users":[{"name":"r1","password":""}]}`,
+			},
+		},
+		{
+			name: "hysteria2_missing_password",
+			body: map[string]any{
+				"machine_id":    m.ID,
+				"tag":           "bad-hy2-missing-pw",
+				"protocol":      "hysteria2",
+				"listen_port":   10445,
+				"tls_mode":      "acme_cert",
+				"settings_json": `{"relay_users":[{"name":"r1"}]}`,
+			},
+		},
+		{
+			name: "relay_users_not_array",
+			body: map[string]any{
+				"machine_id":    m.ID,
+				"tag":           "bad-non-array",
+				"protocol":      "vless",
+				"listen_port":   10446,
+				"tls_mode":      "none",
+				"settings_json": `{"relay_users":{"uuid":"11111111-1111-1111-1111-111111111111"}}`,
+			},
+		},
+		{
+			name: "unsupported_protocol_with_relay_users",
+			body: map[string]any{
+				"machine_id":    m.ID,
+				"tag":           "bad-ss-relay",
+				"protocol":      "shadowsocks",
+				"listen_port":   10447,
+				"tls_mode":      "none",
+				"settings_json": `{"relay_users":[{"name":"r1","password":"secret"}]}`,
+			},
+		},
+	}
+
+	for _, tc := range badCreates {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			rec := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", tc.body, hdr)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status = %d, want 400: %s", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 2. Valid create with valid relay_users succeeds (201).
+	validSettings := `{"relay_users":[{"name":"relay-1","uuid":"11111111-1111-1111-1111-111111111111"}]}`
+	okCreate := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", map[string]any{
+		"machine_id":    m.ID,
+		"tag":           "good-vless",
+		"protocol":      "vless",
+		"listen_port":   10448,
+		"tls_mode":      "none",
+		"settings_json": validSettings,
+	}, hdr)
+	if okCreate.Code != http.StatusCreated {
+		t.Fatalf("valid create status = %d, want 201: %s", okCreate.Code, okCreate.Body.String())
+	}
+	var created domain.Inbound
+	if err := json.Unmarshal(okCreate.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal created inbound: %v", err)
+	}
+
+	// 3. Invalid update (bad relay_users or incompatible protocol change) -> 400 and DB remains unchanged.
+	badUpdates := []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "empty_uuid",
+			body: map[string]any{
+				"settings_json": `{"relay_users":[{"name":"r1","uuid":""}]}`,
+			},
+		},
+		{
+			name: "non_object_item",
+			body: map[string]any{
+				"settings_json": `{"relay_users":["not-an-object"]}`,
+			},
+		},
+		{
+			name: "protocol_switch_to_trojan_with_uuid_only_relay_user",
+			body: map[string]any{
+				"protocol": "trojan",
+			},
+		},
+	}
+	for _, tc := range badUpdates {
+		t.Run("update_"+tc.name, func(t *testing.T) {
+			rec := doReq(t, srv, http.MethodPut, ap+"/api/inbounds/"+created.ID, tc.body, hdr)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status = %d, want 400: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			stored, err := st.GetInbound(context.Background(), created.ID)
+			if err != nil {
+				t.Fatalf("GetInbound: %v", err)
+			}
+			if stored.Protocol != domain.ProtocolVLESS || !strings.Contains(stored.SettingsJSON, "11111111-1111-1111-1111-111111111111") {
+				t.Fatalf("failed update mutated stored inbound: %+v", stored)
+			}
+		})
+	}
+
+	// 4. Valid update with valid relay_users succeeds (200).
+	okUpdate := doReq(t, srv, http.MethodPut, ap+"/api/inbounds/"+created.ID, map[string]any{
+		"settings_json": `{"relay_users":[{"name":"relay-2","uuid":"22222222-2222-2222-2222-222222222222"}]}`,
+	}, hdr)
+	if okUpdate.Code != http.StatusOK {
+		t.Fatalf("valid update status = %d, want 200: %s", okUpdate.Code, okUpdate.Body.String())
+	}
+}

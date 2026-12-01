@@ -710,3 +710,269 @@ func TestAPI_NginxConfigsUpdateTemplateVarsPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestAPI_NginxSecurityPolicyAndLogSummary(t *testing.T) {
+	srv, _, _, _ := newTestAPIServer(t, "/ops_sec")
+	token, _ := bootstrapAndLogin(t, srv)
+	authHdr := map[string]string{"Authorization": "Bearer " + token}
+
+	machRec := doReq(t, srv, http.MethodPost, "/ops_sec/api/machines", map[string]any{
+		"name":          "edge-sec-1",
+		"edge_443_mode": "nginx_stream_sni",
+	}, authHdr)
+	if machRec.Code != http.StatusCreated {
+		t.Fatalf("POST /machines = %d: %s", machRec.Code, machRec.Body.String())
+	}
+	var mach struct {
+		ID           string `json:"id"`
+		MachineToken string `json:"machine_token"`
+	}
+	_ = json.Unmarshal(machRec.Body.Bytes(), &mach)
+
+	// 1. Preview and create nginx config with HTTPSecurityPolicy; invalid CIDR rejected with 400.
+	badSecPreview := doReq(t, srv, http.MethodPost, "/ops_sec/api/nginx-configs/preview", map[string]any{
+		"machine_id":   mach.ID,
+		"kind":         "http_site",
+		"name":         "sec-bad",
+		"domains":      []string{"sec.example.com"},
+		"listen_ports": []int{80},
+		"template_id":  "http_decoy",
+		"template_vars": map[string]any{
+			"upstream_url": "https://example.org",
+			"security": map[string]any{
+				"ip_blacklist": []string{"1.2.3.4; include /etc/passwd"},
+			},
+		},
+	}, authHdr)
+	if badSecPreview.Code != http.StatusBadRequest {
+		t.Fatalf("preview bad security = %d, want 400: %s", badSecPreview.Code, badSecPreview.Body.String())
+	}
+
+	goodSecCreate := doReq(t, srv, http.MethodPost, "/ops_sec/api/nginx-configs", map[string]any{
+		"machine_id":   mach.ID,
+		"kind":         "http_site",
+		"name":         "sec-good",
+		"domains":      []string{"sec.example.com"},
+		"listen_ports": []int{80},
+		"template_id":  "http_decoy",
+		"template_vars": map[string]any{
+			"upstream_url": "https://example.org",
+			"security": map[string]any{
+				"rate_limit_rps":        20,
+				"rate_limit_burst":      40,
+				"max_conns_per_ip":      10,
+				"block_bad_bots":        true,
+				"block_sensitive_paths": true,
+				"ip_blacklist":          []string{"198.51.100.2"},
+				"access_log_enabled":    true,
+			},
+		},
+	}, authHdr)
+	if goodSecCreate.Code != http.StatusCreated {
+		t.Fatalf("create good security = %d, want 201: %s", goodSecCreate.Code, goodSecCreate.Body.String())
+	}
+
+	// 2. Auth, stealth, method, query param validation, missing/offline machine checks.
+	if rec := doReq(t, srv, http.MethodGet, "/api/machines/"+mach.ID+"/nginx/logs/summary", nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("stealth summary = %d, want 404", rec.Code)
+	}
+	if rec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary", nil, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth summary = %d, want 401", rec.Code)
+	}
+	if rec := doReq(t, srv, http.MethodPost, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary", nil, authHdr); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST summary = %d, want 405", rec.Code)
+	}
+	for _, q := range []string{
+		"window_minutes=0",
+		"window_minutes=-5",
+		"window_minutes=43201",
+		"window_minutes=abc",
+		"max_lines=0",
+		"max_lines=-1",
+		"max_lines=abc",
+	} {
+		if rec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary?"+q, nil, authHdr); rec.Code != http.StatusBadRequest {
+			t.Fatalf("summary?%s = %d, want 400: %s", q, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/missing-machine/nginx/logs/summary", nil, authHdr); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing machine summary = %d, want 404", rec.Code)
+	}
+	if rec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary", nil, authHdr); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("offline machine summary = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Connect mock WS agent and verify GET /nginx/logs/summary + POST /control nginx_log_summary + 502 + 504.
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/agent/ws"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("WS Dial: %v", err)
+	}
+	defer ws.Close()
+
+	helloEnv, _ := protocol.NewEnvelope(protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   mach.MachineToken,
+		AgentVersion:   "0.4.0",
+		AppliedVersion: 1,
+	})
+	helloBytes, _ := protocol.EncodeEnvelope(helloEnv)
+	if err := ws.WriteMessage(websocket.TextMessage, helloBytes); err != nil {
+		t.Fatalf("WriteMessage auth.hello: %v", err)
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := ws.ReadMessage(); err != nil {
+		t.Fatalf("ReadMessage auth.welcome: %v", err)
+	}
+
+	type receivedCtrl struct {
+		act protocol.ControlActionPayload
+		err error
+	}
+	handleNextAction := func(respond func(act protocol.ControlActionPayload) protocol.ControlAckPayload) <-chan receivedCtrl {
+		ch := make(chan receivedCtrl, 1)
+		go func() {
+			_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+			for {
+				_, raw, err := ws.ReadMessage()
+				if err != nil {
+					ch <- receivedCtrl{err: err}
+					return
+				}
+				env, err := protocol.DecodeEnvelope(raw)
+				if err != nil {
+					ch <- receivedCtrl{err: err}
+					return
+				}
+				if env.Type != protocol.TypeControlAction {
+					continue
+				}
+				act, err := protocol.DecodePayload[protocol.ControlActionPayload](env)
+				if err != nil {
+					ch <- receivedCtrl{err: err}
+					return
+				}
+				ack := respond(act)
+				ackEnv, _ := protocol.NewEnvelope(protocol.TypeControlAck, mach.ID, ack)
+				ackBytes, _ := protocol.EncodeEnvelope(ackEnv)
+				if werr := ws.WriteMessage(websocket.TextMessage, ackBytes); werr != nil {
+					ch <- receivedCtrl{err: werr}
+					return
+				}
+				ch <- receivedCtrl{act: act}
+				return
+			}
+		}()
+		return ch
+	}
+
+	sampleSummary := map[string]any{
+		"window_minutes":    30,
+		"total_requests":    42,
+		"blocked_count":     7,
+		"status_counts":     map[string]int{"2xx": 35, "4xx": 7},
+		"top_ips":           []map[string]any{{"value": "198.51.100.2", "count": 7, "blocked_count": 7}},
+		"top_paths":         []map[string]any{{"value": "/.env", "count": 7, "blocked_count": 7}},
+		"top_user_agents":   []any{},
+		"recent_suspicious": []any{},
+		"files_scanned":     []string{"/var/log/edgelink/nginx/sec-good.access.log"},
+	}
+	sampleBytes, _ := json.Marshal(sampleSummary)
+
+	// 3a. GET /nginx/logs/summary with max_lines=20000 (must cap to 10000) returns ack.Data directly.
+	ch := handleNextAction(func(act protocol.ControlActionPayload) protocol.ControlAckPayload {
+		return protocol.ControlAckPayload{
+			RequestID: act.RequestID,
+			Action:    act.Action,
+			Success:   true,
+			Message:   "ok",
+			Data:      sampleBytes,
+		}
+	})
+	rec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary?window_minutes=30&max_lines=20000", nil, authHdr)
+	res := <-ch
+	if res.err != nil {
+		t.Fatalf("mock WS agent error: %v", res.err)
+	}
+	if res.act.Action != "nginx_log_summary" || res.act.Params["window_minutes"] != "30" || res.act.Params["max_lines"] != "10000" {
+		t.Fatalf("unexpected forwarded control action: %+v", res.act)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /nginx/logs/summary = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var gotSummary map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotSummary); err != nil {
+		t.Fatalf("unmarshal summary response: %v", err)
+	}
+	if gotSummary["total_requests"] != float64(42) || gotSummary["blocked_count"] != float64(7) {
+		t.Fatalf("unexpected summary body: %s", rec.Body.String())
+	}
+
+	// 3b. POST /machines/{id}/control with action: "nginx_log_summary" is allowlisted -> 200 ControlAckPayload.
+	chCtrl := handleNextAction(func(act protocol.ControlActionPayload) protocol.ControlAckPayload {
+		return protocol.ControlAckPayload{
+			RequestID: act.RequestID,
+			Action:    act.Action,
+			Success:   true,
+			Message:   "ok",
+			Data:      sampleBytes,
+		}
+	})
+	ctrlRec := doReq(t, srv, http.MethodPost, "/ops_sec/api/machines/"+mach.ID+"/control", map[string]any{
+		"action": "nginx_log_summary",
+		"params": map[string]string{"window_minutes": "60", "max_lines": "5000"},
+	}, authHdr)
+	if res := <-chCtrl; res.err != nil {
+		t.Fatalf("mock WS control error: %v", res.err)
+	}
+	if ctrlRec.Code != http.StatusOK {
+		t.Fatalf("POST /control nginx_log_summary = %d, want 200: %s", ctrlRec.Code, ctrlRec.Body.String())
+	}
+
+	// 3c. Negative ack -> 502 Bad Gateway.
+	chBad := handleNextAction(func(act protocol.ControlActionPayload) protocol.ControlAckPayload {
+		return protocol.ControlAckPayload{
+			RequestID: act.RequestID,
+			Action:    act.Action,
+			Success:   false,
+			Message:   "invalid log_dir: traversal not allowed",
+		}
+	})
+	badAckRec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary", nil, authHdr)
+	if res := <-chBad; res.err != nil {
+		t.Fatalf("mock WS error: %v", res.err)
+	}
+	if badAckRec.Code != http.StatusBadGateway {
+		t.Fatalf("negative ack summary = %d, want 502: %s", badAckRec.Code, badAckRec.Body.String())
+	}
+
+	// 3c-2. Non-object JSON ack.Data (e.g. null or array) -> 502 Bad Gateway.
+	for _, rawNonObj := range []string{`null`, `[]`} {
+		chNonObj := handleNextAction(func(act protocol.ControlActionPayload) protocol.ControlAckPayload {
+			return protocol.ControlAckPayload{
+				RequestID: act.RequestID,
+				Action:    act.Action,
+				Success:   true,
+				Message:   "ok",
+				Data:      json.RawMessage(rawNonObj),
+			}
+		})
+		nonObjRec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary", nil, authHdr)
+		if res := <-chNonObj; res.err != nil {
+			t.Fatalf("mock WS error (%s): %v", rawNonObj, res.err)
+		}
+		if nonObjRec.Code != http.StatusBadGateway {
+			t.Fatalf("non-object ack.Data (%s) = %d, want 502: %s", rawNonObj, nonObjRec.Code, nonObjRec.Body.String())
+		}
+	}
+
+	// 3d. Timeout -> 504 Gateway Timeout.
+	origTimeout := controlActionTimeout
+	controlActionTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { controlActionTimeout = origTimeout })
+	timeoutRec := doReq(t, srv, http.MethodGet, "/ops_sec/api/machines/"+mach.ID+"/nginx/logs/summary", nil, authHdr)
+	if timeoutRec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("summary timeout = %d, want 504: %s", timeoutRec.Code, timeoutRec.Body.String())
+	}
+}

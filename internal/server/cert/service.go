@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -20,6 +21,7 @@ import (
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/pkg/protocol"
 	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/entitlement"
 )
 
 const (
@@ -45,6 +47,7 @@ type Service struct {
 
 	notifyMu      sync.RWMutex
 	notifyMachine func(ctx context.Context, machineID string) error
+	hookBus       *entitlement.HookBus
 }
 
 // ServiceOption configures optional dependencies on cert.Service.
@@ -75,7 +78,16 @@ func WithNotifier(fn func(ctx context.Context, machineID string) error) ServiceO
 	}
 }
 
-// NewService constructs a cert.Service wired with built-in DeployProviders.
+// WithHookBus attaches an async domain HookBus for certificate renewal and deployment events.
+func WithHookBus(bus *entitlement.HookBus) ServiceOption {
+	return func(s *Service) {
+		if bus != nil {
+			s.hookBus = bus
+		}
+	}
+}
+
+// NewService constructs a cert.Service wired with built-in and external DeployProviders.
 func NewService(store domain.Store, masterKey []byte, opts ...ServiceOption) *Service {
 	keyCopy := make([]byte, len(masterKey))
 	copy(keyCopy, masterKey)
@@ -100,6 +112,13 @@ func NewService(store domain.Store, masterKey []byte, opts ...ServiceOption) *Se
 	}
 	svc.registry = NewRegistry(
 		edgeDeployer,
+		&CloudflareSSLDeployer{},
+		&AliyunCDNDeployer{},
+		&AliyunSLBDeployer{},
+		&AliyunESADeployer{},
+		&TencentCDNDeployer{},
+		&TencentCLBDeployer{},
+		&SSHDeployer{},
 		&WebhookDeployer{},
 		&LocalFileDeployer{},
 	)
@@ -111,6 +130,28 @@ func (s *Service) SetNotifier(fn func(ctx context.Context, machineID string) err
 	s.notifyMu.Lock()
 	s.notifyMachine = fn
 	s.notifyMu.Unlock()
+}
+
+// SetHookBus binds the domain event HookBus after initialization.
+func (s *Service) SetHookBus(bus *entitlement.HookBus) {
+	s.notifyMu.Lock()
+	s.hookBus = bus
+	s.notifyMu.Unlock()
+}
+
+func (s *Service) publishEvent(eventType domain.EventType, payload map[string]any) {
+	s.notifyMu.RLock()
+	bus := s.hookBus
+	s.notifyMu.RUnlock()
+	if bus == nil {
+		return
+	}
+	bus.Publish(domain.Event{
+		ID:        uuid.NewString(),
+		Type:      eventType,
+		Timestamp: time.Now().UTC(),
+		Payload:   payload,
+	})
 }
 
 // Registry returns the DeployProvider registry.
@@ -448,6 +489,12 @@ func (s *Service) IssueOrRenew(ctx context.Context, certID string) (*domain.Cert
 	if err := s.store.UpdateCertificate(ctx, cert); err != nil {
 		return nil, err
 	}
+	s.publishEvent(domain.EventCertRenewed, map[string]any{
+		"certificate_id": cert.ID,
+		"domains":        cert.Domains,
+		"acme_provider":  cert.ACMEProvider,
+		"status":         cert.Status,
+	})
 	if err := s.DistributeCertificate(ctx, cert.ID); err != nil {
 		s.logger.Printf("cert: distribute after renew (%s) warning: %v", cert.ID, err)
 	}
@@ -458,6 +505,13 @@ func (s *Service) recordRenewFailure(ctx context.Context, cert *domain.Certifica
 	cert.Status = "error"
 	cert.LastRenewError = cause.Error()
 	_ = s.store.UpdateCertificate(ctx, cert)
+	s.publishEvent(domain.EventCertRenewFailed, map[string]any{
+		"certificate_id": cert.ID,
+		"domains":        cert.Domains,
+		"acme_provider":  cert.ACMEProvider,
+		"status":         cert.Status,
+		"error":          cause.Error(),
+	})
 	return cause
 }
 
@@ -486,6 +540,8 @@ func (s *Service) DistributeCertificate(ctx context.Context, certID string) erro
 	}
 
 	notifiedMachines := make(map[string]struct{})
+	offlineMachines := make(map[string]struct{})
+	notifyErrors := make(map[string]error)
 	var errs []error
 
 	machineIDs, err := s.store.ListMachinesUsingCertificate(ctx, certID)
@@ -495,10 +551,17 @@ func (s *Service) DistributeCertificate(ctx context.Context, certID string) erro
 	for _, mid := range machineIDs {
 		if _, err := s.store.BumpMachineDesiredVersion(ctx, mid); err != nil {
 			errs = append(errs, fmt.Errorf("machine %s bump: %w", mid, err))
+			notifyErrors[mid] = err
 			continue
 		}
 		if err := s.notify(ctx, mid); err != nil {
+			if errors.Is(err, domain.ErrMachineOffline) {
+				offlineMachines[mid] = struct{}{}
+				continue
+			}
 			errs = append(errs, fmt.Errorf("machine %s notify: %w", mid, err))
+			notifyErrors[mid] = err
+			continue
 		}
 		notifiedMachines[mid] = struct{}{}
 	}
@@ -509,20 +572,46 @@ func (s *Service) DistributeCertificate(ctx context.Context, certID string) erro
 	}
 	for _, dep := range deps {
 		if dep.DeployerType == "edge_machine" && dep.TargetMachineID != nil {
-			if _, already := notifiedMachines[*dep.TargetMachineID]; already {
+			mid := *dep.TargetMachineID
+			if _, already := notifiedMachines[mid]; already {
 				dep.Status = "deployed"
 				dep.LastError = ""
 				dep.LastDeployedVersion++
 				_ = s.store.UpdateCertDeployment(ctx, &dep)
 				continue
 			}
+			if _, isOffline := offlineMachines[mid]; isOffline {
+				dep.Status = "pending"
+				dep.LastError = domain.ErrMachineOffline.Error()
+				_ = s.store.UpdateCertDeployment(ctx, &dep)
+				continue
+			}
+			if nerr, failed := notifyErrors[mid]; failed {
+				dep.Status = "error"
+				dep.LastError = nerr.Error()
+				_ = s.store.UpdateCertDeployment(ctx, &dep)
+				continue
+			}
 		}
 		if _, err := s.triggerDeploymentWithCert(ctx, &dep, cert); err != nil {
+			if dep.DeployerType == "edge_machine" && errors.Is(err, domain.ErrMachineOffline) {
+				continue
+			}
 			errs = append(errs, fmt.Errorf("deployment %s (%s): %w", dep.ID, dep.DeployerType, err))
 		}
 	}
 
 	if len(errs) > 0 {
+		errMsgs := make([]string, 0, len(errs))
+		for _, e := range errs {
+			errMsgs = append(errMsgs, e.Error())
+		}
+		s.publishEvent(domain.EventCertRenewFailed, map[string]any{
+			"certificate_id": cert.ID,
+			"domains":        cert.Domains,
+			"error":          strings.Join(errMsgs, "; "),
+			"errors":         errMsgs,
+		})
 		return fmt.Errorf("cert distribute errors: %v", errs)
 	}
 	return nil
@@ -538,7 +627,17 @@ func (s *Service) TriggerDeployment(ctx context.Context, deploymentID string) (*
 	if err != nil {
 		return nil, err
 	}
-	return s.triggerDeploymentWithCert(ctx, dep, cert)
+	res, err := s.triggerDeploymentWithCert(ctx, dep, cert)
+	if err != nil {
+		s.publishEvent(domain.EventCertRenewFailed, map[string]any{
+			"certificate_id": cert.ID,
+			"domains":        cert.Domains,
+			"deployment_id":  dep.ID,
+			"deployer_type":  dep.DeployerType,
+			"error":          err.Error(),
+		})
+	}
+	return res, err
 }
 
 func (s *Service) triggerDeploymentWithCert(ctx context.Context, dep *domain.CertDeployment, cert *domain.Certificate) (*domain.CertDeployment, error) {
@@ -568,7 +667,16 @@ func (s *Service) triggerDeploymentWithCert(ctx context.Context, dep *domain.Cer
 
 	cfgMap := map[string]any{}
 	if strings.TrimSpace(dep.ConfigJSON) != "" {
-		_ = json.Unmarshal([]byte(dep.ConfigJSON), &cfgMap)
+		if err := json.Unmarshal([]byte(dep.ConfigJSON), &cfgMap); err != nil {
+			err = fmt.Errorf("%w: invalid config_json: %v", domain.ErrInvalidInput, err)
+			dep.Status = "error"
+			dep.LastError = err.Error()
+			_ = s.store.UpdateCertDeployment(ctx, dep)
+			return dep, err
+		}
+		if cfgMap == nil {
+			cfgMap = map[string]any{}
+		}
 	}
 	if dep.TargetMachineID != nil && *dep.TargetMachineID != "" {
 		cfgMap["target_machine_id"] = *dep.TargetMachineID
@@ -579,14 +687,25 @@ func (s *Service) triggerDeploymentWithCert(ctx context.Context, dep *domain.Cer
 	if dep.TargetPathKey != "" {
 		cfgMap["target_path_key"] = dep.TargetPathKey
 	}
-	if dep.AccessID != nil && *dep.AccessID != "" {
-		if cred, err := s.store.GetAccessCredential(ctx, *dep.AccessID); err == nil {
-			if sec, err := s.decryptSecretMap(cred.SecretEnc); err == nil {
-				for k, v := range sec {
-					if _, exists := cfgMap[k]; !exists {
-						cfgMap[k] = v
-					}
-				}
+	if dep.AccessID != nil && strings.TrimSpace(*dep.AccessID) != "" {
+		cred, err := s.store.GetAccessCredential(ctx, strings.TrimSpace(*dep.AccessID))
+		if err != nil {
+			err = fmt.Errorf("load deployment credential: %w", err)
+			dep.Status = "error"
+			dep.LastError = err.Error()
+			_ = s.store.UpdateCertDeployment(ctx, dep)
+			return dep, err
+		}
+		sec, err := s.decryptSecretMap(cred.SecretEnc)
+		if err != nil {
+			dep.Status = "error"
+			dep.LastError = err.Error()
+			_ = s.store.UpdateCertDeployment(ctx, dep)
+			return dep, err
+		}
+		for k, v := range sec {
+			if existing, exists := cfgMap[k]; !exists || isBlankMapValue(existing) {
+				cfgMap[k] = v
 			}
 		}
 	}
@@ -610,7 +729,11 @@ func (s *Service) triggerDeploymentWithCert(ctx context.Context, dep *domain.Cer
 	}
 
 	if err := provider.Deploy(ctx, []byte(cert.CertPEM), keyPEM, meta); err != nil {
-		dep.Status = "error"
+		if dep.DeployerType == "edge_machine" && errors.Is(err, domain.ErrMachineOffline) {
+			dep.Status = "pending"
+		} else {
+			dep.Status = "error"
+		}
 		dep.LastError = err.Error()
 		_ = s.store.UpdateCertDeployment(ctx, dep)
 		return dep, err
@@ -660,6 +783,9 @@ func (s *Service) CreateDeployment(ctx context.Context, dep *domain.CertDeployme
 		if err := json.Unmarshal([]byte(dep.ConfigJSON), &cfgMap); err != nil {
 			return fmt.Errorf("%w: invalid config_json: %v", domain.ErrInvalidInput, err)
 		}
+		if cfgMap == nil {
+			return fmt.Errorf("%w: config_json must be a JSON object", domain.ErrInvalidInput)
+		}
 	}
 	if dep.TargetMachineID != nil && *dep.TargetMachineID != "" {
 		cfgMap["target_machine_id"] = *dep.TargetMachineID
@@ -670,14 +796,20 @@ func (s *Service) CreateDeployment(ctx context.Context, dep *domain.CertDeployme
 	if dep.TargetPathKey != "" {
 		cfgMap["target_path_key"] = dep.TargetPathKey
 	}
-	if dep.AccessID != nil && *dep.AccessID != "" {
-		if cred, err := s.store.GetAccessCredential(ctx, *dep.AccessID); err == nil {
-			if sec, err := s.decryptSecretMap(cred.SecretEnc); err == nil {
-				for k, v := range sec {
-					if _, exists := cfgMap[k]; !exists {
-						cfgMap[k] = v
-					}
-				}
+	if dep.AccessID != nil && strings.TrimSpace(*dep.AccessID) != "" {
+		aid := strings.TrimSpace(*dep.AccessID)
+		cred, err := s.store.GetAccessCredential(ctx, aid)
+		if err != nil {
+			return fmt.Errorf("%w: access_id not found", domain.ErrInvalidInput)
+		}
+		sec, err := s.decryptSecretMap(cred.SecretEnc)
+		if err != nil {
+			return err
+		}
+		dep.AccessID = &aid
+		for k, v := range sec {
+			if existing, exists := cfgMap[k]; !exists || isBlankMapValue(existing) {
+				cfgMap[k] = v
 			}
 		}
 	}
@@ -685,6 +817,14 @@ func (s *Service) CreateDeployment(ctx context.Context, dep *domain.CertDeployme
 		return err
 	}
 	return s.store.CreateCertDeployment(ctx, dep)
+}
+
+func isBlankMapValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	s, ok := v.(string)
+	return ok && strings.TrimSpace(s) == ""
 }
 
 // BuildMachineCerts computes the minimal least-privilege certificate bundle for machineID.

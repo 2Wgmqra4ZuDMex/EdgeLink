@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -14,7 +15,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -34,13 +37,16 @@ import (
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/agent/ops"
 	"edgelink/internal/agent/tunnel"
+	"edgelink/internal/agent/updater"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/pkg/protocol"
+	"edgelink/internal/server/alert"
 	"edgelink/internal/server/api"
 	"edgelink/internal/server/cert"
 	"edgelink/internal/server/cluster"
 	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/entitlement"
 	"edgelink/internal/server/store/sqlite"
 	"edgelink/web"
 )
@@ -439,11 +445,19 @@ func (ms *mockStatsServer) close() {
 	_ = ms.pipe.Close()
 }
 
+type e2eEnvConfig struct {
+	enableAlerts       bool
+	offlineGracePeriod time.Duration
+	releaseConfig      api.ReleaseConfig
+}
+
 type e2eEnv struct {
 	t           *testing.T
 	adminPath   string
 	masterKey   []byte
 	store       *sqlite.Store
+	hookBus     *entitlement.HookBus
+	alertSvc    *alert.Service
 	certSvc     *cert.Service
 	compiler    *compiler.Compiler
 	hub         *cluster.Hub
@@ -457,6 +471,11 @@ type e2eEnv struct {
 }
 
 func newE2EEnv(t *testing.T) *e2eEnv {
+	t.Helper()
+	return newE2EEnvWithConfig(t, e2eEnvConfig{})
+}
+
+func newE2EEnvWithConfig(t *testing.T, cfg e2eEnvConfig) *e2eEnv {
 	t.Helper()
 
 	masterKey, err := crypto.DeriveKey("e2e-master-secret-for-edgelink-test")
@@ -474,33 +493,63 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 	defaultCert := filepath.Join(certDir, "default.crt")
 	defaultKey := filepath.Join(certDir, "default.key")
 
-	certSvc := cert.NewService(st, masterKey)
-	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
-	hub := cluster.NewHub(
-		st,
-		comp,
-		cluster.WithHeartbeatIntervalSec(1),
-		cluster.WithDefaultCertPaths(defaultCert, defaultKey),
-		cluster.WithCertBundleProvider(certSvc.BuildMachineCerts),
+	var (
+		hookBus  *entitlement.HookBus
+		alertSvc *alert.Service
+		certOpts []cert.ServiceOption
+		hubOpts  = []cluster.HubOption{
+			cluster.WithHeartbeatIntervalSec(1),
+			cluster.WithMasterKey(masterKey),
+			cluster.WithDefaultCertPaths(defaultCert, defaultKey),
+		}
 	)
-	certSvc.SetNotifier(hub.NotifyMachine)
+	if cfg.enableAlerts || cfg.offlineGracePeriod > 0 {
+		hookBus = entitlement.NewHookBus(256)
+		alertSvc = alert.NewService(st, masterKey, hookBus)
+		certOpts = append(certOpts, cert.WithHookBus(hookBus))
+		hubOpts = append(hubOpts, cluster.WithHookBus(hookBus))
+	}
+	if cfg.offlineGracePeriod > 0 {
+		hubOpts = append(hubOpts, cluster.WithOfflineGracePeriod(cfg.offlineGracePeriod))
+	}
+
+	certSvc := cert.NewService(st, masterKey, certOpts...)
+	hubOpts = append(hubOpts, cluster.WithCertBundleProvider(certSvc.BuildMachineCerts))
+	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
+	hub := cluster.NewHub(st, comp, hubOpts...)
+	certSvc.SetNotifier(hub.NotifyMachineStrict)
 
 	webFS, err := web.DistFS()
 	if err != nil {
 		_ = hub.Close()
+		if hookBus != nil {
+			hookBus.Close()
+		}
+		if alertSvc != nil {
+			_ = alertSvc.Close()
+		}
 		_ = st.Close()
 		t.Fatalf("web.DistFS: %v", err)
 	}
 
 	const adminPath = "/ops_e2e"
 	apiSrv, err := api.NewServer(st, hub, api.Config{
-		AdminPath:   adminPath,
-		MasterKey:   masterKey,
-		WebFS:       webFS,
-		CertService: certSvc,
+		AdminPath:     adminPath,
+		MasterKey:     masterKey,
+		WebFS:         webFS,
+		CertService:   certSvc,
+		AlertService:  alertSvc,
+		HookBus:       hookBus,
+		ReleaseConfig: cfg.releaseConfig,
 	})
 	if err != nil {
 		_ = hub.Close()
+		if hookBus != nil {
+			hookBus.Close()
+		}
+		if alertSvc != nil {
+			_ = alertSvc.Close()
+		}
 		_ = st.Close()
 		t.Fatalf("api.NewServer: %v", err)
 	}
@@ -516,12 +565,18 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 	statsSrv := newMockStatsServer()
 
 	// Strict server cleanup registered before any agent cleanup so LIFO closes
-	// agent + ProcessDriver BEFORE controlSrv/statsSrv/hub/store.
+	// agent + ProcessDriver BEFORE controlSrv/statsSrv/hub/hookBus/alertSvc/store.
 	t.Cleanup(func() {
 		_ = controlSrv.Close()
 		_ = controlPipe.Close()
 		statsSrv.close()
 		_ = hub.Close()
+		if hookBus != nil {
+			hookBus.Close()
+		}
+		if alertSvc != nil {
+			_ = alertSvc.Close()
+		}
 		if err := st.Close(); err != nil {
 			t.Errorf("store.Close: %v", err)
 		}
@@ -547,6 +602,8 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 		adminPath:   adminPath,
 		masterKey:   masterKey,
 		store:       st,
+		hookBus:     hookBus,
+		alertSvc:    alertSvc,
 		certSvc:     certSvc,
 		compiler:    comp,
 		hub:         hub,
@@ -569,11 +626,20 @@ type agentHandle struct {
 	nginxMain      string
 	nginxConfD     string
 	nginxLogPath   string
+	nginxLogDir    string
 	dnsManagedConf string
 	dnsMainConf    string
 	dnsLogPath     string
 	dnsApplyDone   *atomic.Int64
 	tunnelMgr      tunnel.Manager
+	stopOnce       sync.Once
+	stopFn         func()
+}
+
+func (a *agentHandle) stop() {
+	if a != nil && a.stopFn != nil {
+		a.stopOnce.Do(a.stopFn)
+	}
 }
 
 func (e *e2eEnv) startAgent(machineToken string) *agentHandle {
@@ -916,12 +982,19 @@ func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Con
 	}
 }
 
-func (e *e2eEnv) startAgentWithPhase24(
-	machineToken string,
-	allowOpsSSH bool,
-	ptyFactory ops.PTYFactory,
-	sshTCPDialer func(context.Context, string, string) (net.Conn, error),
-) *agentHandle {
+type agentStartOptions struct {
+	StateDir         string
+	WSNetDialContext func(context.Context, string, string) (net.Conn, error)
+	EnablePhase24    bool
+	AllowOpsSSH      bool
+	PTYFactory       ops.PTYFactory
+	SSHTCPDialer     func(context.Context, string, string) (net.Conn, error)
+	EnableNginx      bool
+	NginxLogDirs     []string
+	Updater          updater.Updater
+}
+
+func (e *e2eEnv) startAgentWithOptions(machineToken string, opts agentStartOptions) *agentHandle {
 	e.t.Helper()
 
 	exe, err := os.Executable()
@@ -929,7 +1002,13 @@ func (e *e2eEnv) startAgentWithPhase24(
 		e.t.Fatalf("os.Executable: %v", err)
 	}
 
-	dir := e.t.TempDir()
+	dir := strings.TrimSpace(opts.StateDir)
+	if dir == "" {
+		dir = spaceFreeTempDir(e.t)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		e.t.Fatalf("mkdir agent dir %s: %v", dir, err)
+	}
 	statePath := filepath.Join(dir, "state.json")
 	cfgPath := filepath.Join(dir, "sing-box.json")
 
@@ -945,24 +1024,15 @@ func (e *e2eEnv) startAgentWithPhase24(
 		ExtraEnv:         []string{"GO_WANT_HELPER_PROCESS=1"},
 	})
 
-	wsDialer := &websocket.Dialer{
-		NetDialContext: e.controlPipe.DialContext,
+	dialCtxFn := opts.WSNetDialContext
+	if dialCtxFn == nil {
+		dialCtxFn = e.controlPipe.DialContext
 	}
-	opsExec := ops.NewExecutor(ops.Config{
-		ServerURL:    e.baseURL,
-		MachineToken: machineToken,
-		AllowOpsSSH:  allowOpsSSH,
-		Dialer:       wsDialer,
-		TCPDialer:    sshTCPDialer,
-		PTYFactory:   ptyFactory,
-	})
-	tunMgr := tunnel.NewWSSYamuxManager(tunnel.Config{
-		PingInterval: 50 * time.Millisecond,
-		ReconnectMin: 50 * time.Millisecond,
-		ReconnectMax: 250 * time.Millisecond,
-	})
+	wsDialer := &websocket.Dialer{
+		NetDialContext: dialCtxFn,
+	}
 
-	cl, err := client.NewClient(client.Config{
+	clientCfg := client.Config{
 		ServerURL:         e.baseURL,
 		MachineToken:      machineToken,
 		StatePath:         statePath,
@@ -972,20 +1042,96 @@ func (e *e2eEnv) startAgentWithPhase24(
 		ReconnectMin:      50 * time.Millisecond,
 		ReconnectMax:      200 * time.Millisecond,
 		Dialer:            wsDialer,
-		Ops:               opsExec,
-		Tunnel:            tunMgr,
-	}, drv)
+		NginxLogDirs:      opts.NginxLogDirs,
+		Updater:           opts.Updater,
+	}
+
+	var (
+		opsExec      *ops.Executor
+		tunMgr       tunnel.Manager
+		managedDir   string
+		mainConf     string
+		confD        string
+		nginxLogPath string
+		nginxLogDir  string
+	)
+	if opts.EnableNginx {
+		nginxRoot := filepath.Join(dir, "nginx-host")
+		binDir := filepath.Join(nginxRoot, "bin")
+		confD = filepath.Join(nginxRoot, "conf.d")
+		managedDir = filepath.Join(nginxRoot, "managed")
+		mainConf = filepath.Join(nginxRoot, "nginx.conf")
+		if len(opts.NginxLogDirs) > 0 {
+			nginxLogDir = opts.NginxLogDirs[0]
+		} else {
+			nginxLogDir = filepath.Join(nginxRoot, "logs")
+			clientCfg.NginxLogDirs = []string{nginxLogDir}
+		}
+		for _, d := range []string{binDir, confD, managedDir, nginxLogDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				e.t.Fatalf("mkdir nginx dir %s: %v", d, err)
+			}
+		}
+		if _, err := os.Stat(mainConf); errors.Is(err, os.ErrNotExist) {
+			initialConf := fmt.Sprintf("events {\n    worker_connections 1024;\n}\nhttp {\n    include %s/*.conf;\n}\n", filepath.ToSlash(confD))
+			if err := os.WriteFile(mainConf, []byte(initialConf), 0o644); err != nil {
+				e.t.Fatalf("write nginx.conf: %v", err)
+			}
+		}
+		nginxBinName := "nginx"
+		if runtime.GOOS == "windows" {
+			nginxBinName = "nginx.exe"
+		}
+		nginxBinPath := filepath.Join(binDir, nginxBinName)
+		if _, err := os.Stat(nginxBinPath); errors.Is(err, os.ErrNotExist) {
+			linkOrCopyHelper(e.t, exe, nginxBinPath)
+		}
+		autoInstall := false
+		clientCfg.Nginx = nginx.NewHostManager(nginx.Config{
+			NginxBin:       nginxBinPath,
+			MainConfigPath: mainConf,
+			ConfDDir:       confD,
+			ManagedDir:     managedDir,
+			LogDir:         nginxLogDir,
+			AutoInstall:    &autoInstall,
+		})
+		nginxLogPath = filepath.Join(binDir, "nginx-calls.log")
+	}
+
+	if opts.EnablePhase24 {
+		opsExec = ops.NewExecutor(ops.Config{
+			ServerURL:    e.baseURL,
+			MachineToken: machineToken,
+			AllowOpsSSH:  opts.AllowOpsSSH,
+			Dialer:       wsDialer,
+			TCPDialer:    opts.SSHTCPDialer,
+			PTYFactory:   opts.PTYFactory,
+		})
+		tunMgr = tunnel.NewWSSYamuxManager(tunnel.Config{
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 250 * time.Millisecond,
+		})
+		clientCfg.Ops = opsExec
+		clientCfg.Tunnel = tunMgr
+	}
+
+	cl, err := client.NewClient(clientCfg, drv)
 	if err != nil {
-		_ = tunMgr.Close()
+		if tunMgr != nil {
+			_ = tunMgr.Close()
+		}
 		_ = drv.Stop(context.Background())
 		e.t.Fatalf("client.NewClient: %v", err)
 	}
-	opsExec.SetControlSender(func(payload protocol.OpsSessionClosePayload) error {
-		if !cl.SendOpsClose(payload) {
-			return errors.New("control ws unavailable")
-		}
-		return nil
-	})
+	if opsExec != nil {
+		opsExec.SetControlSender(func(payload protocol.OpsSessionClosePayload) error {
+			if !cl.SendOpsClose(payload) {
+				return errors.New("control ws unavailable")
+			}
+			return nil
+		})
+	}
 
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
@@ -993,29 +1139,51 @@ func (e *e2eEnv) startAgentWithPhase24(
 		runDone <- cl.Run(agentCtx)
 	}()
 
-	e.t.Cleanup(func() {
-		cancelAgent()
-		_ = cl.Close()
-		select {
-		case <-runDone:
-		case <-time.After(5 * time.Second):
-			e.t.Errorf("agent client Run did not exit in time")
-		}
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := drv.Stop(stopCtx); err != nil {
-			e.t.Errorf("ProcessDriver.Stop: %v", err)
-		}
-	})
-
-	return &agentHandle{
-		dir:       dir,
-		statePath: statePath,
-		cfgPath:   cfgPath,
-		driver:    drv,
-		client:    cl,
-		tunnelMgr: tunMgr,
+	handle := &agentHandle{
+		dir:          dir,
+		statePath:    statePath,
+		cfgPath:      cfgPath,
+		driver:       drv,
+		client:       cl,
+		nginxManaged: managedDir,
+		nginxMain:    mainConf,
+		nginxConfD:   confD,
+		nginxLogPath: nginxLogPath,
+		nginxLogDir:  nginxLogDir,
+		tunnelMgr:    tunMgr,
+		stopFn: func() {
+			cancelAgent()
+			_ = cl.Close()
+			select {
+			case <-runDone:
+			case <-time.After(5 * time.Second):
+				e.t.Errorf("agent client Run did not exit in time")
+			}
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := drv.Stop(stopCtx); err != nil {
+				e.t.Errorf("ProcessDriver.Stop: %v", err)
+			}
+		},
 	}
+
+	e.t.Cleanup(handle.stop)
+	return handle
+}
+
+func (e *e2eEnv) startAgentWithPhase24(
+	machineToken string,
+	allowOpsSSH bool,
+	ptyFactory ops.PTYFactory,
+	sshTCPDialer func(context.Context, string, string) (net.Conn, error),
+) *agentHandle {
+	e.t.Helper()
+	return e.startAgentWithOptions(machineToken, agentStartOptions{
+		EnablePhase24: true,
+		AllowOpsSSH:   allowOpsSSH,
+		PTYFactory:    ptyFactory,
+		SSHTCPDialer:  sshTCPDialer,
+	})
 }
 
 func (e *e2eEnv) doReq(method, path string, body any, auth bool) (int, http.Header, []byte) {
@@ -2717,4 +2885,884 @@ func TestE2E_Phase24_OpsAndPeerToPeerTunnel(t *testing.T) {
 	}, "target auto-reconnected after entry tunnel restart")
 
 	assertDirectTCPEcho("p2p-direct-after-entry-restart")
+}
+
+func compileE2EMockAgentBinary(t *testing.T) ([]byte, string) {
+	t.Helper()
+
+	buildDir := spaceFreeTempDir(t)
+	srcPath := filepath.Join(buildDir, "mock_agent.go")
+	exeSuffix := ""
+	if runtime.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	binPath := filepath.Join(buildDir, "edgelink-agent-mock"+exeSuffix)
+
+	src := `package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+func main() {
+	v := flag.Bool("version", false, "print version")
+	flag.Parse()
+	if *v {
+		fmt.Println("edgelink-agent v0.4.0-e2e")
+	}
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+		t.Fatalf("write mock agent src: %v", err)
+	}
+
+	cmd := exec.Command("go", "build", "-o", binPath, srcPath)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile mock agent binary: %v\n%s", err, string(out))
+	}
+
+	raw, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read mock agent binary: %v", err)
+	}
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+func TestE2E_Phase3_ChainsExternalCertsAlertsUpgradeAndNginxLogs(t *testing.T) {
+	env := newE2EEnvWithConfig(t, e2eEnvConfig{
+		enableAlerts:       true,
+		offlineGracePeriod: 200 * time.Millisecond,
+	})
+
+	// Bootstrap Admin + TOTP login.
+	var setupResp struct {
+		TOTPSecret string `json:"totp_secret"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/setup", map[string]any{
+		"username": "rootadmin",
+		"password": "SuperSecretPassword123!",
+	}, false, http.StatusOK, &setupResp)
+
+	totpCode, err := crypto.GenerateTOTPCode(setupResp.TOTPSecret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode: %v", err)
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/auth/login", map[string]any{
+		"username":  "rootadmin",
+		"password":  "SuperSecretPassword123!",
+		"totp_code": totpCode,
+	}, false, http.StatusOK, &loginResp)
+	env.bearerToken = loginResp.Token
+
+	// Compile mock new agent binary & seed HostUpdater TargetPath on temp disk.
+	newAgentBytes, newAgentSHA := compileE2EMockAgentBinary(t)
+	updaterDir := spaceFreeTempDir(t)
+	exeSuffix := ""
+	if runtime.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	targetAgentBin := filepath.Join(updaterDir, "edgelink-agent"+exeSuffix)
+	oldAgentBytes := []byte("edgelink-agent v0.3.1-seed\n")
+	if err := os.WriteFile(targetAgentBin, oldAgentBytes, 0o755); err != nil {
+		t.Fatalf("seed target agent binary: %v", err)
+	}
+
+	var restartCount atomic.Int32
+	var restartNano atomic.Int64
+	hostUpdater, err := updater.NewHostUpdater(updater.HostConfig{
+		TargetPath:            targetAgentBin,
+		AllowInsecureLoopback: true,
+		RestartDelay:          250 * time.Millisecond,
+		OnRestart: func() {
+			restartNano.Store(time.Now().UnixNano())
+			restartCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHostUpdater: %v", err)
+	}
+
+	// Create 3 machines: Entry (public + nginx + tunnel + updater), NAT Target, Landing (public).
+	type machineResp struct {
+		domain.Machine
+		Token string `json:"token"`
+	}
+	var entryMach, natMach, landMach machineResp
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines", map[string]any{
+		"name":          "p3-entry-us",
+		"region":        "US",
+		"public_ip":     "203.0.113.10",
+		"network_mode":  "public",
+		"edge_443_mode": "nginx_stream_sni",
+		"dns_mode":      "system",
+	}, true, http.StatusCreated, &entryMach)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines", map[string]any{
+		"name":         "p3-nat-cn",
+		"region":       "CN",
+		"public_ip":    "",
+		"network_mode": "nat_reverse",
+		"dns_mode":     "system",
+	}, true, http.StatusCreated, &natMach)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/machines", map[string]any{
+		"name":         "p3-landing-jp",
+		"region":       "JP",
+		"public_ip":    "198.51.100.20",
+		"network_mode": "public",
+		"dns_mode":     "system",
+	}, true, http.StatusCreated, &landMach)
+
+	entryDir := spaceFreeTempDir(t)
+	natDir := spaceFreeTempDir(t)
+	landDir := spaceFreeTempDir(t)
+	entryNginxLogDir := filepath.Join(entryDir, "nginx-logs")
+
+	var wsGated atomic.Bool
+	gatedDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if wsGated.Load() {
+			return nil, errors.New("center ws dialer gated (offline)")
+		}
+		return env.controlPipe.DialContext(ctx, network, addr)
+	}
+
+	entryOpts := agentStartOptions{
+		StateDir:         entryDir,
+		WSNetDialContext: gatedDial,
+		EnablePhase24:    true,
+		EnableNginx:      true,
+		NginxLogDirs:     []string{entryNginxLogDir},
+		Updater:          hostUpdater,
+	}
+	natOpts := agentStartOptions{
+		StateDir:         natDir,
+		WSNetDialContext: gatedDial,
+		EnablePhase24:    true,
+	}
+
+	entryAgent := env.startAgentWithOptions(entryMach.Token, entryOpts)
+	natAgent := env.startAgentWithOptions(natMach.Token, natOpts)
+	landAgent := env.startAgentWithOptions(landMach.Token, agentStartOptions{
+		StateDir: landDir,
+	})
+
+	waitMachinesOnline := func(ids ...string) {
+		t.Helper()
+		waitUntil(t, 20*time.Second, func() bool {
+			for _, id := range ids {
+				var m domain.Machine
+				st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+id, nil, true)
+				if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+					return false
+				}
+				if m.Status != domain.MachineStatusOnline {
+					return false
+				}
+			}
+			return true
+		}, "machines online")
+	}
+	waitMachinesOnline(entryMach.ID, natMach.ID, landMach.ID)
+
+	// ========================================================================
+	// 1. DesiredTunnel Restart Persistence (state.json 0600, Zero Manual Resync)
+	// ========================================================================
+	_, targetEchoPort := e2eStartEchoServer(t)
+	var natInb domain.Inbound
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
+		"machine_id":  natMach.ID,
+		"tag":         "nat-echo-in",
+		"protocol":    "vless",
+		"listen":      "127.0.0.1",
+		"listen_port": targetEchoPort,
+		"tls_mode":    "none",
+	}, true, http.StatusCreated, &natInb)
+
+	entryWSPort := e2eFreeLoopbackPort(t)
+	entryLocalPort := e2eFreeLoopbackPort(t)
+	var revTun domain.ReverseTunnel
+	env.doJSON(http.MethodPost, "/ops_e2e/api/reverse-tunnels", map[string]any{
+		"name":                  "p3-persist-wss",
+		"entry_machine_id":      entryMach.ID,
+		"target_machine_id":     natMach.ID,
+		"transport":             "wss_yamux",
+		"entry_listen_endpoint": fmt.Sprintf("wss://127.0.0.1:%d/tunnel/p3", entryWSPort),
+		"entry_local_port":      entryLocalPort,
+		"target_inbound_id":     natInb.ID,
+		"enabled":               true,
+	}, true, http.StatusCreated, &revTun)
+
+	waitUntil(t, 20*time.Second, func() bool {
+		eTel := entryAgent.tunnelMgr.Telemetry()
+		tTel := natAgent.tunnelMgr.Telemetry()
+		return len(eTel) == 1 && eTel[0].Status == "connected" &&
+			len(tTel) == 1 && tTel[0].Status == "connected"
+	}, "initial wss_yamux tunnel connected")
+
+	assertTunnelEcho := func(port int, msg string) {
+		t.Helper()
+		c, dErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+		if dErr != nil {
+			t.Fatalf("dial tunnel local 127.0.0.1:%d: %v", port, dErr)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, wErr := c.Write([]byte(msg)); wErr != nil {
+			t.Fatalf("write tunnel local: %v", wErr)
+		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		got, rErr := io.ReadAll(c)
+		if rErr != nil {
+			t.Fatalf("read tunnel local: %v", rErr)
+		}
+		if string(got) != msg {
+			t.Fatalf("tunnel echo mismatch: got %q, want %q", string(got), msg)
+		}
+	}
+	assertTunnelEcho(entryLocalPort, "phase3-tunnel-initial")
+
+	// Stop both Entry and NAT agents so zero Center interaction occurs on restart.
+	natAgent.stop()
+	entryAgent.stop()
+
+	for _, stPath := range []string{natAgent.statePath, entryAgent.statePath} {
+		stInfo, statErr := os.Stat(stPath)
+		if statErr != nil {
+			t.Fatalf("stat %s: %v", stPath, statErr)
+		}
+		if runtime.GOOS != "windows" && stInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %o, want 0600", stPath, stInfo.Mode().Perm())
+		}
+		ls, lErr := readLocalStateFile(stPath)
+		if lErr != nil {
+			t.Fatalf("readLocalStateFile(%s): %v", stPath, lErr)
+		}
+		if len(ls.Tunnels) != 1 || ls.Tunnels[0].ID != revTun.ID {
+			t.Fatalf("%s persisted tunnels = %+v, want [%s]", stPath, ls.Tunnels, revTun.ID)
+		}
+	}
+
+	// Gate Center WS dialer offline and restart both agents on the exact same StateDir.
+	wsGated.Store(true)
+	entryAgent = env.startAgentWithOptions(entryMach.Token, entryOpts)
+	natAgent = env.startAgentWithOptions(natMach.Token, natOpts)
+
+	waitUntil(t, 10*time.Second, func() bool {
+		eTel := entryAgent.tunnelMgr.Telemetry()
+		tTel := natAgent.tunnelMgr.Telemetry()
+		return len(eTel) == 1 && eTel[0].Status == "connected" &&
+			len(tTel) == 1 && tTel[0].Status == "connected"
+	}, "wss_yamux tunnel restored autonomously while Center WS dialer is offline")
+
+	assertTunnelEcho(entryLocalPort, "phase3-tunnel-restored-offline")
+
+	// Release WS gate so agents reconnect cleanly to Center.
+	wsGated.Store(false)
+	waitMachinesOnline(entryMach.ID, natMach.ID)
+
+	// ========================================================================
+	// 2. Dual-End Entry -> Landing Chain Provisioning (sniff, rule_set, relay_users)
+	// ========================================================================
+	var kpResp struct {
+		PrivateKey string `json:"private_key"`
+		PublicKey  string `json:"public_key"`
+		ShortID    string `json:"short_id"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds/reality-keypair", nil, true, http.StatusOK, &kpResp)
+
+	makeRealitySettings := func(sni string) string {
+		b, _ := json.Marshal(map[string]any{
+			"flow": "xtls-rprx-vision",
+			"reality": map[string]any{
+				"private_key": kpResp.PrivateKey,
+				"public_key":  kpResp.PublicKey,
+				"server_name": sni,
+				"handshake": map[string]any{
+					"server":      sni,
+					"server_port": 443,
+				},
+				"short_ids": []string{kpResp.ShortID},
+			},
+		})
+		return string(b)
+	}
+
+	var entryInb, landInb domain.Inbound
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
+		"machine_id":    entryMach.ID,
+		"tag":           "p3-entry-vless",
+		"protocol":      "vless",
+		"listen":        "0.0.0.0",
+		"listen_port":   443,
+		"tls_mode":      "reality",
+		"settings_json": makeRealitySettings("www.microsoft.com"),
+	}, true, http.StatusCreated, &entryInb)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/inbounds", map[string]any{
+		"machine_id":    landMach.ID,
+		"tag":           "p3-landing-vless",
+		"protocol":      "vless",
+		"listen":        "0.0.0.0",
+		"listen_port":   1443,
+		"tls_mode":      "reality",
+		"settings_json": makeRealitySettings("www.cloudflare.com"),
+	}, true, http.StatusCreated, &landInb)
+
+	var grp domain.UserGroup
+	env.doJSON(http.MethodPost, "/ops_e2e/api/groups", map[string]any{
+		"name":                        "P3-Chain-VIP",
+		"default_traffic_limit_bytes": 100000,
+	}, true, http.StatusCreated, &grp)
+
+	var chainUser struct {
+		ID   string `json:"id"`
+		UUID string `json:"uuid"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/users", map[string]any{
+		"username":            "p3-alice",
+		"group_id":            grp.ID,
+		"traffic_limit_bytes": 100000,
+	}, true, http.StatusCreated, &chainUser)
+
+	chainPayload := map[string]any{
+		"mode":               "edgelink_machine",
+		"entry_machine_id":   entryMach.ID,
+		"entry_inbound_id":   entryInb.ID,
+		"landing_machine_id": landMach.ID,
+		"landing_inbound_id": landInb.ID,
+		"route_mode":         "ai_split",
+		"rule_set":           []string{"geosite-openai", "geosite-anthropic"},
+		"node_name":          "P3-Relay-AI",
+		"rate":               1.5,
+		"group_ids":          []string{grp.ID},
+	}
+
+	var previewResp struct {
+		Valid              bool `json:"valid"`
+		SingboxDiffSummary struct {
+			EntrySingboxSHA256   string   `json:"entry_singbox_sha256"`
+			LandingSingboxSHA256 string   `json:"landing_singbox_sha256"`
+			RuleSets             []string `json:"rule_sets"`
+			RelayUserInjected    bool     `json:"relay_user_injected"`
+		} `json:"singbox_diff_summary"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/chains/preview", chainPayload, true, http.StatusOK, &previewResp)
+	if !previewResp.Valid || !previewResp.SingboxDiffSummary.RelayUserInjected ||
+		previewResp.SingboxDiffSummary.EntrySingboxSHA256 == "" ||
+		previewResp.SingboxDiffSummary.LandingSingboxSHA256 == "" {
+		t.Fatalf("unexpected chain preview response: %+v", previewResp)
+	}
+
+	// Verify preview performed zero DB mutations.
+	var chainsBefore []any
+	env.doJSON(http.MethodGet, "/ops_e2e/api/chains", nil, true, http.StatusOK, &chainsBefore)
+	if len(chainsBefore) != 0 {
+		t.Fatalf("expected 0 chains after dry-run preview, got %d", len(chainsBefore))
+	}
+
+	var provisionResp struct {
+		ChainID string `json:"chain_id"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/chains/provision", chainPayload, true, http.StatusCreated, &provisionResp)
+	if provisionResp.ChainID == "" {
+		t.Fatal("expected non-empty chain_id from /api/chains/provision")
+	}
+
+	waitMachineConverged := func(machID string, ah *agentHandle) {
+		t.Helper()
+		waitUntil(t, 20*time.Second, func() bool {
+			var m domain.Machine
+			st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/machines/"+machID, nil, true)
+			if st != http.StatusOK || json.Unmarshal(b, &m) != nil {
+				return false
+			}
+			if m.DesiredVersion <= 0 || m.AppliedVersion != m.DesiredVersion || m.LastError != "" {
+				return false
+			}
+			ls, lErr := readLocalStateFile(ah.statePath)
+			return lErr == nil && ls.AppliedVersion == m.DesiredVersion
+		}, "machine "+machID+" converged")
+	}
+	waitMachineConverged(entryMach.ID, entryAgent)
+	waitMachineConverged(landMach.ID, landAgent)
+
+	// Inspect compiled Entry sing-box.json on disk.
+	entryCfgBytes, err := os.ReadFile(entryAgent.cfgPath)
+	if err != nil {
+		t.Fatalf("read entry sing-box.json: %v", err)
+	}
+	var entryDoc map[string]any
+	if err := json.Unmarshal(entryCfgBytes, &entryDoc); err != nil {
+		t.Fatalf("unmarshal entry sing-box.json: %v", err)
+	}
+	httpClients, _ := entryDoc["http_clients"].([]any)
+	if len(httpClients) == 0 {
+		t.Fatalf("expected top-level http_clients in entry sing-box.json, got %v", entryDoc["http_clients"])
+	}
+	entryRoute, _ := entryDoc["route"].(map[string]any)
+	if entryRoute["default_http_client"] != "default" {
+		t.Fatalf("expected route.default_http_client == default, got %v", entryRoute["default_http_client"])
+	}
+	entryRules, _ := entryRoute["rules"].([]any)
+	if len(entryRules) < 2 {
+		t.Fatalf("expected >= 2 route rules on entry, got %d", len(entryRules))
+	}
+	rule0, _ := entryRules[0].(map[string]any)
+	if rule0["action"] != "sniff" {
+		t.Fatalf("expected route.rules[0] action=sniff, got %+v", rule0)
+	}
+	for i, rawR := range entryRules {
+		rMap, _ := rawR.(map[string]any)
+		outTag, _ := rMap["outbound"].(string)
+		if outTag != "" && outTag != "direct" {
+			if rMap["action"] == "resolve" {
+				t.Fatalf("route rule[%d] must not set action=resolve on non-direct outbound %q", i, outTag)
+			}
+			if ds, hasDS := rMap["domain_strategy"]; hasDS && ds != "" {
+				t.Fatalf("route rule[%d] must not set domain_strategy on non-direct outbound %q", i, outTag)
+			}
+		}
+	}
+	entryRuleSets, _ := entryRoute["rule_set"].([]any)
+	seenRuleSets := map[string]bool{}
+	for _, rawRS := range entryRuleSets {
+		rs, _ := rawRS.(map[string]any)
+		tag, _ := rs["tag"].(string)
+		if rs["type"] == "remote" && rs["format"] == "binary" {
+			seenRuleSets[tag] = true
+		}
+	}
+	if !seenRuleSets["geosite-openai"] || !seenRuleSets["geosite-anthropic"] {
+		t.Fatalf("expected geosite-openai and geosite-anthropic in entry route.rule_set, got %+v", entryRuleSets)
+	}
+	entryOutbounds, _ := entryDoc["outbounds"].([]any)
+	foundLandingRelay := false
+	for _, rawOut := range entryOutbounds {
+		om, _ := rawOut.(map[string]any)
+		if om["type"] == "vless" && om["server"] == "198.51.100.20" && om["server_port"] == float64(1443) {
+			foundLandingRelay = true
+			break
+		}
+	}
+	if !foundLandingRelay {
+		t.Fatalf("expected entry outbound targeting landing 198.51.100.20:1443, got %+v", entryOutbounds)
+	}
+
+	// Inspect compiled Landing sing-box.json on disk.
+	landCfgBytes, err := os.ReadFile(landAgent.cfgPath)
+	if err != nil {
+		t.Fatalf("read landing sing-box.json: %v", err)
+	}
+	var landDoc map[string]any
+	if err := json.Unmarshal(landCfgBytes, &landDoc); err != nil {
+		t.Fatalf("unmarshal landing sing-box.json: %v", err)
+	}
+	relayUserName := "relay-" + provisionResp.ChainID[:8]
+	if !assertSingboxConfigHasUser(landCfgBytes, relayUserName, true) {
+		t.Fatalf("expected landing inbound users[] to contain %q; cfg=%s", relayUserName, string(landCfgBytes))
+	}
+	landExp, _ := landDoc["experimental"].(map[string]any)
+	landV2, _ := landExp["v2ray_api"].(map[string]any)
+	landStats, _ := landV2["stats"].(map[string]any)
+	landStatsUsers, _ := landStats["users"].([]any)
+	for _, su := range landStatsUsers {
+		if s, _ := su.(string); strings.Contains(s, relayUserName) {
+			t.Fatalf("expected relay user %q excluded from v2ray_api.stats.users, got %v", relayUserName, landStatsUsers)
+		}
+	}
+
+	// ========================================================================
+	// 3. Concurrent Certificate Distribution (edge_machine + HMAC webhook)
+	// ========================================================================
+	const certHMACSecret = "e2e-cert-webhook-hmac-secret"
+	var (
+		certWHMu   sync.Mutex
+		certWHHits []struct {
+			sig    string
+			custom string
+			body   []byte
+		}
+	)
+	certWHSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		certWHMu.Lock()
+		certWHHits = append(certWHHits, struct {
+			sig    string
+			custom string
+			body   []byte
+		}{
+			sig:    r.Header.Get("X-EdgeLink-Signature"),
+			custom: r.Header.Get("X-EdgeLink-Test"),
+			body:   raw,
+		})
+		certWHMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer certWHSrv.Close()
+
+	var p3Cert struct {
+		ID string `json:"id"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates", map[string]any{
+		"domains":       []string{"p3-cert.example.com"},
+		"acme_provider": "self_signed",
+		"issue_now":     true,
+	}, true, http.StatusCreated, &p3Cert)
+
+	certPath := filepath.ToSlash(filepath.Join(entryAgent.dir, "certs", p3Cert.ID, "fullchain.pem"))
+	keyPath := filepath.ToSlash(filepath.Join(entryAgent.dir, "certs", p3Cert.ID, "privkey.pem"))
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates/"+p3Cert.ID+"/deployments", map[string]any{
+		"deployer_type":     "edge_machine",
+		"target_machine_id": entryMach.ID,
+		"target_path_cert":  certPath,
+		"target_path_key":   keyPath,
+	}, true, http.StatusCreated, nil)
+
+	whCertCfgJSON, _ := json.Marshal(map[string]any{
+		"url":         certWHSrv.URL,
+		"hmac_secret": certHMACSecret,
+		"headers": map[string]string{
+			"X-EdgeLink-Test": "p3-cert",
+		},
+	})
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates/"+p3Cert.ID+"/deployments", map[string]any{
+		"deployer_type": "webhook",
+		"config_json":   string(whCertCfgJSON),
+	}, true, http.StatusCreated, nil)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates/"+p3Cert.ID+"/distribute", nil, true, http.StatusOK, nil)
+
+	certWHMu.Lock()
+	if len(certWHHits) != 1 {
+		certWHMu.Unlock()
+		t.Fatalf("expected 1 cert webhook delivery, got %d", len(certWHHits))
+	}
+	hit := certWHHits[0]
+	certWHMu.Unlock()
+
+	mac := hmac.New(sha256.New, []byte(certHMACSecret))
+	_, _ = mac.Write(hit.body)
+	wantCertSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if hit.sig != wantCertSig {
+		t.Fatalf("cert webhook X-EdgeLink-Signature = %q, want %q", hit.sig, wantCertSig)
+	}
+	if hit.custom != "p3-cert" {
+		t.Fatalf("cert webhook custom header = %q, want p3-cert", hit.custom)
+	}
+	var certWHPayload struct {
+		CertificateID string `json:"certificate_id"`
+		CertPEM       string `json:"cert_pem"`
+		KeyPEM        string `json:"key_pem"`
+	}
+	if err := json.Unmarshal(hit.body, &certWHPayload); err != nil {
+		t.Fatalf("unmarshal cert webhook body: %v", err)
+	}
+	if certWHPayload.CertificateID != p3Cert.ID || !strings.Contains(certWHPayload.CertPEM, "BEGIN CERTIFICATE") || !strings.Contains(certWHPayload.KeyPEM, "PRIVATE KEY") {
+		t.Fatalf("unexpected cert webhook payload: %+v", certWHPayload)
+	}
+
+	waitMachineConverged(entryMach.ID, entryAgent)
+	diskCert, err := os.ReadFile(filepath.FromSlash(certPath))
+	if err != nil || !strings.Contains(string(diskCert), "BEGIN CERTIFICATE") {
+		t.Fatalf("expected fullchain.pem written to %s: err=%v", certPath, err)
+	}
+	diskKeyInfo, err := os.Stat(filepath.FromSlash(keyPath))
+	if err != nil {
+		t.Fatalf("stat privkey.pem: %v", err)
+	}
+	if runtime.GOOS != "windows" && diskKeyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("privkey.pem mode = %o, want 0600", diskKeyInfo.Mode().Perm())
+	}
+
+	var deployments []domain.CertDeployment
+	env.doJSON(http.MethodGet, "/ops_e2e/api/cert-deployments?certificate_id="+p3Cert.ID, nil, true, http.StatusOK, &deployments)
+	if len(deployments) != 2 {
+		t.Fatalf("expected 2 cert deployments, got %d", len(deployments))
+	}
+	for _, dep := range deployments {
+		if dep.Status != "deployed" {
+			t.Fatalf("expected deployment %s (%s) status=deployed, got %q (last_error=%q)", dep.ID, dep.DeployerType, dep.Status, dep.LastError)
+		}
+	}
+
+	// ========================================================================
+	// 4. Alerting Engine Live Events (EventNodeOffline + EventCertRenewFailed)
+	// ========================================================================
+	const alertHMACSecret = "e2e-alert-webhook-hmac-secret"
+	type receivedAlert struct {
+		sig     string
+		raw     []byte
+		payload alert.AlertPayload
+	}
+	var (
+		alertWHMu   sync.Mutex
+		alertWHHits []receivedAlert
+	)
+	alertWHSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var p alert.AlertPayload
+		_ = json.Unmarshal(raw, &p)
+		alertWHMu.Lock()
+		alertWHHits = append(alertWHHits, receivedAlert{
+			sig:     r.Header.Get("X-EdgeLink-Signature"),
+			raw:     raw,
+			payload: p,
+		})
+		alertWHMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer alertWHSrv.Close()
+
+	var alertChan alert.AlertChannelView
+	env.doJSON(http.MethodPost, "/ops_e2e/api/alerts/channels", map[string]any{
+		"name": "p3-webhook-alerts",
+		"type": "webhook",
+		"config": map[string]any{
+			"url":         alertWHSrv.URL,
+			"hmac_secret": alertHMACSecret,
+			"timeout_sec": 5,
+		},
+		"enabled": true,
+	}, true, http.StatusCreated, &alertChan)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/alerts/rules", map[string]any{
+		"name":        "p3-rule-node-offline",
+		"event_type":  domain.EventNodeOffline,
+		"threshold":   map[string]any{"cooldown_sec": 1},
+		"channel_ids": []string{alertChan.ID},
+		"enabled":     true,
+	}, true, http.StatusCreated, nil)
+
+	env.doJSON(http.MethodPost, "/ops_e2e/api/alerts/rules", map[string]any{
+		"name":        "p3-rule-cert-renew-failed",
+		"event_type":  domain.EventCertRenewFailed,
+		"threshold":   map[string]any{"cooldown_sec": 1},
+		"channel_ids": []string{alertChan.ID},
+		"enabled":     true,
+	}, true, http.StatusCreated, nil)
+
+	// Trigger EventNodeOffline by stopping natAgent and waiting past offlineGracePeriod (200ms).
+	natAgent.stop()
+
+	// Trigger EventCertRenewFailed by renewing a letsencrypt cert with nil access_id.
+	var failingCert struct {
+		ID string `json:"id"`
+	}
+	env.doJSON(http.MethodPost, "/ops_e2e/api/certificates", map[string]any{
+		"domains":       []string{"p3-fail-renew.example.com"},
+		"acme_provider": "letsencrypt",
+		"issue_now":     false,
+	}, true, http.StatusCreated, &failingCert)
+
+	renewFailStatus, _, renewFailBody := env.doReq(http.MethodPost, "/ops_e2e/api/certificates/"+failingCert.ID+"/renew", nil, true)
+	if renewFailStatus != http.StatusBadRequest {
+		t.Fatalf("expected 400 for letsencrypt renew without access_id, got %d (%s)", renewFailStatus, string(renewFailBody))
+	}
+
+	waitUntil(t, 10*time.Second, func() bool {
+		alertWHMu.Lock()
+		defer alertWHMu.Unlock()
+		var gotOffline, gotCertFail bool
+		for _, h := range alertWHHits {
+			if h.payload.EventType == string(domain.EventNodeOffline) && h.payload.MachineID == natMach.ID {
+				gotOffline = true
+			}
+			if h.payload.EventType == string(domain.EventCertRenewFailed) && h.payload.CertificateID == failingCert.ID {
+				gotCertFail = true
+			}
+		}
+		return gotOffline && gotCertFail
+	}, "alert webhook receives both node.offline and cert.renew_failed")
+
+	alertWHMu.Lock()
+	for _, h := range alertWHHits {
+		wantSig := "sha256=" + crypto.ComputeHMACSHA256Hex(alertHMACSecret, string(h.raw))
+		if h.sig != wantSig {
+			alertWHMu.Unlock()
+			t.Fatalf("alert webhook X-EdgeLink-Signature = %q, want %q", h.sig, wantSig)
+		}
+	}
+	alertWHMu.Unlock()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		var events []domain.AlertEvent
+		st, _, b := env.doReq(http.MethodGet, "/ops_e2e/api/alerts/events?limit=50", nil, true)
+		if st != http.StatusOK || json.Unmarshal(b, &events) != nil {
+			return false
+		}
+		var sentOffline, sentCertFail bool
+		for _, ev := range events {
+			if ev.EventType == domain.EventNodeOffline && ev.MachineID != nil && *ev.MachineID == natMach.ID && ev.DeliveryStatus == "sent" {
+				sentOffline = true
+			}
+			if ev.EventType == domain.EventCertRenewFailed && ev.CertificateID != nil && *ev.CertificateID == failingCert.ID && ev.DeliveryStatus == "sent" {
+				sentCertFail = true
+			}
+		}
+		return sentOffline && sentCertFail
+	}, "GET /api/alerts/events records both sent events")
+
+	// ========================================================================
+	// 5. Fail-Closed Agent Self-Update + Center Artifact Proxy
+	// ========================================================================
+	httpSrv := httptest.NewServer(env.apiServer)
+	defer httpSrv.Close()
+
+	artSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(newAgentBytes)
+	}))
+	defer artSrv.Close()
+
+	doLoopbackJSON := func(method, path string, body any, wantStatus int, out any) {
+		t.Helper()
+		rawBody, merr := json.Marshal(body)
+		if merr != nil {
+			t.Fatalf("marshal loopback body: %v", merr)
+		}
+		req, rerr := http.NewRequest(method, httpSrv.URL+path, bytes.NewReader(rawBody))
+		if rerr != nil {
+			t.Fatalf("NewRequest(%s %s): %v", method, path, rerr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+env.bearerToken)
+		resp, derr := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		if derr != nil {
+			t.Fatalf("HTTP %s %s: %v", method, path, derr)
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("loopback %s %s status = %d, want %d; body=%s", method, path, resp.StatusCode, wantStatus, string(respBytes))
+		}
+		if out != nil {
+			if uerr := json.Unmarshal(respBytes, out); uerr != nil {
+				t.Fatalf("unmarshal loopback %s %s: %v", method, path, uerr)
+			}
+		}
+	}
+
+	// 5a. Bad SHA-256 via proxy_via_center: true -> rejected fail-closed without OnRestart or TargetPath mutation.
+	var badProxyAck protocol.ControlAckPayload
+	doLoopbackJSON(http.MethodPost, "/ops_e2e/api/machines/"+entryMach.ID+"/upgrade", map[string]any{
+		"target_version":   "v0.4.0-bad",
+		"download_url":     artSrv.URL + "/edgelink-agent",
+		"sha256":           strings.Repeat("0", 64),
+		"proxy_via_center": true,
+	}, http.StatusOK, &badProxyAck)
+	if badProxyAck.Success {
+		t.Fatalf("expected proxy upgrade with bad sha256 to fail, got %+v", badProxyAck)
+	}
+
+	// 5b. Bad SHA-256 directly to HostUpdater via control action -> rejected fail-closed without OnRestart or .bak.
+	var badDirectAck protocol.ControlAckPayload
+	doLoopbackJSON(http.MethodPost, "/ops_e2e/api/machines/"+entryMach.ID+"/control", map[string]any{
+		"action": "upgrade_agent",
+		"params": map[string]string{
+			"target_version": "v0.4.0-bad-direct",
+			"download_url":   artSrv.URL + "/edgelink-agent",
+			"sha256":         strings.Repeat("a", 64),
+		},
+	}, http.StatusOK, &badDirectAck)
+	if badDirectAck.Success || !strings.Contains(strings.ToLower(badDirectAck.Message), "sha256") {
+		t.Fatalf("expected direct upgrade_agent sha256 mismatch error, got %+v", badDirectAck)
+	}
+	if restartCount.Load() != 0 {
+		t.Fatalf("OnRestart must not fire on failed upgrades, got count=%d", restartCount.Load())
+	}
+	curBinBytes, err := os.ReadFile(targetAgentBin)
+	if err != nil || !bytes.Equal(curBinBytes, oldAgentBytes) {
+		t.Fatalf("TargetPath must remain unchanged after failed upgrades (err=%v)", err)
+	}
+	if _, statErr := os.Stat(targetAgentBin + ".bak"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no .bak file after failed upgrades, got statErr=%v", statErr)
+	}
+
+	// 5c. Valid upgrade via Center artifact proxy -> HTTP 200 + ack.Success BEFORE OnRestart fires.
+	var goodAck protocol.ControlAckPayload
+	doLoopbackJSON(http.MethodPost, "/ops_e2e/api/machines/"+entryMach.ID+"/upgrade", map[string]any{
+		"target_version":   "v0.4.0",
+		"download_url":     artSrv.URL + "/edgelink-agent",
+		"sha256":           newAgentSHA,
+		"proxy_via_center": true,
+	}, http.StatusOK, &goodAck)
+	ackReturnedAt := time.Now().UnixNano()
+	if !goodAck.Success {
+		t.Fatalf("expected valid proxy upgrade ack.Success=true, got %+v", goodAck)
+	}
+	if got := restartCount.Load(); got != 0 {
+		t.Fatalf("expected OnRestart NOT fired before HTTP 200 control.ack returned, got count=%d", got)
+	}
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return restartCount.Load() == 1
+	}, "OnRestart invoked once after RestartDelay")
+	if restartNano.Load() < ackReturnedAt {
+		t.Fatalf("expected OnRestart (%d) after control.ack response (%d)", restartNano.Load(), ackReturnedAt)
+	}
+
+	upgradedBytes, err := os.ReadFile(targetAgentBin)
+	if err != nil || !bytes.Equal(upgradedBytes, newAgentBytes) {
+		t.Fatalf("expected TargetPath to contain new binary after upgrade (err=%v, len=%d)", err, len(upgradedBytes))
+	}
+	bakBytes, err := os.ReadFile(targetAgentBin + ".bak")
+	if err != nil || !bytes.Equal(bakBytes, oldAgentBytes) {
+		t.Fatalf("expected TargetPath.bak to contain old binary (err=%v, got=%q)", err, string(bakBytes))
+	}
+
+	// ========================================================================
+	// 6. Nginx Access Log Summary
+	// ========================================================================
+	nowTS := time.Now().UTC().Format("02/Jan/2006:15:04:05 -0700")
+	logLines := strings.Join([]string{
+		fmt.Sprintf(`198.51.100.5 - - [%s] "GET /index.html HTTP/1.1" 200 1024 "-" "Mozilla/5.0"`, nowTS),
+		fmt.Sprintf(`198.51.100.5 - - [%s] "GET /assets/app.js HTTP/1.1" 200 2048 "-" "Mozilla/5.0"`, nowTS),
+		fmt.Sprintf(`203.0.113.77 - - [%s] "GET /.env HTTP/1.1" 444 0 "-" "sqlmap/1.7"`, nowTS),
+		fmt.Sprintf(`203.0.113.77 - - [%s] "GET /wp-login.php HTTP/1.1" 444 0 "-" "sqlmap/1.7"`, nowTS),
+	}, "\n") + "\n"
+	accessLogPath := filepath.Join(entryAgent.nginxLogDir, "decoy.access.log")
+	if err := os.WriteFile(accessLogPath, []byte(logLines), 0o644); err != nil {
+		t.Fatalf("write nginx access log: %v", err)
+	}
+
+	var logSummary nginx.AccessLogSummary
+	env.doJSON(http.MethodGet, "/ops_e2e/api/machines/"+entryMach.ID+"/nginx/logs/summary?window_minutes=60&max_lines=5000", nil, true, http.StatusOK, &logSummary)
+	if logSummary.WindowMinutes != 60 || logSummary.TotalRequests != 4 || logSummary.BlockedCount != 2 || len(logSummary.FilesScanned) < 1 {
+		t.Fatalf("unexpected nginx AccessLogSummary: %+v", logSummary)
+	}
+	if logSummary.StatusCounts["2xx"] != 2 || logSummary.StatusCounts["4xx"] != 2 {
+		t.Fatalf("unexpected nginx StatusCounts: %+v", logSummary.StatusCounts)
+	}
+	if len(logSummary.RecentSuspicious) != 2 || logSummary.RecentSuspicious[0].Status != 444 || logSummary.RecentSuspicious[1].Status != 444 {
+		t.Fatalf("expected 2 recent 444 suspicious entries, got %+v", logSummary.RecentSuspicious)
+	}
+	foundBlockedIP := false
+	for _, entry := range logSummary.TopIPs {
+		if entry.Value == "203.0.113.77" && entry.Count == 2 && entry.BlockedCount == 2 {
+			foundBlockedIP = true
+		}
+	}
+	if !foundBlockedIP {
+		t.Fatalf("expected 203.0.113.77 (count=2, blocked=2) in TopIPs, got %+v", logSummary.TopIPs)
+	}
+	foundEnvPath := false
+	for _, entry := range logSummary.TopPaths {
+		if entry.Value == "/.env" && entry.Count == 1 {
+			foundEnvPath = true
+		}
+	}
+	if !foundEnvPath {
+		t.Fatalf("expected /.env in TopPaths, got %+v", logSummary.TopPaths)
+	}
 }

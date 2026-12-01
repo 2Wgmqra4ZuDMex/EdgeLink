@@ -679,3 +679,187 @@ func TestRoutingAndOpsAPI(t *testing.T) {
 		t.Fatalf("unexpected ops audit logs: %+v", audits)
 	}
 }
+
+func TestRoutingAPI_AdversarialDetourGroupAndStrategyGuards(t *testing.T) {
+	srv, _, _, _ := newTestAPIServer(t, "/el-adv-route")
+	token, _ := bootstrapAndLogin(t, srv)
+	authHdr := map[string]string{"Authorization": "Bearer " + token}
+
+	machRec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/machines", map[string]any{
+		"name":         "adv-edge",
+		"region":       "US",
+		"public_ip":    "198.51.100.10",
+		"network_mode": "public",
+	}, authHdr)
+	if machRec.Code != http.StatusCreated {
+		t.Fatalf("create machine = %d: %s", machRec.Code, machRec.Body.String())
+	}
+	var mach struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(machRec.Body.Bytes(), &mach)
+
+	// Base valid proxy outbound.
+	proxyRec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/outbounds", map[string]any{
+		"machine_id":    mach.ID,
+		"tag":           "proxy-a",
+		"type":          "socks",
+		"settings_json": `{"server":"198.51.100.2","server_port":1080}`,
+	}, authHdr)
+	if proxyRec.Code != http.StatusCreated {
+		t.Fatalf("create proxy-a = %d: %s", proxyRec.Code, proxyRec.Body.String())
+	}
+	var proxyA domain.Outbound
+	_ = json.Unmarshal(proxyRec.Body.Bytes(), &proxyA)
+
+	// 1. Reject settings_json.detour (self-loop, cross-outbound, disabled, direct+detour).
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "self_detour_in_settings",
+			body: map[string]any{
+				"machine_id":    mach.ID,
+				"tag":           "self-detour",
+				"type":          "socks",
+				"settings_json": `{"server":"198.51.100.3","server_port":1080,"detour":"self-detour"}`,
+			},
+		},
+		{
+			name: "direct_detour_in_settings",
+			body: map[string]any{
+				"machine_id":    mach.ID,
+				"tag":           "fake-direct",
+				"type":          "direct",
+				"settings_json": `{"detour":"proxy-a"}`,
+			},
+		},
+		{
+			name: "disabled_settings_detour",
+			body: map[string]any{
+				"machine_id":    mach.ID,
+				"tag":           "disabled-detour",
+				"type":          "socks",
+				"enabled":       false,
+				"settings_json": `{"server":"198.51.100.4","server_port":1080,"detour":"proxy-a"}`,
+			},
+		},
+	} {
+		rec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/outbounds", tc.body, authHdr)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Create a block outbound to verify group outbounds cannot reference block or OutboundTypeBlock tags.
+	blkRec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/outbounds", map[string]any{
+		"machine_id":    mach.ID,
+		"tag":           "blk-custom",
+		"type":          "block",
+		"settings_json": `{}`,
+	}, authHdr)
+	if blkRec.Code != http.StatusCreated {
+		t.Fatalf("create blk-custom = %d: %s", blkRec.Code, blkRec.Body.String())
+	}
+
+	// 2. Reject selector/urltest with missing members, empty outbounds, self-ref, bad default, or block members.
+	for _, tc := range []struct {
+		name     string
+		typ      string
+		tag      string
+		settings string
+	}{
+		{"missing_member", "selector", "sel-miss", `{"outbounds":["nonexistent-member"]}`},
+		{"self_reference", "selector", "sel-self", `{"outbounds":["sel-self"]}`},
+		{"empty_outbounds", "urltest", "url-empty", `{"outbounds":[]}`},
+		{"bad_default", "selector", "sel-def", `{"outbounds":["proxy-a"],"default":"direct"}`},
+		{"builtin_block_member_selector", "selector", "sel-blk", `{"outbounds":["proxy-a","block"]}`},
+		{"custom_block_member_urltest", "urltest", "url-blk", `{"outbounds":["proxy-a","blk-custom"]}`},
+	} {
+		rec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/outbounds", map[string]any{
+			"machine_id":    mach.ID,
+			"tag":           tc.tag,
+			"type":          tc.typ,
+			"settings_json": tc.settings,
+		}, authHdr)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("group %s: expected 400, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Create valid selector & urltest, then reject detour_outbound_id targeting them.
+	selRec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/outbounds", map[string]any{
+		"machine_id":    mach.ID,
+		"tag":           "sel-valid",
+		"type":          "selector",
+		"settings_json": `{"outbounds":["proxy-a","direct"],"default":"proxy-a"}`,
+	}, authHdr)
+	if selRec.Code != http.StatusCreated {
+		t.Fatalf("create sel-valid = %d: %s", selRec.Code, selRec.Body.String())
+	}
+	var selOut domain.Outbound
+	_ = json.Unmarshal(selRec.Body.Bytes(), &selOut)
+
+	urlRec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/outbounds", map[string]any{
+		"machine_id":    mach.ID,
+		"tag":           "url-valid",
+		"type":          "urltest",
+		"settings_json": `{"outbounds":["sel-valid","proxy-a"]}`,
+	}, authHdr)
+	if urlRec.Code != http.StatusCreated {
+		t.Fatalf("create url-valid = %d: %s", urlRec.Code, urlRec.Body.String())
+	}
+	var urlOut domain.Outbound
+	_ = json.Unmarshal(urlRec.Body.Bytes(), &urlOut)
+
+	for _, targetID := range []string{selOut.ID, urlOut.ID} {
+		rec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/outbounds", map[string]any{
+			"machine_id":         mach.ID,
+			"tag":                "via-group",
+			"type":               "socks",
+			"detour_outbound_id": targetID,
+			"settings_json":      `{"server":"198.51.100.5","server_port":1080}`,
+		}, authHdr)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("detour to group %s: expected 400, got %d: %s", targetID, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Updating sel-valid to reference url-valid creates cycle sel-valid <-> url-valid -> 400!
+	cycRec := doReq(t, srv, http.MethodPatch, "/el-adv-route/api/outbounds/"+selOut.ID, map[string]any{
+		"settings_json": `{"outbounds":["url-valid","proxy-a"]}`,
+	}, authHdr)
+	if cycRec.Code != http.StatusBadRequest {
+		t.Fatalf("cross-group cycle PATCH = %d, want 400: %s", cycRec.Code, cycRec.Body.String())
+	}
+
+	// Deleting proxy-a while referenced by enabled sel-valid/url-valid -> 409 Conflict.
+	delProxyRec := doReq(t, srv, http.MethodDelete, "/el-adv-route/api/outbounds/"+proxyA.ID, nil, authHdr)
+	if delProxyRec.Code != http.StatusConflict {
+		t.Fatalf("delete proxy-a referenced by group = %d, want 409: %s", delProxyRec.Code, delProxyRec.Body.String())
+	}
+
+	// 5. Reject "strategy" on non-direct route rule (both enabled=true and enabled=false), allow on "direct".
+	for _, enabled := range []bool{true, false} {
+		badRuleRec := doReq(t, srv, http.MethodPost, "/el-adv-route/api/route-rules", map[string]any{
+			"machine_id":   mach.ID,
+			"priority":     10,
+			"outbound_tag": "proxy-a",
+			"match_json":   `{"domain_suffix":["example.org"],"strategy":"ipv4_only"}`,
+			"enabled":      enabled,
+		}, authHdr)
+		if badRuleRec.Code != http.StatusBadRequest {
+			t.Fatalf("strategy on non-direct rule (enabled=%v) = %d, want 400: %s", enabled, badRuleRec.Code, badRuleRec.Body.String())
+		}
+	}
+	okDirectStrat := doReq(t, srv, http.MethodPost, "/el-adv-route/api/route-rules", map[string]any{
+		"machine_id":   mach.ID,
+		"priority":     20,
+		"outbound_tag": "direct",
+		"match_json":   `{"domain_suffix":["direct.example"],"strategy":"ipv4_only"}`,
+	}, authHdr)
+	if okDirectStrat.Code != http.StatusCreated {
+		t.Fatalf("strategy on direct rule = %d, want 201: %s", okDirectStrat.Code, okDirectStrat.Body.String())
+	}
+}

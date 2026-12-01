@@ -1330,3 +1330,111 @@ func TestHostManager_TempFilesNotSnapshottedAndCleanedUp(t *testing.T) {
 		t.Fatalf("expected orphan temp file removed and NOT restored on rollback, stat err=%v", statErr)
 	}
 }
+
+func TestHostManager_EnsureLogDir(t *testing.T) {
+	t.Run("creates LogDir before nginx -t when access_log is enabled", func(t *testing.T) {
+		cfg, _, _, _ := newTestConfig(t)
+		logDir := filepath.Join(t.TempDir(), "logs", "nginx")
+		cfg.LogDir = logDir
+
+		sawLogDirDuringTest := false
+		mgr := NewHostManager(cfg)
+		mgr.goos = "linux"
+		mgr.lookPath = func(file string) (string, error) {
+			if file == "nginx" {
+				return "/usr/sbin/nginx", nil
+			}
+			return "", errors.New("not found")
+		}
+		mgr.runCmd = func(_ context.Context, _ []string, _ string, args ...string) (string, error) {
+			if len(args) > 0 && args[len(args)-1] == "-t" {
+				info, err := os.Stat(logDir)
+				if err == nil && info.IsDir() {
+					sawLogDirDuringTest = true
+				}
+			}
+			return "", nil
+		}
+		mgr.aliveProbe = func(context.Context) bool { return true }
+
+		_, err := mgr.Apply(context.Background(), &protocol.DesiredNginx{
+			Sites: []protocol.DesiredNginxFile{
+				makeNginxFile("site.conf", "server {\n    listen 80;\n    access_log /var/log/edgelink/nginx/site.access.log;\n}\n"),
+			},
+		}, false)
+		if err != nil {
+			t.Fatalf("Apply failed: %v", err)
+		}
+		if !sawLogDirDuringTest {
+			t.Fatalf("expected LogDir %q to exist before nginx -t", logDir)
+		}
+	})
+
+	t.Run("skips creating LogDir when access_log is absent or off", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{name: "no access_log", content: "server {\n    listen 80;\n}\n"},
+			{name: "access_log off", content: "server {\n    listen 80;\n    access_log off;\n}\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, _, _, _ := newTestConfig(t)
+				logDir := filepath.Join(t.TempDir(), "logs", "nginx")
+				cfg.LogDir = logDir
+
+				mgr := NewHostManager(cfg)
+				mgr.goos = "linux"
+				mgr.lookPath = func(file string) (string, error) {
+					if file == "nginx" {
+						return "/usr/sbin/nginx", nil
+					}
+					return "", errors.New("not found")
+				}
+				mgr.runCmd = func(context.Context, []string, string, ...string) (string, error) { return "", nil }
+				mgr.aliveProbe = func(context.Context) bool { return true }
+
+				if _, err := mgr.Apply(context.Background(), &protocol.DesiredNginx{
+					Sites: []protocol.DesiredNginxFile{makeNginxFile("site.conf", tc.content)},
+				}, false); err != nil {
+					t.Fatalf("Apply failed: %v", err)
+				}
+				if _, err := os.Stat(logDir); !os.IsNotExist(err) {
+					t.Fatalf("expected LogDir %q NOT to be created, stat err=%v", logDir, err)
+				}
+			})
+		}
+	})
+
+	t.Run("rolls back if LogDir creation fails", func(t *testing.T) {
+		cfg, _, _, managed := newTestConfig(t)
+		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockingFile, []byte("file"), 0o644); err != nil {
+			t.Fatalf("write blockingFile: %v", err)
+		}
+		cfg.LogDir = blockingFile
+
+		mgr := NewHostManager(cfg)
+		mgr.goos = "linux"
+		mgr.lookPath = func(file string) (string, error) {
+			if file == "nginx" {
+				return "/usr/sbin/nginx", nil
+			}
+			return "", errors.New("not found")
+		}
+		mgr.runCmd = func(context.Context, []string, string, ...string) (string, error) { return "", nil }
+		mgr.aliveProbe = func(context.Context) bool { return true }
+
+		out, err := mgr.Apply(context.Background(), &protocol.DesiredNginx{
+			Sites: []protocol.DesiredNginxFile{
+				makeNginxFile("rollback.conf", "server {\n    listen 80;\n    access_log /var/log/edgelink/nginx/rollback.access.log;\n}\n"),
+			},
+		}, false)
+		if err == nil || !out.RolledBack {
+			t.Fatalf("expected rollback error, got out=%+v err=%v", out, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(managed, "http", "rollback.conf")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected managed site rolled back, stat err=%v", statErr)
+		}
+	})
+}

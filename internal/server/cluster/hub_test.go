@@ -20,6 +20,7 @@ import (
 	"edgelink/internal/pkg/protocol"
 	"edgelink/internal/server/cert"
 	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/entitlement"
 	"edgelink/internal/server/store/sqlite"
 )
 
@@ -1260,3 +1261,532 @@ func TestHub_NotifyMachineAndRollbackSuppressImmediateHeartbeatResync(t *testing
 		t.Fatalf("expected DesiredVersion=3 (no duplicate v2 in between), got %+v err=%v", p3, err)
 	}
 }
+
+func TestHub_HookBusNodeOfflineOnlineAndTrafficEvents(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	grp := &domain.UserGroup{Name: "alert-grp", DefaultTrafficLimitBytes: 1000}
+	if err := st.CreateUserGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateUserGroup: %v", err)
+	}
+	u := &domain.User{
+		Username:          "alice-alert",
+		GroupID:           grp.ID,
+		UUID:              "22222222-2222-2222-2222-222222222222",
+		SubToken:          "sub-alice-alert",
+		TrafficLimitBytes: 1000,
+	}
+	if err := st.CreateUser(ctx, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	const tok = "hub-hookbus-tok"
+	m := &domain.Machine{Name: "edge-hooks", Region: "SG", TokenHash: crypto.HashToken(tok)}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	// Add an active traffic.anomaly rule with window_bytes_threshold=5000.
+	rule := &domain.AlertRule{
+		Name:          "Spike Alert",
+		EventType:     domain.EventTrafficAnomaly,
+		ThresholdJSON: `{"window_bytes_threshold":5000,"cooldown_sec":60}`,
+		ChannelIDs:    []string{},
+		Enabled:       true,
+	}
+	if err := st.CreateAlertRule(ctx, rule); err != nil {
+		t.Fatalf("CreateAlertRule: %v", err)
+	}
+
+	bus := entitlement.NewHookBus(64)
+	defer bus.Close()
+
+	var (
+		mu     sync.Mutex
+		events []domain.Event
+	)
+	unsub := bus.Subscribe(func(ev domain.Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	hub := NewHub(
+		st,
+		compiler.NewCompiler(),
+		WithHookBus(bus),
+		WithOfflineGracePeriod(150*time.Millisecond),
+	)
+	defer func() { _ = hub.Close() }()
+
+	srv := startInMemoryHubServer(t, hub)
+	ws1 := srv.dial(t, nil)
+
+	sendEnvelope(t, ws1, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.4.0",
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws1, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	// Traffic report 1: exhausts user quota (600+600=1200 >= 1000), under anomaly threshold (5000).
+	sendEnvelope(t, ws1, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID:    "rep-exceed",
+		WindowStart: 100,
+		WindowEnd:   200,
+		Records: []protocol.TrafficRecordPayload{
+			{UserUUID: u.UUID, UpBytes: 600, DownBytes: 600},
+		},
+	})
+	if env, err := readEnvelopeTimeout(t, ws1, 2*time.Second); err != nil || env.Type != protocol.TypeTrafficAck {
+		t.Fatalf("traffic.ack 1 failed: err=%v env=%v", err, env)
+	}
+
+	// Traffic report 2: user already exhausted (no duplicate EventTrafficExceeded),
+	// but total bytes = 6000 >= 5000 -> triggers EventTrafficAnomaly.
+	sendEnvelope(t, ws1, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+		ReportID:    "rep-anomaly",
+		WindowStart: 200,
+		WindowEnd:   300,
+		Records: []protocol.TrafficRecordPayload{
+			{UserUUID: u.UUID, UpBytes: 3000, DownBytes: 3000},
+		},
+	})
+	if env, err := readEnvelopeTimeout(t, ws1, 2*time.Second); err != nil || env.Type != protocol.TypeTrafficAck {
+		t.Fatalf("traffic.ack 2 failed: err=%v env=%v", err, env)
+	}
+
+	// Disconnect and wait past 150ms grace -> EventNodeOffline fires.
+	_ = ws1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		var hasOffline bool
+		for _, ev := range events {
+			if ev.Type == domain.EventNodeOffline {
+				hasOffline = true
+				break
+			}
+		}
+		mu.Unlock()
+		if hasOffline {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Reconnect -> EventNodeOnline fires.
+	ws2 := srv.dial(t, nil)
+	defer ws2.Close()
+	sendEnvelope(t, ws2, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.4.0",
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws2, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome 2 failed: err=%v env=%v", err, env)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	var counts map[domain.EventType]int
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		counts = make(map[domain.EventType]int)
+		for _, ev := range events {
+			counts[ev.Type]++
+		}
+		mu.Unlock()
+		if counts[domain.EventNodeOnline] == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if counts[domain.EventTrafficExceeded] != 1 {
+		t.Fatalf("expected 1 EventTrafficExceeded, got %d (counts=%+v)", counts[domain.EventTrafficExceeded], counts)
+	}
+	if counts[domain.EventTrafficAnomaly] != 1 {
+		t.Fatalf("expected 1 EventTrafficAnomaly, got %d (counts=%+v)", counts[domain.EventTrafficAnomaly], counts)
+	}
+	if counts[domain.EventNodeOffline] != 1 {
+		t.Fatalf("expected 1 EventNodeOffline, got %d (counts=%+v)", counts[domain.EventNodeOffline], counts)
+	}
+	if counts[domain.EventNodeOnline] != 1 {
+		t.Fatalf("expected 1 EventNodeOnline, got %d (counts=%+v)", counts[domain.EventNodeOnline], counts)
+	}
+}
+
+func TestHub_TrafficAnomalyFirstWindowSpikeDoesNotPolluteEWMA(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	grp := &domain.UserGroup{Name: "ewma-grp", DefaultTrafficLimitBytes: 10000000}
+	if err := st.CreateUserGroup(ctx, grp); err != nil {
+		t.Fatalf("CreateUserGroup: %v", err)
+	}
+	u := &domain.User{
+		Username:          "ewma-user",
+		GroupID:           grp.ID,
+		UUID:              "33333333-3333-3333-3333-333333333333",
+		SubToken:          "sub-ewma-user",
+		TrafficLimitBytes: 10000000,
+	}
+	if err := st.CreateUser(ctx, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	const tok = "hub-ewma-tok"
+	m := &domain.Machine{Name: "edge-ewma", Region: "US", TokenHash: crypto.HashToken(tok)}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	rule := &domain.AlertRule{
+		Name:          "EWMA Anomaly Rule",
+		EventType:     domain.EventTrafficAnomaly,
+		ThresholdJSON: `{"window_bytes_threshold":10000,"baseline_multiplier":3.0,"min_baseline_samples":3,"min_anomaly_bytes":500,"cooldown_sec":1}`,
+		ChannelIDs:    []string{},
+		Enabled:       true,
+	}
+	if err := st.CreateAlertRule(ctx, rule); err != nil {
+		t.Fatalf("CreateAlertRule: %v", err)
+	}
+
+	bus := entitlement.NewHookBus(64)
+	defer bus.Close()
+
+	var (
+		mu        sync.Mutex
+		anomalies []domain.Event
+	)
+	unsub := bus.Subscribe(func(ev domain.Event) {
+		if ev.Type == domain.EventTrafficAnomaly {
+			mu.Lock()
+			anomalies = append(anomalies, ev)
+			mu.Unlock()
+		}
+	})
+	defer unsub()
+
+	hub := NewHub(st, compiler.NewCompiler(), WithHookBus(bus))
+	defer func() { _ = hub.Close() }()
+
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
+	defer ws.Close()
+
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.4.0",
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	sendTraffic := func(reportID string, up, down int64) {
+		sendEnvelope(t, ws, protocol.TypeTrafficReport, m.ID, protocol.TrafficReportPayload{
+			ReportID:    reportID,
+			WindowStart: 100,
+			WindowEnd:   200,
+			Records: []protocol.TrafficRecordPayload{
+				{UserUUID: u.UUID, UpBytes: up, DownBytes: down},
+			},
+		})
+		if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeTrafficAck {
+			t.Fatalf("traffic.ack (%s) failed: err=%v env=%v", reportID, err, env)
+		}
+	}
+
+	// Window 1: 12000 bytes (triggers static threshold >= 10000; must NOT seed EWMA baseline).
+	sendTraffic("ewma-rep-1", 6000, 6000)
+	// Windows 2..4: 3 normal windows of 1000 bytes each establish true EWMA = 1000.
+	sendTraffic("ewma-rep-2", 500, 500)
+	sendTraffic("ewma-rep-3", 500, 500)
+	sendTraffic("ewma-rep-4", 500, 500)
+	// Window 5: 3500 bytes (3.5x normal 1000 baseline >= 3.0x multiplier).
+	sendTraffic("ewma-rep-5", 1750, 1750)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(anomalies)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(anomalies) != 2 {
+		t.Fatalf("expected 2 traffic.anomaly events (first static spike + 3.5x baseline spike), got %d (%+v)", len(anomalies), anomalies)
+	}
+	if repID, _ := anomalies[1].Payload["report_id"].(string); repID != "ewma-rep-5" {
+		t.Fatalf("expected 2nd anomaly for ewma-rep-5, got %+v", anomalies[1].Payload)
+	}
+	if base, _ := anomalies[1].Payload["baseline_bytes"].(int64); base != 1000 {
+		t.Fatalf("expected baseline_bytes=1000 on 2nd anomaly, got %v", anomalies[1].Payload["baseline_bytes"])
+	}
+}
+
+func TestHub_CloseConcurrentWithResyncAndTraffic(t *testing.T) {
+	ctx := context.Background()
+	for iter := 0; iter < 5; iter++ {
+		st := openTestStore(t)
+
+		grp := &domain.UserGroup{Name: "race-grp", DefaultTrafficLimitBytes: 100}
+		if err := st.CreateUserGroup(ctx, grp); err != nil {
+			t.Fatalf("CreateUserGroup: %v", err)
+		}
+		u := &domain.User{
+			Username:          "race-user",
+			GroupID:           grp.ID,
+			UUID:              "44444444-4444-4444-4444-444444444444",
+			SubToken:          "sub-race-user",
+			TrafficLimitBytes: 100,
+		}
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+
+		const tok = "hub-close-race-tok"
+		m := &domain.Machine{Name: "edge-close-race", Region: "JP", TokenHash: crypto.HashToken(tok)}
+		if err := st.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+		inb := &domain.Inbound{
+			MachineID:    m.ID,
+			Tag:          "vless-race",
+			Protocol:     domain.ProtocolVLESS,
+			Listen:       "0.0.0.0",
+			ListenPort:   8443,
+			TLSMode:      domain.TLSModeNone,
+			SettingsJSON: `{}`,
+			Enabled:      true,
+		}
+		if err := st.CreateInbound(ctx, inb); err != nil {
+			t.Fatalf("CreateInbound: %v", err)
+		}
+		node := &domain.Node{
+			InboundID:  inb.ID,
+			Name:       "race-node",
+			ServerAddr: "127.0.0.1",
+			ServerPort: 8443,
+			Rate:       1.0,
+			Visible:    true,
+		}
+		if err := st.CreateNode(ctx, node); err != nil {
+			t.Fatalf("CreateNode: %v", err)
+		}
+		if err := st.SetGroupNodes(ctx, grp.ID, []string{node.ID}); err != nil {
+			t.Fatalf("SetGroupNodes: %v", err)
+		}
+
+		bus := entitlement.NewHookBus(64)
+		hub := NewHub(st, compiler.NewCompiler(), WithHookBus(bus), WithOfflineGracePeriod(20*time.Millisecond))
+		srv := startInMemoryHubServer(t, hub)
+
+		ws := srv.dial(t, nil)
+		sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+			MachineToken:   tok,
+			AgentVersion:   "0.4.0",
+			AppliedVersion: 1,
+		})
+		if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+			t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+		}
+
+		// Bump DesiredVersion so heartbeats trigger resync goroutines.
+		if _, err := st.BumpMachineDesiredVersion(ctx, m.ID); err != nil {
+			t.Fatalf("BumpMachineDesiredVersion: %v", err)
+		}
+
+		var senderWG sync.WaitGroup
+		senderWG.Add(1)
+		go func() {
+			defer senderWG.Done()
+			for i := 0; i < 6; i++ {
+				_ = ws.WriteJSON(map[string]any{
+					"v":          protocol.CurrentProtoVersion,
+					"id":         "hb-" + string(rune('a'+i)),
+					"type":       protocol.TypeHeartbeatTelemetry,
+					"machine_id": m.ID,
+					"ts":         time.Now().UTC().UnixMilli(),
+					"payload": protocol.HeartbeatTelemetryPayload{
+						UptimeSec:      int64(i + 1),
+						AppliedVersion: 0,
+					},
+				})
+				_ = ws.WriteJSON(map[string]any{
+					"v":          protocol.CurrentProtoVersion,
+					"id":         "tr-" + string(rune('a'+i)),
+					"type":       protocol.TypeTrafficReport,
+					"machine_id": m.ID,
+					"ts":         time.Now().UTC().UnixMilli(),
+					"payload": protocol.TrafficReportPayload{
+						ReportID:    "race-rep-" + string(rune('a'+i)),
+						WindowStart: 1,
+						WindowEnd:   2,
+						Records: []protocol.TrafficRecordPayload{
+							{UserUUID: u.UUID, UpBytes: 80, DownBytes: 80},
+						},
+					},
+				})
+				time.Sleep(2 * time.Millisecond)
+			}
+		}()
+
+		// Concurrently dial another connection and close Hub mid-flight.
+		time.Sleep(5 * time.Millisecond)
+		var dialWG sync.WaitGroup
+		dialWG.Add(1)
+		go func() {
+			defer dialWG.Done()
+			c, _, err := srv.dialer.Dial(srv.url, nil)
+			if err == nil {
+				_ = c.Close()
+			}
+		}()
+
+		_ = hub.Close()
+		_ = ws.Close()
+		senderWG.Wait()
+		dialWG.Wait()
+		bus.Close()
+	}
+}
+
+func TestHub_DisconnectMachineCancelsOfflineGraceTimerAndFireGuardsDeletedMachine(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const tok = "disconnect-grace-tok"
+	m := &domain.Machine{
+		Name:      "edge-delete-during-grace",
+		Region:    "US",
+		PublicIP:  "203.0.113.55",
+		TokenHash: crypto.HashToken(tok),
+	}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+
+	bus := entitlement.NewHookBus(64)
+	defer bus.Close()
+
+	var (
+		mu      sync.Mutex
+		offline []domain.Event
+	)
+	unsub := bus.Subscribe(func(ev domain.Event) {
+		if ev.Type == domain.EventNodeOffline {
+			mu.Lock()
+			offline = append(offline, ev)
+			mu.Unlock()
+		}
+	})
+	defer unsub()
+
+	hub := NewHub(st, compiler.NewCompiler(), WithHookBus(bus), WithOfflineGracePeriod(80*time.Millisecond))
+	defer func() {
+		if err := hub.Close(); err != nil {
+			t.Fatalf("hub.Close: %v", err)
+		}
+	}()
+
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
+		MachineToken:   tok,
+		AgentVersion:   "0.4.0",
+		AppliedVersion: 1,
+	})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
+	}
+
+	// Disconnect WS to start the offline grace timer, then wait until timer is armed.
+	_ = ws.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	armed := false
+	for time.Now().Before(deadline) {
+		hub.mu.RLock()
+		_, armed = hub.offlineTimers[m.ID]
+		hub.mu.RUnlock()
+		if armed {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !armed {
+		t.Fatal("expected offline grace timer to be armed after WS disconnect")
+	}
+
+	// Delete machine & call DisconnectMachine before grace expires.
+	if err := st.DeleteMachine(ctx, m.ID); err != nil {
+		t.Fatalf("DeleteMachine: %v", err)
+	}
+	hub.DisconnectMachine(m.ID)
+
+	hub.mu.RLock()
+	_, stillTimer := hub.offlineTimers[m.ID]
+	_, stillAlerted := hub.offlineAlerted[m.ID]
+	_, stillMeta := hub.machineMeta[m.ID]
+	hub.mu.RUnlock()
+	if stillTimer || stillAlerted || stillMeta {
+		t.Fatalf("expected offline state cleaned up by DisconnectMachine: timer=%v alerted=%v meta=%v", stillTimer, stillAlerted, stillMeta)
+	}
+
+	// Wait well past the grace window; no EventNodeOffline may fire.
+	time.Sleep(160 * time.Millisecond)
+	mu.Lock()
+	gotOffline := len(offline)
+	mu.Unlock()
+	if gotOffline != 0 {
+		t.Fatalf("expected 0 EventNodeOffline alerts after DisconnectMachine, got %d", gotOffline)
+	}
+
+	// Directly verify fireOfflineAlert aborts when machine no longer exists in store
+	// (guards race where timer fires concurrently with DeleteMachine).
+	m2 := &domain.Machine{
+		Name:      "edge-deleted-direct-fire",
+		Region:    "JP",
+		PublicIP:  "203.0.113.56",
+		TokenHash: crypto.HashToken("direct-fire-tok"),
+	}
+	if err := st.CreateMachine(ctx, m2); err != nil {
+		t.Fatalf("CreateMachine(m2): %v", err)
+	}
+	if err := st.DeleteMachine(ctx, m2.ID); err != nil {
+		t.Fatalf("DeleteMachine(m2): %v", err)
+	}
+	hub.mu.Lock()
+	hub.offlineGen[m2.ID] = 1
+	hub.machineMeta[m2.ID] = machineSummary{name: m2.Name, region: m2.Region, publicIP: m2.PublicIP}
+	hub.mu.Unlock()
+
+	hub.fireOfflineAlert(m2.ID, 1)
+
+	// Give HookBus a moment to dispatch any published event.
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	gotAfterDirect := len(offline)
+	mu.Unlock()
+	if gotAfterDirect != 0 {
+		t.Fatalf("expected fireOfflineAlert to abort for deleted machine, got %d events", gotAfterDirect)
+	}
+	hub.mu.RLock()
+	alertedM2 := hub.offlineAlerted[m2.ID]
+	hub.mu.RUnlock()
+	if alertedM2 {
+		t.Fatal("expected offlineAlerted[m2.ID] to remain false when machine is deleted")
+	}
+}
+

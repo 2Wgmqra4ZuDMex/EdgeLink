@@ -19,7 +19,10 @@ import (
 	"edgelink/internal/pkg/protocol"
 )
 
-const defaultMainConfigPath = "/etc/nginx/nginx.conf"
+const (
+	defaultMainConfigPath = "/etc/nginx/nginx.conf"
+	defaultEdgeLogDir     = "/var/log/edgelink/nginx"
+)
 
 // ApplyOutcome reports the actions taken during HostManager.Apply.
 type ApplyOutcome struct {
@@ -69,6 +72,7 @@ type Config struct {
 	MainConfigPath string
 	ConfDDir       string
 	ManagedDir     string
+	LogDir         string
 	AutoInstall    *bool
 }
 
@@ -85,6 +89,7 @@ type HostManager struct {
 	aliveProbe        func(context.Context) bool
 	modulesEnabledDir string
 	shareModulesDir   string
+	logDir            string
 
 	applyMu sync.Mutex
 	lastSHA string
@@ -111,6 +116,12 @@ func NewHostManager(cfg Config) *HostManager {
 	if filepath.Clean(cfg.MainConfigPath) == filepath.Clean(defaultMainConfigPath) {
 		shareModulesDir = "/usr/share/nginx/modules"
 	}
+	logDir := ""
+	if strings.TrimSpace(cfg.LogDir) != "" {
+		logDir = filepath.Clean(cfg.LogDir)
+	} else if filepath.Clean(cfg.MainConfigPath) == filepath.Clean(defaultMainConfigPath) {
+		logDir = defaultEdgeLogDir
+	}
 
 	return &HostManager{
 		cfg:               cfg,
@@ -120,6 +131,7 @@ func NewHostManager(cfg Config) *HostManager {
 		runCmd:            execCmdRunner,
 		modulesEnabledDir: filepath.Join(filepath.Dir(cfg.MainConfigPath), "modules-enabled"),
 		shareModulesDir:   shareModulesDir,
+		logDir:            logDir,
 	}
 }
 
@@ -240,6 +252,11 @@ func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNginx,
 			Cause:       fmt.Errorf("nginx binary %q not found", m.cfg.NginxBin),
 			RollbackErr: rbErr,
 		}
+	}
+
+	if err := m.ensureLogDir(desired); err != nil {
+		rbErr := snap.restore()
+		return ApplyOutcome{RolledBack: true}, &RollbackError{Cause: err, RollbackErr: rbErr}
 	}
 
 	if err := m.testConfig(ctx, nginxBin); err != nil {
@@ -463,4 +480,56 @@ func parseNginxVersion(out string) string {
 		}
 	}
 	return ""
+}
+
+func (m *HostManager) ensureLogDir(desired *protocol.DesiredNginx) error {
+	if !desiredUsesAccessLog(desired) {
+		return nil
+	}
+	if strings.TrimSpace(m.cfg.LogDir) != "" {
+		if err := os.MkdirAll(m.logDir, 0o755); err != nil {
+			return fmt.Errorf("create nginx log directory %q: %w", m.logDir, err)
+		}
+		return nil
+	}
+	if m.goos != "linux" {
+		return nil
+	}
+	if m.logDir != "" {
+		if err := os.MkdirAll(m.logDir, 0o755); err != nil {
+			return fmt.Errorf("create nginx log directory %q: %w", m.logDir, err)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(defaultEdgeLogDir, 0o755); err != nil {
+		lower := strings.ToLower(err.Error())
+		if errors.Is(err, os.ErrPermission) || strings.Contains(lower, "read-only") {
+			return nil
+		}
+		return fmt.Errorf("create nginx log directory %q: %w", defaultEdgeLogDir, err)
+	}
+	return nil
+}
+
+func desiredUsesAccessLog(desired *protocol.DesiredNginx) bool {
+	if desired == nil {
+		return false
+	}
+	checkFiles := func(files []protocol.DesiredNginxFile) bool {
+		for _, f := range files {
+			found := false
+			forEachNginxStatement(f.Content, func(tokens []nginxToken) bool {
+				if len(tokens) >= 2 && !tokens[0].quoted && strings.EqualFold(tokens[0].val, "access_log") && !strings.EqualFold(tokens[1].val, "off") {
+					found = true
+					return true
+				}
+				return false
+			})
+			if found {
+				return true
+			}
+		}
+		return false
+	}
+	return checkFiles(desired.Sites) || checkFiles(desired.Streams) || checkFiles(desired.Snippets)
 }

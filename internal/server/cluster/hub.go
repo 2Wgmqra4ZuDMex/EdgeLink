@@ -22,6 +22,7 @@ import (
 	"edgelink/internal/pkg/porthop"
 	"edgelink/internal/pkg/protocol"
 	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/entitlement"
 )
 
 const (
@@ -29,13 +30,14 @@ const (
 	defaultAuthTimeout          = 10 * time.Second
 	defaultWriteTimeout         = 10 * time.Second
 	defaultOpTimeout            = 10 * time.Second
+	defaultOfflineGracePeriod   = 15 * time.Second
 	defaultSendQueueSize        = 64
 	defaultACMECertPath         = "/etc/panel/certs/default.crt"
 	defaultACMEKeyPath          = "/etc/panel/certs/default.key"
 )
 
 // ErrMachineOffline indicates the target edge node has no active WebSocket session.
-var ErrMachineOffline = errors.New("cluster: machine is offline")
+var ErrMachineOffline = domain.ErrMachineOffline
 
 // CertPathsProvider resolves deployed certificate filesystem paths for a machine.
 type CertPathsProvider func(ctx context.Context, machineID string) (map[string]compiler.CertPaths, error)
@@ -121,12 +123,42 @@ func WithMasterKey(key []byte) HubOption {
 	}
 }
 
+// WithHookBus wires an asynchronous HookBus for node offline/online and traffic alert events.
+func WithHookBus(bus *entitlement.HookBus) HubOption {
+	return func(h *Hub) {
+		h.hookBus = bus
+	}
+}
+
+// WithOfflineGracePeriod overrides the grace delay before publishing EventNodeOffline
+// after a machine disconnects (default 15s).
+func WithOfflineGracePeriod(d time.Duration) HubOption {
+	return func(h *Hub) {
+		if d > 0 {
+			h.offlineGracePeriod = d
+		}
+	}
+}
+
+type machineSummary struct {
+	name     string
+	region   string
+	publicIP string
+}
+
+type trafficBaselineState struct {
+	ewma    float64
+	samples int
+}
+
 // Hub orchestrates connected edge node WebSocket sessions, state compilation,
 // desired_state pushes, telemetry updates, apply results, and traffic billing.
 type Hub struct {
 	store                domain.Store
 	compiler             *compiler.Compiler
 	masterKey            []byte
+	hookBus              *entitlement.HookBus
+	offlineGracePeriod   time.Duration
 	upgrader             websocket.Upgrader
 	heartbeatIntervalSec int
 	authTimeout          time.Duration
@@ -142,8 +174,15 @@ type Hub struct {
 	closed atomic.Bool
 	wg     sync.WaitGroup
 
-	mu    sync.RWMutex
-	conns map[string]*agentConn
+	mu             sync.RWMutex
+	conns          map[string]*agentConn
+	offlineTimers  map[string]*time.Timer
+	offlineGen     map[string]uint64
+	offlineAlerted map[string]bool
+	machineMeta    map[string]machineSummary
+
+	trafficBaselineMu sync.Mutex
+	trafficBaselines  map[string]*trafficBaselineState
 
 	ctrlMu      sync.Mutex
 	pendingCtrl map[string]pendingControl
@@ -170,6 +209,10 @@ type capabilitiesUpdaterStore interface {
 
 type detailedTrafficStore interface {
 	RecordTrafficBatchDetailed(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []domain.TrafficUsageRecord) (bool, []string, error)
+}
+
+type detailedTrafficUsersStore interface {
+	RecordTrafficBatchWithUsers(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []domain.TrafficUsageRecord) (bool, []string, []domain.User, error)
 }
 
 const (
@@ -278,8 +321,9 @@ func NewHub(store domain.Store, comp *compiler.Compiler, opts ...HubOption) *Hub
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Hub{
-		store:    store,
-		compiler: comp,
+		store:              store,
+		compiler:           comp,
+		offlineGracePeriod: defaultOfflineGracePeriod,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -296,6 +340,11 @@ func NewHub(store domain.Store, comp *compiler.Compiler, opts ...HubOption) *Hub
 		ctx:                  ctx,
 		cancel:               cancel,
 		conns:                make(map[string]*agentConn),
+		offlineTimers:        make(map[string]*time.Timer),
+		offlineGen:           make(map[string]uint64),
+		offlineAlerted:       make(map[string]bool),
+		machineMeta:          make(map[string]machineSummary),
+		trafficBaselines:     make(map[string]*trafficBaselineState),
 		pendingCtrl:          make(map[string]pendingControl),
 		ops:                  newOpsBroker(),
 	}
@@ -319,8 +368,30 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	headerToken := extractHeaderMachineToken(r)
+	h.mu.Lock()
+	if h.closed.Load() {
+		h.mu.Unlock()
+		_ = ws.Close()
+		return
+	}
 	h.wg.Add(1)
+	h.mu.Unlock()
 	go h.serveConn(ws, headerToken)
+}
+
+func (h *Hub) spawnTracked(fn func()) bool {
+	h.mu.Lock()
+	if h.closed.Load() {
+		h.mu.Unlock()
+		return false
+	}
+	h.wg.Add(1)
+	h.mu.Unlock()
+	go func() {
+		defer h.wg.Done()
+		fn()
+	}()
+	return true
 }
 
 func extractHeaderMachineToken(r *http.Request) string {
@@ -405,6 +476,7 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	}()
 
 	// Register connection and ensure stale disconnects cannot clobber newer sessions.
+	h.updateMachineMeta(machine)
 	h.registerConn(machine.ID, ac)
 	defer h.unregisterConn(machine.ID, ac.connID)
 
@@ -421,6 +493,22 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	}
 
 	needFullSync := hello.AppliedVersion < machine.DesiredVersion
+	if !needFullSync {
+		opCtx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
+		tunnels, tErr := h.store.ListReverseTunnelsByMachine(opCtx, machine.ID)
+		cancel()
+		if tErr != nil {
+			h.logger.Printf("hub: check reverse tunnels on reconnect for %s failed: %v", machine.ID, tErr)
+		} else {
+			for _, tun := range tunnels {
+				if tun.Enabled && tun.Transport == domain.TunnelTransportWSSYamux &&
+					(tun.EntryMachineID == machine.ID || tun.TargetMachineID == machine.ID) {
+					needFullSync = true
+					break
+				}
+			}
+		}
+	}
 	welcome := protocol.AuthWelcomePayload{
 		MachineID:            machine.ID,
 		HeartbeatIntervalSec: h.heartbeatIntervalSec,
@@ -495,14 +583,57 @@ func (h *Hub) writeClose(ws *websocket.Conn, code int, reason string) {
 	_ = ws.Close()
 }
 
+func (h *Hub) updateMachineMeta(m *domain.Machine) {
+	if m == nil || m.ID == "" {
+		return
+	}
+	h.mu.Lock()
+	h.machineMeta[m.ID] = machineSummary{
+		name:     m.Name,
+		region:   m.Region,
+		publicIP: m.PublicIP,
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) publishEvent(evType domain.EventType, payload map[string]any) {
+	if h == nil || h.hookBus == nil || h.closed.Load() {
+		return
+	}
+	h.hookBus.Publish(domain.Event{
+		ID:        uuid.NewString(),
+		Type:      evType,
+		Timestamp: time.Now().UTC(),
+		Payload:   payload,
+	})
+}
+
 func (h *Hub) registerConn(machineID string, ac *agentConn) {
 	h.mu.Lock()
 	prev := h.conns[machineID]
 	h.conns[machineID] = ac
+	h.offlineGen[machineID]++
+	if t, exists := h.offlineTimers[machineID]; exists {
+		delete(h.offlineTimers, machineID)
+		if t.Stop() {
+			h.wg.Done()
+		}
+	}
+	wasOfflineAlerted := h.offlineAlerted[machineID]
+	h.offlineAlerted[machineID] = false
+	meta := h.machineMeta[machineID]
 	h.mu.Unlock()
 
 	if prev != nil && prev.connID != ac.connID {
 		prev.close()
+	}
+	if wasOfflineAlerted {
+		h.publishEvent(domain.EventNodeOnline, map[string]any{
+			"machine_id":   machineID,
+			"machine_name": meta.name,
+			"region":       meta.region,
+			"public_ip":    meta.publicIP,
+		})
 	}
 }
 
@@ -513,6 +644,25 @@ func (h *Hub) unregisterConn(machineID, connID string) {
 	if ok && cur.connID == connID {
 		delete(h.conns, machineID)
 		removed = true
+	}
+	if removed && !h.closed.Load() && h.hookBus != nil {
+		if prevTimer, exists := h.offlineTimers[machineID]; exists {
+			delete(h.offlineTimers, machineID)
+			if prevTimer.Stop() {
+				h.wg.Done()
+			}
+		}
+		gen := h.offlineGen[machineID] + 1
+		h.offlineGen[machineID] = gen
+		grace := h.offlineGracePeriod
+		if grace <= 0 {
+			grace = defaultOfflineGracePeriod
+		}
+		h.wg.Add(1)
+		h.offlineTimers[machineID] = time.AfterFunc(grace, func() {
+			defer h.wg.Done()
+			h.fireOfflineAlert(machineID, gen)
+		})
 	}
 	h.mu.Unlock()
 
@@ -532,6 +682,51 @@ func (h *Hub) unregisterConn(machineID, connID string) {
 		return
 	}
 	_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOffline, m.TelemetryJSON, now, m.LastError)
+}
+
+func (h *Hub) fireOfflineAlert(machineID string, gen uint64) {
+	h.mu.Lock()
+	if h.closed.Load() || h.offlineGen[machineID] != gen || h.conns[machineID] != nil {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.offlineTimers, machineID)
+	meta := h.machineMeta[machineID]
+	h.mu.Unlock()
+
+	if h.store != nil {
+		ctx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
+		m, err := h.store.GetMachine(ctx, machineID)
+		cancel()
+		if errors.Is(err, domain.ErrNotFound) || m == nil {
+			return
+		}
+		if err != nil && (h.closed.Load() || errors.Is(err, context.Canceled)) {
+			return
+		}
+		if m != nil && meta.name == "" {
+			meta = machineSummary{
+				name:     m.Name,
+				region:   m.Region,
+				publicIP: m.PublicIP,
+			}
+		}
+	}
+
+	h.mu.Lock()
+	if h.closed.Load() || h.offlineGen[machineID] != gen || h.conns[machineID] != nil {
+		h.mu.Unlock()
+		return
+	}
+	h.offlineAlerted[machineID] = true
+	h.mu.Unlock()
+
+	h.publishEvent(domain.EventNodeOffline, map[string]any{
+		"machine_id":   machineID,
+		"machine_name": meta.name,
+		"region":       meta.region,
+		"public_ip":    meta.publicIP,
+	})
 }
 
 func (h *Hub) persistAuthHelloMachineState(machineID string, hello protocol.AuthHelloPayload) {
@@ -603,13 +798,11 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		cancel()
 
 		if desiredVer > 0 && payload.AppliedVersion < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
-			h.wg.Add(1)
-			go func() {
-				defer h.wg.Done()
+			h.spawnTracked(func() {
 				pushCtx, pushCancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 				defer pushCancel()
 				_ = h.NotifyMachine(pushCtx, machineID)
-			}()
+			})
 		}
 
 	case protocol.TypeApplyResult:
@@ -659,20 +852,43 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 
 		ctx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 		var (
-			recErr           error
-			affectedMachines []string
+			recErr              error
+			applied             bool
+			newlyExhaustedUsers []domain.User
+			affectedMachines    []string
 		)
-		if ds, ok := h.store.(detailedTrafficStore); ok {
-			applied, newlyInactiveGroups, err := ds.RecordTrafficBatchDetailed(ctx, machineID, payload.ReportID, payload.WindowStart, payload.WindowEnd, records)
-			recErr = err
+		if dsu, ok := h.store.(detailedTrafficUsersStore); ok {
+			var newlyInactiveGroups []string
+			applied, newlyInactiveGroups, newlyExhaustedUsers, recErr = dsu.RecordTrafficBatchWithUsers(ctx, machineID, payload.ReportID, payload.WindowStart, payload.WindowEnd, records)
+			if recErr == nil && applied && len(newlyInactiveGroups) > 0 {
+				affectedMachines = h.bumpMachinesForGroups(ctx, newlyInactiveGroups)
+			}
+		} else if ds, ok := h.store.(detailedTrafficStore); ok {
+			var newlyInactiveGroups []string
+			applied, newlyInactiveGroups, recErr = ds.RecordTrafficBatchDetailed(ctx, machineID, payload.ReportID, payload.WindowStart, payload.WindowEnd, records)
 			if recErr == nil && applied && len(newlyInactiveGroups) > 0 {
 				affectedMachines = h.bumpMachinesForGroups(ctx, newlyInactiveGroups)
 			}
 		} else {
 			recErr = h.store.RecordTrafficBatch(ctx, machineID, payload.ReportID, payload.WindowStart, payload.WindowEnd, records)
+			applied = recErr == nil
 			if recErr == nil && len(records) > 0 {
 				affectedMachines = h.checkQuotaExhaustedMachines(ctx, records)
 			}
+		}
+		if recErr == nil && applied && h.hookBus != nil {
+			for _, u := range newlyExhaustedUsers {
+				h.publishEvent(domain.EventTrafficExceeded, map[string]any{
+					"user_id":             u.ID,
+					"username":            u.Username,
+					"group_id":            u.GroupID,
+					"machine_id":          machineID,
+					"traffic_used_up":     u.TrafficUsedUp,
+					"traffic_used_down":   u.TrafficUsedDown,
+					"traffic_limit_bytes": u.TrafficLimitBytes,
+				})
+			}
+			h.evaluateTrafficAnomaly(ctx, machineID, payload, records)
 		}
 		cancel()
 
@@ -686,15 +902,14 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		_ = h.sendEnvelope(ac, protocol.TypeTrafficAck, machineID, ack)
 
 		if len(affectedMachines) > 0 {
-			h.wg.Add(1)
-			go func(ids []string) {
-				defer h.wg.Done()
+			ids := affectedMachines
+			h.spawnTracked(func() {
 				pushCtx, pushCancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 				defer pushCancel()
 				for _, mid := range ids {
 					_ = h.NotifyMachine(pushCtx, mid)
 				}
-			}(affectedMachines)
+			})
 		}
 
 	case protocol.TypeControlAck:
@@ -718,6 +933,117 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 	default:
 		h.logger.Printf("hub: ignoring unsupported envelope type %q from %s", env.Type, machineID)
 	}
+}
+
+type trafficAnomalyThreshold struct {
+	WindowBytesThreshold int64   `json:"window_bytes_threshold"`
+	BaselineMultiplier   float64 `json:"baseline_multiplier"`
+	MinBaselineSamples   int     `json:"min_baseline_samples"`
+	MinAnomalyBytes      int64   `json:"min_anomaly_bytes"`
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	const maxInt64 = 1<<63 - 1
+	if b <= 0 {
+		return a
+	}
+	if a >= maxInt64-b {
+		return maxInt64
+	}
+	return a + b
+}
+
+func (h *Hub) evaluateTrafficAnomaly(ctx context.Context, machineID string, payload protocol.TrafficReportPayload, records []domain.TrafficUsageRecord) {
+	if h == nil || h.hookBus == nil || h.store == nil || len(records) == 0 {
+		return
+	}
+	var windowTotalBytes int64
+	for _, rec := range records {
+		if rec.UpBytes > 0 {
+			windowTotalBytes = saturatingAddInt64(windowTotalBytes, rec.UpBytes)
+		}
+		if rec.DownBytes > 0 {
+			windowTotalBytes = saturatingAddInt64(windowTotalBytes, rec.DownBytes)
+		}
+	}
+	if windowTotalBytes <= 0 {
+		return
+	}
+
+	rules, err := h.store.ListAlertRules(ctx)
+	if err != nil {
+		return
+	}
+
+	h.trafficBaselineMu.Lock()
+	var prevEWMA float64
+	var prevSamples int
+	if st := h.trafficBaselines[machineID]; st != nil {
+		prevEWMA = st.ewma
+		prevSamples = st.samples
+	}
+	h.trafficBaselineMu.Unlock()
+
+	var matchedRuleIDs []string
+	for _, r := range rules {
+		if !r.Enabled || r.EventType != domain.EventTrafficAnomaly {
+			continue
+		}
+		var th trafficAnomalyThreshold
+		if strings.TrimSpace(r.ThresholdJSON) != "" {
+			if err := json.Unmarshal([]byte(r.ThresholdJSON), &th); err != nil {
+				continue
+			}
+		}
+		minSamples := th.MinBaselineSamples
+		if minSamples <= 0 {
+			minSamples = 3
+		}
+		staticMatch := th.WindowBytesThreshold > 0 && windowTotalBytes >= th.WindowBytesThreshold
+		baselineMatch := th.BaselineMultiplier > 0 &&
+			prevSamples >= minSamples &&
+			prevEWMA > 0 &&
+			float64(windowTotalBytes) >= prevEWMA*th.BaselineMultiplier &&
+			windowTotalBytes >= th.MinAnomalyBytes
+		if staticMatch || baselineMatch {
+			matchedRuleIDs = append(matchedRuleIDs, r.ID)
+		}
+	}
+
+	h.trafficBaselineMu.Lock()
+	if len(matchedRuleIDs) == 0 {
+		st := h.trafficBaselines[machineID]
+		if st == nil {
+			h.trafficBaselines[machineID] = &trafficBaselineState{
+				ewma:    float64(windowTotalBytes),
+				samples: 1,
+			}
+		} else {
+			const ewmaAlpha = 0.2
+			st.ewma = ewmaAlpha*float64(windowTotalBytes) + (1-ewmaAlpha)*st.ewma
+			st.samples++
+		}
+	}
+	h.trafficBaselineMu.Unlock()
+
+	if len(matchedRuleIDs) == 0 {
+		return
+	}
+
+	h.mu.RLock()
+	meta := h.machineMeta[machineID]
+	h.mu.RUnlock()
+
+	h.publishEvent(domain.EventTrafficAnomaly, map[string]any{
+		"machine_id":       machineID,
+		"machine_name":     meta.name,
+		"report_id":        payload.ReportID,
+		"window_start":     payload.WindowStart,
+		"window_end":       payload.WindowEnd,
+		"window_bytes":     windowTotalBytes,
+		"baseline_bytes":   int64(prevEWMA),
+		"matched_rule_ids": matchedRuleIDs,
+	})
 }
 
 func (h *Hub) checkQuotaExhaustedMachines(ctx context.Context, records []domain.TrafficUsageRecord) []string {
@@ -1089,6 +1415,21 @@ func (h *Hub) NotifyMachine(ctx context.Context, machineID string) error {
 	return h.pushDesiredStateToConn(ctx, ac)
 }
 
+// NotifyMachineStrict compiles desired state and pushes sync.desired_state,
+// returning ErrMachineOffline if machineID is not currently connected.
+func (h *Hub) NotifyMachineStrict(ctx context.Context, machineID string) error {
+	if h.closed.Load() {
+		return ErrMachineOffline
+	}
+	h.mu.RLock()
+	ac := h.conns[machineID]
+	h.mu.RUnlock()
+	if ac == nil {
+		return ErrMachineOffline
+	}
+	return h.pushDesiredStateToConn(ctx, ac)
+}
+
 // SendControlAction dispatches an immediate control.action RPC to machineID and awaits control.ack.
 func (h *Hub) SendControlAction(ctx context.Context, machineID, action string, params map[string]string) (*protocol.ControlAckPayload, error) {
 	if err := ctx.Err(); err != nil {
@@ -1189,6 +1530,15 @@ func (h *Hub) DisconnectMachine(machineID string) {
 	if ok {
 		delete(h.conns, machineID)
 	}
+	h.offlineGen[machineID]++
+	if t, exists := h.offlineTimers[machineID]; exists {
+		delete(h.offlineTimers, machineID)
+		if t.Stop() {
+			h.wg.Done()
+		}
+	}
+	delete(h.offlineAlerted, machineID)
+	delete(h.machineMeta, machineID)
 	h.mu.Unlock()
 	if ok && ac != nil {
 		ac.close()
@@ -1209,16 +1559,24 @@ func (h *Hub) ConnectedMachineIDs() []string {
 
 // Close gracefully terminates all active WebSocket sessions and waits for worker goroutines.
 func (h *Hub) Close() error {
+	h.mu.Lock()
 	if !h.closed.CompareAndSwap(false, true) {
+		h.mu.Unlock()
 		return nil
 	}
 	h.cancel()
 
-	h.mu.Lock()
 	conns := make([]*agentConn, 0, len(h.conns))
 	for id, ac := range h.conns {
 		conns = append(conns, ac)
 		delete(h.conns, id)
+	}
+	for id, t := range h.offlineTimers {
+		h.offlineGen[id]++
+		delete(h.offlineTimers, id)
+		if t.Stop() {
+			h.wg.Done()
+		}
 	}
 	h.mu.Unlock()
 

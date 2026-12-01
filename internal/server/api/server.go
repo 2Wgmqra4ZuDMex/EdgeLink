@@ -25,9 +25,11 @@ import (
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
+	"edgelink/internal/server/alert"
 	"edgelink/internal/server/cert"
 	"edgelink/internal/server/cluster"
 	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/entitlement"
 	"edgelink/internal/server/sub"
 )
 
@@ -49,6 +51,9 @@ type Config struct {
 	MasterKey            []byte
 	WebFS                fs.FS
 	CertService          *cert.Service
+	AlertService         *alert.Service
+	HookBus              *entitlement.HookBus
+	ReleaseConfig        ReleaseConfig
 	SessionTTL           time.Duration
 	SubProfileTitle      string
 	CookieSecure         bool
@@ -68,6 +73,8 @@ type Server struct {
 	store     domain.Store
 	hub       *cluster.Hub
 	certSvc   *cert.Service
+	alertSvc  *alert.Service
+	hookBus   *entitlement.HookBus
 	comp      *compiler.Compiler
 	cfg       Config
 	adminPath string
@@ -79,6 +86,24 @@ type Server struct {
 
 	loginMu       sync.Mutex
 	loginAttempts map[string]*loginAttemptState
+
+	chainMu    sync.Mutex
+	chainLocks map[string]*sync.Mutex
+
+	releaseMu                  sync.Mutex
+	releaseFetchMu             sync.Mutex
+	releaseCache               *ReleaseInfo
+	releaseCacheExp            time.Time
+	releaseHTTPClient          *http.Client
+	hasCustomReleaseHTTPClient bool
+	releaseRepo                string
+	releaseAPIBaseURL          string
+	releaseCacheTTL            time.Duration
+	artifactTokenTTL           time.Duration
+	maxArtifactBytes           int64
+
+	artifactMu     sync.Mutex
+	artifactTokens map[string]*artifactProxyEntry
 }
 
 // NormalizeAdminPath ensures a leading "/" and strips any trailing "/" (unless root).
@@ -130,20 +155,34 @@ func NewServer(store domain.Store, hub *cluster.Hub, cfg Config) (*Server, error
 	if certSvc == nil {
 		certSvc = cert.NewService(store, cfg.MasterKey)
 		if hub != nil {
-			certSvc.SetNotifier(hub.NotifyMachine)
+			certSvc.SetNotifier(hub.NotifyMachineStrict)
 		}
 	}
 
-	return &Server{
+	alertSvc := cfg.AlertService
+	if alertSvc == nil {
+		alertSvc = alert.NewService(store, cfg.MasterKey, nil)
+	}
+	hookBus := cfg.HookBus
+	if hookBus == nil && alertSvc != nil {
+		hookBus = alertSvc.HookBus()
+	}
+
+	srv := &Server{
 		store:         store,
 		hub:           hub,
 		certSvc:       certSvc,
+		alertSvc:      alertSvc,
+		hookBus:       hookBus,
 		comp:          compiler.NewCompiler(compiler.WithDecryptKey(cfg.MasterKey)),
 		cfg:           cfg,
 		adminPath:     adminPath,
 		revokedJTIs:   make(map[string]int64),
 		loginAttempts: make(map[string]*loginAttemptState),
-	}, nil
+		chainLocks:    make(map[string]*sync.Mutex),
+	}
+	srv.initUpgradeState(cfg.ReleaseConfig)
+	return srv, nil
 }
 
 // AdminPath returns the normalized stealth admin path prefix.
@@ -186,6 +225,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.hub.HandleAgentOpsWS(w, r, sessionID)
+			return
+		}
+		writeStealth404(w)
+		return
+	}
+
+	if strings.HasPrefix(p, "/agent/artifacts/") {
+		token := strings.TrimPrefix(p, "/agent/artifacts/")
+		if token != "" && !strings.Contains(token, "/") && r.Method == http.MethodGet {
+			s.handleFetchUpgradeArtifact(w, r, token)
 			return
 		}
 		writeStealth404(w)
@@ -524,6 +573,12 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 		s.routeReverseTunnels(w, r, segs[1:])
 	case "wizard":
 		s.routeWizard(w, r, segs[1:])
+	case "chains":
+		s.routeChains(w, r, segs[1:])
+	case "alerts":
+		s.routeAlerts(w, r, segs[1:])
+	case "releases":
+		s.routeReleases(w, r, segs[1:])
 	case "traffic":
 		if len(segs) == 2 && segs[1] == "summary" && r.Method == http.MethodGet {
 			s.handleTrafficSummary(w, r)
@@ -1009,6 +1064,13 @@ func (s *Server) routeMachines(w http.ResponseWriter, r *http.Request, rest []st
 			}
 			s.handleMachineControl(w, r, rest[0])
 			return
+		case "upgrade":
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleUpgradeMachine(w, r, rest[0])
+			return
 		}
 		writeJSONError(w, http.StatusNotFound, "not found")
 	case 3:
@@ -1047,6 +1109,14 @@ func (s *Server) routeMachines(w http.ResponseWriter, r *http.Request, rest []st
 				return
 			}
 			s.handleCloseMachineOpsSession(w, r, rest[0], rest[3])
+			return
+		}
+		if rest[1] == "nginx" && rest[2] == "logs" && rest[3] == "summary" {
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleGetMachineNginxLogSummary(w, r, rest[0])
 			return
 		}
 		writeJSONError(w, http.StatusNotFound, "not found")
@@ -1513,6 +1583,10 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	if err := compiler.ValidateInboundRelayUsers(req.Protocol, settingsJSON, tag); err != nil {
+		writeDomainError(w, err)
+		return
+	}
 
 	enabled := true
 	if req.Enabled != nil {
@@ -1659,6 +1733,10 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 			return
 		}
 		cur.SettingsJSON = sj
+	}
+	if err := compiler.ValidateInboundRelayUsers(cur.Protocol, cur.SettingsJSON, cur.Tag); err != nil {
+		writeDomainError(w, err)
+		return
 	}
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled

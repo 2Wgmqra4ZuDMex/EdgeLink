@@ -181,14 +181,70 @@ export interface AuthLoginResponse {
   username: string;
 }
 
-export type DNSProviderType = "cloudflare" | "alidns" | "dnspod" | "webhook";
+export type DNSProviderType =
+  | "cloudflare"
+  | "alidns"
+  | "dnspod"
+  | "webhook"
+  | "ssh";
 export type ACMEProviderType =
   | "letsencrypt"
   | "letsencrypt_staging"
   | "zerossl"
   | "self_signed"
   | "manual";
-export type DeployerType = "edge_machine" | "webhook" | "local_file";
+export type DeployerType =
+  | "edge_machine"
+  | "cloudflare_ssl"
+  | "aliyun_cdn"
+  | "aliyun_slb"
+  | "aliyun_esa"
+  | "tencent_cdn"
+  | "tencent_clb"
+  | "ssh"
+  | "webhook"
+  | "local_file";
+
+export interface DNSProviderInfo {
+  type: DNSProviderType | string;
+  label: string;
+  required_keys: string[];
+  optional_keys?: string[];
+}
+
+export type DeployProviderCategory = "cluster" | "cloud" | "host" | "webhook";
+export type DeployProviderFieldType =
+  | "machine_select"
+  | "text"
+  | "password"
+  | "number"
+  | "select"
+  | "boolean"
+  | "key_value";
+
+export interface DeployProviderField {
+  key: string;
+  label: string;
+  type: DeployProviderFieldType | string;
+  required: boolean;
+  target: "top_level" | "config" | string;
+  placeholder?: string;
+  description?: string;
+  default_value?: unknown;
+  options?: string[];
+}
+
+export interface DeployProviderInfo {
+  id: DeployerType | string;
+  label: string;
+  description: string;
+  category: DeployProviderCategory | string;
+  credential_provider_type?: DNSProviderType | string;
+  requires_credential: boolean;
+  supports_target_paths: boolean;
+  requires_target_paths: boolean;
+  fields: DeployProviderField[];
+}
 
 export interface AccessCredentialView {
   id: string;
@@ -285,6 +341,17 @@ export type NginxProxyTransport =
   | "splithttp"
   | "http";
 
+export interface HTTPSecurityPolicy {
+  rate_limit_rps?: number;
+  rate_limit_burst?: number;
+  max_conns_per_ip?: number;
+  block_bad_bots?: boolean;
+  block_sensitive_paths?: boolean;
+  ip_blacklist?: string[];
+  ip_whitelist?: string[];
+  access_log_enabled?: boolean;
+}
+
 export interface HTTPDecoyVars {
   upstream_url?: string;
   root_dir?: string;
@@ -294,6 +361,7 @@ export interface HTTPDecoyVars {
   enable_ipv6?: boolean;
   http2?: boolean;
   include_snippets?: string[];
+  security?: HTTPSecurityPolicy;
 }
 
 export interface HTTPTransportRoute {
@@ -314,6 +382,7 @@ export interface HTTPProxyTransportVars {
   enable_ipv6?: boolean;
   http2?: boolean;
   include_snippets?: string[];
+  security?: HTTPSecurityPolicy;
 }
 
 export interface StreamSNIRoute {
@@ -360,7 +429,9 @@ export type MachineControlAction =
   | "reload_dns"
   | "restart_singbox"
   | "reload_singbox"
-  | "check_status";
+  | "check_status"
+  | "upgrade_agent"
+  | "nginx_log_summary";
 
 export interface ControlActionResponse {
   request_id: string;
@@ -415,9 +486,14 @@ export type OutboundType =
   | "direct"
   | "block"
   | "socks"
+  | "http"
   | "vless"
+  | "trojan"
+  | "hysteria2"
+  | "shadowsocks"
   | "wireguard"
-  | "selector";
+  | "selector"
+  | "urltest";
 
 export interface Outbound {
   id: string;
@@ -569,7 +645,7 @@ export interface WizardProtocolsInput {
 
 export interface WizardLandingInboundInput {
   tag?: string;
-  protocol?: "vless" | "trojan" | string;
+  protocol?: "vless" | "trojan" | "hysteria2" | string;
   listen_port?: number;
   tls_mode?: TLSMode;
   transport?: "tcp" | "ws" | string;
@@ -686,4 +762,312 @@ export interface WizardProvisionResponse {
   route_rules: RouteRule[];
   nodes: Node[];
   group_bindings: WizardGroupBinding[];
+}
+
+export interface RuleSetPreset {
+  tag: string;
+  name: string;
+  category: string;
+  type: string;
+  format: string;
+  url: string;
+  description: string;
+}
+
+export interface OutboundTemplateInfo {
+  kind: string;
+  name: string;
+  type: OutboundType;
+  description: string;
+  required_params: string[];
+  optional_params?: string[];
+}
+
+export interface RoutePresetInfo {
+  preset: string;
+  name: string;
+  description: string;
+  default_rule_sets?: string[];
+}
+
+export interface ChainPresetsResponse {
+  outbound_templates: OutboundTemplateInfo[];
+  route_presets: RoutePresetInfo[];
+  rule_sets: RuleSetPreset[];
+}
+
+export type ChainMode =
+  | "edgelink_machine"
+  | "reverse_tunnel"
+  | "warp"
+  | "residential_socks";
+
+export type ChainRouteMode = "ai_split" | "rule_set" | "inbound" | "custom";
+
+export interface ChainHopInput {
+  outbound_id?: string;
+  tag?: string;
+  type?: OutboundType;
+  settings?: Record<string, unknown>;
+  settings_json?: string;
+}
+
+export interface ChainWARPInput {
+  private_key: string;
+  public_key: string;
+  endpoint: string;
+  addresses: string[];
+  reserved?: number[];
+  mtu?: number;
+}
+
+export interface ChainSocksInput {
+  type?: "socks" | "http" | string;
+  server: string;
+  server_port: number;
+  username?: string;
+  password?: string;
+  version?: string;
+}
+
+export interface ChainRequest {
+  mode: ChainMode;
+  entry_machine_id: string;
+  entry_inbound_id?: string;
+  landing_machine_id?: string;
+  landing_inbound_id?: string;
+  landing_inbound?: WizardLandingInboundInput;
+  reverse_tunnel_id?: string;
+  outbound_type?: OutboundType;
+  outbound_tag?: string;
+  detour_outbound_id?: string;
+  hops?: ChainHopInput[];
+  group_outbound_type?: "selector" | "urltest" | OutboundType;
+  group_outbound_tag?: string;
+  warp?: ChainWARPInput;
+  socks?: ChainSocksInput;
+  route_mode?: ChainRouteMode | string;
+  rule_set?: string[];
+  domain_suffix?: string[];
+  domain?: string[];
+  ip_cidr?: string[];
+  route_priority?: number;
+  route_match_json?: string;
+  node_name?: string;
+  server_addr?: string;
+  server_port?: number;
+  rate?: number;
+  tags?: string[];
+  group_ids?: string[];
+}
+
+export type ChainProvisionRequest = ChainRequest;
+
+export interface ChainHopSummary {
+  tag: string;
+  type: OutboundType | string;
+  role: "existing_detour" | "hop" | "landing" | "group" | string;
+  detour_tag?: string;
+  outbound_id?: string;
+}
+
+export interface ChainPlannedResources {
+  inbounds: Inbound[];
+  outbounds: Outbound[];
+  route_rules: RouteRule[];
+  nodes: Node[];
+  group_bindings: WizardGroupBinding[];
+}
+
+export interface ChainSingboxDiffSummary {
+  entry_singbox_sha256: string;
+  landing_singbox_sha256?: string;
+  rule_sets: string[];
+  entry_dns_mode: string;
+  landing_dns_mode?: string;
+  relay_user_injected: boolean;
+}
+
+export interface ChainPreviewResponse {
+  valid: boolean;
+  warnings: string[];
+  mode: ChainMode | string;
+  hops: ChainHopSummary[];
+  entry_machine_id: string;
+  landing_machine_id?: string;
+  planned_resources: ChainPlannedResources;
+  singbox_diff_summary: ChainSingboxDiffSummary;
+}
+
+export interface ChainProvisionResponse {
+  chain_id: string;
+  mode: ChainMode | string;
+  entry_machine_id: string;
+  landing_machine_id?: string;
+  hops: ChainHopSummary[];
+  inbounds: Inbound[];
+  outbounds: Outbound[];
+  route_rules: RouteRule[];
+  nodes: Node[];
+  group_bindings: WizardGroupBinding[];
+}
+
+export interface ChainListItem {
+  chain_id: string;
+  node_id: string;
+  node_name: string;
+  mode: ChainMode | string;
+  entry_machine_id: string;
+  entry_machine_name: string;
+  landing_machine_id?: string;
+  landing_machine_name?: string;
+  reverse_tunnel_id?: string;
+  outbound_tag: string;
+  hop_tags: string[];
+  route_mode: string;
+  rule_sets: string[];
+  status: string;
+  rate: number;
+  visible: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AlertChannelType = "telegram" | "webhook" | "smtp";
+
+export type AlertEventType =
+  | "node.offline"
+  | "node.online"
+  | "traffic.exceeded"
+  | "traffic.anomaly"
+  | "cert.renewed"
+  | "cert.renew_failed"
+  | "agent.upgraded"
+  | "user.created"
+  | "user.updated"
+  | "user.banned"
+  | "entitlement.applied";
+
+export type AlertSeverity = "critical" | "warning" | "info";
+export type AlertDeliveryStatus = "sent" | "failed" | "pending";
+
+export interface AlertChannelView {
+  id: string;
+  name: string;
+  type: AlertChannelType | string;
+  config: Record<string, unknown>;
+  secret_keys?: string[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertChannelInput {
+  name?: string;
+  type?: AlertChannelType | string;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface AlertRuleThreshold {
+  cooldown_sec?: number;
+  window_bytes_threshold?: number;
+  baseline_multiplier?: number;
+  min_baseline_samples?: number;
+  min_anomaly_bytes?: number;
+}
+
+export interface AlertRule {
+  id: string;
+  name: string;
+  event_type: AlertEventType | string;
+  threshold_json: string;
+  channel_ids: string[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertRulePayload {
+  name?: string;
+  event_type?: AlertEventType | string;
+  threshold_json?: string;
+  threshold?: AlertRuleThreshold;
+  channel_ids?: string[];
+  enabled?: boolean;
+}
+
+export interface AlertEvent {
+  id: string;
+  rule_id?: string | null;
+  event_type: AlertEventType | string;
+  severity: AlertSeverity | string;
+  machine_id?: string | null;
+  certificate_id?: string | null;
+  title: string;
+  message: string;
+  delivery_status: AlertDeliveryStatus | string;
+  delivery_error: string;
+  created_at: string;
+}
+
+export interface ReleaseAsset {
+  name: string;
+  os: string;
+  arch: string;
+  download_url: string;
+  sha256: string;
+}
+
+export interface ReleaseInfo {
+  tag_name: string;
+  published_at: string;
+  html_url: string;
+  assets: ReleaseAsset[];
+}
+
+export interface UpgradeMachineRequest {
+  target_version?: string;
+  download_url?: string;
+  sha256?: string;
+  proxy_via_center?: boolean;
+}
+
+export interface UpgradeResult {
+  target_version: string;
+  previous_path: string;
+  backup_path: string;
+  sha256: string;
+  bytes: number;
+  smoke_output: string;
+  restart_pending: boolean;
+}
+
+export interface LogCountEntry {
+  value: string;
+  count: number;
+  blocked_count?: number;
+}
+
+export interface SuspiciousLogEntry {
+  timestamp: string;
+  client_ip: string;
+  method: string;
+  path: string;
+  status: number;
+  user_agent: string;
+  reason: string;
+  file?: string;
+}
+
+export interface AccessLogSummary {
+  window_minutes: number;
+  total_requests: number;
+  blocked_count: number;
+  status_counts: Record<string, number>;
+  top_ips: LogCountEntry[];
+  top_paths: LogCountEntry[];
+  top_user_agents: LogCountEntry[];
+  recent_suspicious: SuspiciousLogEntry[];
+  files_scanned: string[];
 }

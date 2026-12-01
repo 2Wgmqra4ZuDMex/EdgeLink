@@ -24,7 +24,7 @@ jobs:
         run: |
           npm ci
           npx tsc --noEmit
-          node --test src/lib/__tests__/format-and-transport.test.ts
+          node --test src/lib/__tests__/*.test.ts
           npm run build
 
       - name: Upload built web assets
@@ -57,3 +57,27 @@ jobs:
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go test -count=1 ./...
           CGO_ENABLED=1 go test -race -count=1 ./...
+
+  e2e-opaque:
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built web assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run opaque E2E suite
+        run: |
+          CGO_ENABLED=0 go vet -tags=e2e_phase3 ./...
+          CGO_ENABLED=0 go test -tags=e2e_phase3 -count=1 -timeout=15m -run TestOpaqueE2E ./internal/server

@@ -315,3 +315,133 @@ func TestHub_HeartbeatTelemetry_PersistsOwnedTunnelStatusOnly(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 }
+
+func TestHub_ServeConn_ForcesFullSyncForEnabledWSSYamux(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	masterKey, err := crypto.DeriveKey("hub-reconnect-tunnel-secret")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+	const entryTok = "tok-reconnect-entry"
+	entryMachine := &domain.Machine{
+		Name:      "reconnect-entry",
+		Region:    "US",
+		TokenHash: crypto.HashToken(entryTok),
+		DNSMode:   domain.DNSModeSystem,
+	}
+	targetMachine := &domain.Machine{
+		Name:      "reconnect-target",
+		Region:    "CN",
+		TokenHash: crypto.HashToken("tok-reconnect-target"),
+		DNSMode:   domain.DNSModeSystem,
+	}
+	for _, m := range []*domain.Machine{entryMachine, targetMachine} {
+		if err := st.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine(%s): %v", m.Name, err)
+		}
+	}
+
+	targetInbound := &domain.Inbound{
+		MachineID:    targetMachine.ID,
+		Tag:          "nat-vless-in",
+		Protocol:     domain.ProtocolVLESS,
+		Listen:       "127.0.0.1",
+		ListenPort:   24443,
+		TLSMode:      domain.TLSModeNone,
+		SettingsJSON: `{}`,
+		Enabled:      true,
+	}
+	if err := st.CreateInbound(ctx, targetInbound); err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+
+	yamuxEnc, err := compiler.EncryptTunnelSecrets(masterKey, compiler.TunnelSecretBundle{
+		SharedToken: "yamux-reconnect-secret",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets: %v", err)
+	}
+	yamuxTun := &domain.ReverseTunnel{
+		Name:                "reconnect-yamux",
+		EntryMachineID:      entryMachine.ID,
+		TargetMachineID:     targetMachine.ID,
+		Transport:           domain.TunnelTransportWSSYamux,
+		EntryListenEndpoint: "wss://entry.example.com:8443/tunnel",
+		EntryLocalPort:      18443,
+		TargetInboundID:     targetInbound.ID,
+		SecretEnc:           yamuxEnc,
+		Enabled:             true,
+	}
+	if err := st.CreateReverseTunnel(ctx, yamuxTun); err != nil {
+		t.Fatalf("CreateReverseTunnel: %v", err)
+	}
+
+	hub := NewHub(st, compiler.NewCompiler(), WithMasterKey(masterKey))
+	defer func() { _ = hub.Close() }()
+	srv := startInMemoryHubServer(t, hub)
+
+	// 1. Enabled wss_yamux tunnel with AppliedVersion == DesiredVersion forces NeedFullSync = true and pushes sync.desired_state.
+	ws1 := srv.dial(t, nil)
+	sendEnvelope(t, ws1, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   entryTok,
+		AgentVersion:   "0.3.1",
+		AppliedVersion: entryMachine.DesiredVersion,
+	})
+	welcomeEnv1, err := readEnvelopeTimeout(t, ws1, 2*time.Second)
+	if err != nil || welcomeEnv1.Type != protocol.TypeAuthWelcome {
+		_ = ws1.Close()
+		t.Fatalf("expected auth.welcome, got env=%v err=%v", welcomeEnv1, err)
+	}
+	welcome1, err := protocol.DecodePayload[protocol.AuthWelcomePayload](welcomeEnv1)
+	if err != nil {
+		_ = ws1.Close()
+		t.Fatalf("DecodePayload(auth.welcome): %v", err)
+	}
+	if !welcome1.NeedFullSync {
+		_ = ws1.Close()
+		t.Fatalf("expected NeedFullSync=true for enabled wss_yamux machine when AppliedVersion==DesiredVersion (%d)", entryMachine.DesiredVersion)
+	}
+
+	syncEnv1, err := readEnvelopeTimeout(t, ws1, 2*time.Second)
+	_ = ws1.Close()
+	if err != nil || syncEnv1.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("expected sync.desired_state push on reconnect, got env=%v err=%v", syncEnv1, err)
+	}
+	syncPayload1, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](syncEnv1)
+	if err != nil {
+		t.Fatalf("DecodePayload(sync.desired_state): %v", err)
+	}
+	if len(syncPayload1.Tunnels) != 1 || syncPayload1.Tunnels[0].ID != yamuxTun.ID || syncPayload1.Tunnels[0].Secret != "yamux-reconnect-secret" {
+		t.Fatalf("unexpected pushed tunnels on reconnect: %+v", syncPayload1.Tunnels)
+	}
+
+	// 2. Disabled wss_yamux tunnel with AppliedVersion == DesiredVersion leaves NeedFullSync = false and pushes nothing.
+	yamuxTun.Enabled = false
+	if err := st.UpdateReverseTunnel(ctx, yamuxTun); err != nil {
+		t.Fatalf("UpdateReverseTunnel(disable): %v", err)
+	}
+
+	ws2 := srv.dial(t, nil)
+	defer ws2.Close()
+	sendEnvelope(t, ws2, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{
+		MachineToken:   entryTok,
+		AgentVersion:   "0.3.1",
+		AppliedVersion: entryMachine.DesiredVersion,
+	})
+	welcomeEnv2, err := readEnvelopeTimeout(t, ws2, 2*time.Second)
+	if err != nil || welcomeEnv2.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("expected auth.welcome on second connect, got env=%v err=%v", welcomeEnv2, err)
+	}
+	welcome2, err := protocol.DecodePayload[protocol.AuthWelcomePayload](welcomeEnv2)
+	if err != nil {
+		t.Fatalf("DecodePayload(auth.welcome 2): %v", err)
+	}
+	if welcome2.NeedFullSync {
+		t.Fatalf("expected NeedFullSync=false when wss_yamux tunnel is disabled")
+	}
+	if unexpectedEnv, rerr := readEnvelopeTimeout(t, ws2, 150*time.Millisecond); rerr == nil {
+		t.Fatalf("expected no sync push when NeedFullSync=false, got %+v", unexpectedEnv)
+	}
+}

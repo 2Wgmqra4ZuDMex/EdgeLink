@@ -1254,6 +1254,7 @@ func TestCompile_EnforcesSniffAndBlocksCrossMachineResolve(t *testing.T) {
 			{"action resolve", `{"domain":["foo.example"],"action":"resolve"}`},
 			{"action RESOLVE uppercase", `{"domain":["foo.example"],"action":"RESOLVE"}`},
 			{"domain_strategy", `{"domain":["foo.example"],"domain_strategy":"ipv4_only"}`},
+			{"strategy", `{"domain":["foo.example"],"strategy":"ipv4_only"}`},
 		} {
 			t.Run(out.Tag+"_"+badMatch.name, func(t *testing.T) {
 				_, err := c.Compile(context.Background(), compiler.CompileInput{
@@ -1269,4 +1270,580 @@ func TestCompile_EnforcesSniffAndBlocksCrossMachineResolve(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestCompile_SynthesizesRuleSetsAndRelayUsersWithoutEntryResolve(t *testing.T) {
+	c := compiler.NewCompiler()
+	certID := "cert-relay"
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("landing_relay_users_isolated_from_stats_and_deduped", func(t *testing.T) {
+		res, err := c.Compile(context.Background(), compiler.CompileInput{
+			Now:     now,
+			Machine: domain.Machine{ID: "m-land", DNSMode: domain.DNSModeUnboundLocal},
+			CertPaths: map[string]compiler.CertPaths{
+				certID: {CertPath: "/etc/certs/r.crt", KeyPath: "/etc/certs/r.key"},
+			},
+			Inbounds: []compiler.InboundInput{
+				{
+					Inbound: domain.Inbound{
+						ID:         "in-vless",
+						Tag:        "a-vless-land",
+						Protocol:   domain.ProtocolVLESS,
+						ListenPort: 1443,
+						TLSMode:    domain.TLSModeReality,
+						SettingsJSON: `{
+							"reality":{"server_name":"www.apple.com","handshake_port":443,"private_key":"priv-1","short_id":["aa"]},
+							"relay_users":[
+								{"name":"relay-b","uuid":"relay-uuid-b"},
+								{"name":"relay-a","uuid":"relay-uuid-a"},
+								{"name":"relay-dup","uuid":"relay-uuid-a"},
+								{"name":"billed-dup","uuid":"end-user-uuid"}
+							]
+						}`,
+						Enabled: true,
+					},
+					Users: []domain.User{
+						{ID: "u1", UUID: "end-user-uuid"},
+					},
+				},
+				{
+					Inbound: domain.Inbound{
+						ID:            "in-trojan",
+						Tag:           "b-trojan-land",
+						Protocol:      domain.ProtocolTrojan,
+						ListenPort:    2443,
+						TLSMode:       domain.TLSModeACMECert,
+						CertificateID: &certID,
+						SettingsJSON:  `{"server_name":"tr.example.com","relay_users":[{"name":"relay-tr","password":"tr-relay-pw"}]}`,
+						Enabled:       true,
+					},
+				},
+				{
+					Inbound: domain.Inbound{
+						ID:            "in-hy2",
+						Tag:           "c-hy2-land",
+						Protocol:      domain.ProtocolHysteria2,
+						ListenPort:    3443,
+						TLSMode:       domain.TLSModeACMECert,
+						CertificateID: &certID,
+						SettingsJSON:  `{"server_name":"hy2.example.com","relay_users":[{"name":"relay-hy2","password":"hy2-relay-pw"}]}`,
+						Enabled:       true,
+					},
+				},
+				{
+					Inbound: domain.Inbound{
+						ID:           "in-disabled",
+						Tag:          "d-disabled",
+						Protocol:     domain.ProtocolVLESS,
+						ListenPort:   4443,
+						TLSMode:      domain.TLSModeNone,
+						SettingsJSON: `{"relay_users":[{"name":"relay-dis","uuid":"dis-uuid"}]}`,
+						Enabled:      false,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compile landing failed: %v", err)
+		}
+
+		doc := decodeJSONMap(t, res.ConfigJSON)
+		inbounds := doc["inbounds"].([]any)
+		if len(inbounds) != 3 {
+			t.Fatalf("expected 3 enabled inbounds, got %d", len(inbounds))
+		}
+
+		vlessUsers := inbounds[0].(map[string]any)["users"].([]any)
+		if len(vlessUsers) != 3 {
+			t.Fatalf("expected 1 active user + 2 deduplicated relay users, got %d: %#v", len(vlessUsers), vlessUsers)
+		}
+		if vlessUsers[0].(map[string]any)["uuid"] != "end-user-uuid" {
+			t.Fatalf("expected billed end user first, got %#v", vlessUsers[0])
+		}
+		if vlessUsers[1].(map[string]any)["name"] != "relay-a" || vlessUsers[1].(map[string]any)["flow"] != "xtls-rprx-vision" {
+			t.Fatalf("expected sorted relay-a with inherited vision flow, got %#v", vlessUsers[1])
+		}
+		if vlessUsers[2].(map[string]any)["name"] != "relay-b" {
+			t.Fatalf("expected relay-b second, got %#v", vlessUsers[2])
+		}
+
+		trUsers := inbounds[1].(map[string]any)["users"].([]any)
+		if len(trUsers) != 1 || trUsers[0].(map[string]any)["password"] != "tr-relay-pw" {
+			t.Fatalf("expected trojan relay user, got %#v", trUsers)
+		}
+
+		hy2Users := inbounds[2].(map[string]any)["users"].([]any)
+		if len(hy2Users) != 1 || hy2Users[0].(map[string]any)["password"] != "hy2-relay-pw" {
+			t.Fatalf("expected hy2 relay user, got %#v", hy2Users)
+		}
+
+		statsUsers := doc["experimental"].(map[string]any)["v2ray_api"].(map[string]any)["stats"].(map[string]any)["users"].([]any)
+		if len(statsUsers) != 1 || statsUsers[0] != "a-vless-land::end-user-uuid" {
+			t.Fatalf("relay_users leaked into v2ray_api.stats.users: %#v", statsUsers)
+		}
+	})
+
+	t.Run("invalid_relay_users_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			proto    domain.InboundProtocol
+			settings string
+		}{
+			{"non_array", domain.ProtocolVLESS, `{"relay_users":{"uuid":"a"}}`},
+			{"missing_uuid", domain.ProtocolVLESS, `{"relay_users":[{"name":"r1"}]}`},
+			{"missing_password_trojan", domain.ProtocolTrojan, `{"relay_users":[{"name":"r1"}]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := c.Compile(context.Background(), compiler.CompileInput{
+					Machine: domain.Machine{ID: "m1", DNSMode: domain.DNSModeSystem},
+					Inbounds: []compiler.InboundInput{{
+						Inbound: domain.Inbound{
+							ID: "in1", Tag: "in1", Protocol: tc.proto, ListenPort: 10000, TLSMode: domain.TLSModeNone, SettingsJSON: tc.settings, Enabled: true,
+						},
+					}},
+				})
+				if !errors.Is(err, domain.ErrInvalidInput) {
+					t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("entry_rule_set_synthesis_and_legacy_migration", func(t *testing.T) {
+		warpID := "out-warp"
+		_, warpSettings, err := compiler.BuildOutboundTemplate("warp", map[string]any{
+			"private_key": "warp-priv",
+			"public_key":  "warp-pub",
+			"endpoint":    "engage.cloudflareclient.com:2408",
+		})
+		if err != nil {
+			t.Fatalf("BuildOutboundTemplate(warp): %v", err)
+		}
+		warpBytes, _ := json.Marshal(warpSettings)
+
+		_, trojanSettings, err := compiler.BuildOutboundTemplate("relay_trojan", map[string]any{
+			"server":      "land.example.com",
+			"server_port": 443,
+			"password":    "pw",
+			"server_name": "land.example.com",
+		})
+		if err != nil {
+			t.Fatalf("BuildOutboundTemplate(relay_trojan): %v", err)
+		}
+		trBytes, _ := json.Marshal(trojanSettings)
+
+		res, err := c.Compile(context.Background(), compiler.CompileInput{
+			Now:     now,
+			Machine: domain.Machine{ID: "m-entry", DNSMode: domain.DNSModeSystem},
+			Outbounds: []domain.Outbound{
+				{ID: warpID, Tag: "warp-ep", Type: domain.OutboundTypeWireGuard, SettingsJSON: string(warpBytes), Enabled: true},
+				{ID: "out-tr", Tag: "land-trojan", Type: domain.OutboundTypeTrojan, DetourOutboundID: &warpID, SettingsJSON: string(trBytes), Enabled: true},
+				{ID: "out-http", Tag: "res-http", Type: domain.OutboundTypeHTTP, SettingsJSON: `{"server":"1.2.3.4","server_port":8080}`, Enabled: true},
+				{ID: "out-url", Tag: "auto-best", Type: domain.OutboundTypeURLTest, SettingsJSON: `{"outbounds":["land-trojan","res-http"]}`, Enabled: true},
+			},
+			RouteRules: []domain.RouteRule{
+				{
+					ID:          "r-ai",
+					Priority:    10,
+					MatchJSON:   `{"rule_set":["geosite-openai","custom-ai"],"rule_set_urls":{"custom-ai":"https://example.com/custom-ai.srs"}}`,
+					OutboundTag: "land-trojan",
+					Enabled:     true,
+				},
+				{
+					ID:          "r-legacy",
+					Priority:    20,
+					MatchJSON:   `{"geosite":["cn","openai"],"geoip":["cn","private"]}`,
+					OutboundTag: "direct",
+					Enabled:     true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compile entry failed: %v", err)
+		}
+
+		raw := string(res.ConfigJSON)
+		if strings.Contains(raw, `"geosite"`) || strings.Contains(raw, `"geoip"`) || strings.Contains(raw, `"rule_set_urls"`) || strings.Contains(raw, `"download_detour"`) {
+			t.Fatalf("compiled config leaked deprecated/helper keys: %s", raw)
+		}
+
+		doc := decodeJSONMap(t, res.ConfigJSON)
+		httpClients, ok := doc["http_clients"].([]any)
+		if !ok || len(httpClients) != 1 || httpClients[0].(map[string]any)["tag"] != "default" {
+			t.Fatalf("expected sing-box 1.14 http_clients default, got %#v", doc["http_clients"])
+		}
+
+		route := doc["route"].(map[string]any)
+		if route["default_http_client"] != "default" {
+			t.Fatalf("expected route.default_http_client=default, got %v", route["default_http_client"])
+		}
+
+		rsDefs := route["rule_set"].([]any)
+		if len(rsDefs) != 4 {
+			t.Fatalf("expected 4 deduplicated rule_sets, got %d: %#v", len(rsDefs), rsDefs)
+		}
+		var tags []string
+		for _, item := range rsDefs {
+			m := item.(map[string]any)
+			if m["type"] != "remote" || m["format"] != "binary" {
+				t.Fatalf("unexpected rule_set format: %#v", m)
+			}
+			tags = append(tags, m["tag"].(string))
+		}
+		if tags[0] != "custom-ai" || tags[1] != "geoip-cn" || tags[2] != "geosite-cn" || tags[3] != "geosite-openai" {
+			t.Fatalf("unexpected sorted rule_set tags: %v", tags)
+		}
+
+		rules := route["rules"].([]any)
+		if rules[0].(map[string]any)["action"] != "sniff" {
+			t.Fatalf("route.rules[0] must be sniff, got %#v", rules[0])
+		}
+		rLegacy := rules[2].(map[string]any)
+		if rLegacy["ip_is_private"] != true {
+			t.Fatalf("expected geoip:[\"private\"] migrated to ip_is_private:true, got %#v", rLegacy)
+		}
+
+		// Unknown rule_set without custom URL fails closed.
+		_, err = c.Compile(context.Background(), compiler.CompileInput{
+			Machine: domain.Machine{ID: "m-bad-rs", DNSMode: domain.DNSModeSystem},
+			RouteRules: []domain.RouteRule{
+				{ID: "r-unk", Priority: 1, MatchJSON: `{"rule_set":["totally-unknown-tag"]}`, OutboundTag: "direct", Enabled: true},
+			},
+		})
+		if !errors.Is(err, domain.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for unknown rule_set tag, got %v", err)
+		}
+
+		// Unsupported outbound type fails closed.
+		_, err = c.Compile(context.Background(), compiler.CompileInput{
+			Machine: domain.Machine{ID: "m-bad-out", DNSMode: domain.DNSModeSystem},
+			Outbounds: []domain.Outbound{
+				{ID: "o1", Tag: "bad", Type: domain.OutboundType("vmess"), Enabled: true},
+			},
+		})
+		if !errors.Is(err, domain.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for unsupported outbound type, got %v", err)
+		}
+	})
+
+	t.Run("colliding_relay_user_names_deterministic_regardless_of_input_order", func(t *testing.T) {
+		compileOrder := func(settings string) (string, string) {
+			res, err := c.Compile(context.Background(), compiler.CompileInput{
+				Now:     now,
+				Machine: domain.Machine{ID: "m-order", DNSMode: domain.DNSModeSystem},
+				Inbounds: []compiler.InboundInput{{
+					Inbound: domain.Inbound{
+						ID: "in1", Tag: "in1", Protocol: domain.ProtocolVLESS, ListenPort: 1443,
+						TLSMode: domain.TLSModeNone, SettingsJSON: settings, Enabled: true,
+					},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("compile failed: %v", err)
+			}
+			return res.SHA256, string(res.ConfigJSON)
+		}
+
+		sha1, json1 := compileOrder(`{"relay_users":[{"name":"dup","uuid":"u1"},{"name":"dup","uuid":"u2"}]}`)
+		sha2, json2 := compileOrder(`{"relay_users":[{"name":"dup","uuid":"u2"},{"name":"dup","uuid":"u1"}]}`)
+		if sha1 != sha2 || json1 != json2 {
+			t.Fatalf("colliding relay_users input order changed compiled output:\nsha1=%s\nsha2=%s\njson1=%s\njson2=%s", sha1, sha2, json1, json2)
+		}
+	})
+
+	t.Run("conflicting_rule_set_urls_fail_closed", func(t *testing.T) {
+		_, err := c.Compile(context.Background(), compiler.CompileInput{
+			Now:     now,
+			Machine: domain.Machine{ID: "m-conflict-rs", DNSMode: domain.DNSModeSystem},
+			RouteRules: []domain.RouteRule{
+				{
+					ID: "r1", Priority: 1, OutboundTag: "direct", Enabled: true,
+					MatchJSON: `{"rule_set":["custom-x"],"rule_set_urls":{"custom-x":"https://example.com/a.srs"}}`,
+				},
+				{
+					ID: "r2", Priority: 2, OutboundTag: "direct", Enabled: true,
+					MatchJSON: `{"rule_set":["custom-x"],"rule_set_urls":{"custom-x":"https://example.com/b.srs"}}`,
+				},
+			},
+		})
+		if !errors.Is(err, domain.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput on conflicting rule_set_urls, got %v", err)
+		}
+	})
+
+	t.Run("direct_outbound_with_detour_rejects_resolve_and_domain_strategy", func(t *testing.T) {
+		socksID := "out-socks"
+		for _, matchJSON := range []string{
+			`{"action":"resolve","domain":["example.com"]}`,
+			`{"domain_strategy":"ipv4_only","domain":["example.com"]}`,
+		} {
+			_, err := c.Compile(context.Background(), compiler.CompileInput{
+				Now:     now,
+				Machine: domain.Machine{ID: "m-detour-direct", DNSMode: domain.DNSModeSystem},
+				Outbounds: []domain.Outbound{
+					{ID: socksID, Tag: "s1", Type: domain.OutboundTypeSocks, SettingsJSON: `{"server":"1.2.3.4","server_port":1080}`, Enabled: true},
+					{ID: "out-dir", Tag: "chained-direct", Type: domain.OutboundTypeDirect, DetourOutboundID: &socksID, SettingsJSON: `{}`, Enabled: true},
+				},
+				RouteRules: []domain.RouteRule{
+					{ID: "r1", Priority: 1, OutboundTag: "chained-direct", MatchJSON: matchJSON, Enabled: true},
+				},
+			})
+			if !errors.Is(err, domain.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for %s on detoured direct outbound, got %v", matchJSON, err)
+			}
+		}
+	})
+
+	t.Run("direct_outbound_with_override_address_or_port_rejects_resolve_and_domain_strategy", func(t *testing.T) {
+		for _, settings := range []string{
+			`{"override_address":"127.0.0.1","override_port":18443}`,
+			`{"override_address":"127.0.0.1"}`,
+			`{"override_port":18443}`,
+		} {
+			for _, matchJSON := range []string{
+				`{"action":"resolve","domain":["example.com"]}`,
+				`{"action":" ReSoLvE ","domain":["example.com"]}`,
+				`{"domain_strategy":"ipv4_only","domain":["example.com"]}`,
+			} {
+				_, err := c.Compile(context.Background(), compiler.CompileInput{
+					Now:     now,
+					Machine: domain.Machine{ID: "m-override-direct", DNSMode: domain.DNSModeSystem},
+					Outbounds: []domain.Outbound{
+						{ID: "out-dir-ov", Tag: "tun-direct", Type: domain.OutboundTypeDirect, SettingsJSON: settings, Enabled: true},
+					},
+					RouteRules: []domain.RouteRule{
+						{ID: "r1", Priority: 1, OutboundTag: "tun-direct", MatchJSON: matchJSON, Enabled: true},
+					},
+				})
+				if !errors.Is(err, domain.ErrInvalidInput) {
+					t.Fatalf("expected ErrInvalidInput for settings=%s match=%s, got %v", settings, matchJSON, err)
+				}
+			}
+		}
+
+		// Plain direct outbound without override_address/override_port or detour still allows resolve/domain_strategy.
+		if _, err := c.Compile(context.Background(), compiler.CompileInput{
+			Now:     now,
+			Machine: domain.Machine{ID: "m-plain-direct", DNSMode: domain.DNSModeSystem},
+			Outbounds: []domain.Outbound{
+				{ID: "out-dir-plain", Tag: "plain-direct", Type: domain.OutboundTypeDirect, SettingsJSON: `{}`, Enabled: true},
+			},
+			RouteRules: []domain.RouteRule{
+				{ID: "r1", Priority: 1, OutboundTag: "plain-direct", MatchJSON: `{"action":"resolve","domain":["example.com"]}`, Enabled: true},
+			},
+		}); err != nil {
+			t.Fatalf("plain direct outbound should allow resolve, got %v", err)
+		}
+	})
+}
+
+func TestCompile_AdversarialTier5Hardening(t *testing.T) {
+	c := compiler.NewCompiler()
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("relay_users_multi_way_and_end_user_name_collisions_stay_strictly_unique", func(t *testing.T) {
+		u1 := "11111111-1111-1111-1111-111111111111"
+		u2 := "22222222-2222-2222-2222-222222222222"
+		u3 := "33333333-3333-3333-3333-333333333333"
+		u4 := "44444444-4444-4444-4444-444444444444"
+		uEnd := "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+
+		settingsObj := map[string]any{
+			"relay_users": []map[string]any{
+				{"name": "dup", "uuid": u1},
+				{"name": "relay::dup::" + u3, "uuid": u2},
+				{"name": "dup", "uuid": u3},
+				// Collides with ScopedStatsUserName("in-coll", uEnd) AND pre-claims the first fallback!
+				{"name": "in-coll::" + uEnd, "uuid": u4},
+			},
+		}
+		sb, err := json.Marshal(settingsObj)
+		if err != nil {
+			t.Fatalf("marshal settings: %v", err)
+		}
+
+		res, err := c.Compile(context.Background(), compiler.CompileInput{
+			Now:     now,
+			Machine: domain.Machine{ID: "m-coll", DNSMode: domain.DNSModeSystem},
+			Inbounds: []compiler.InboundInput{{
+				Inbound: domain.Inbound{
+					ID:           "in-coll",
+					Tag:          "in-coll",
+					Protocol:     domain.ProtocolVLESS,
+					ListenPort:   1443,
+					TLSMode:      domain.TLSModeNone,
+					SettingsJSON: string(sb),
+					Enabled:      true,
+				},
+				Users: []domain.User{{ID: "u-end", UUID: uEnd}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+
+		doc := decodeJSONMap(t, res.ConfigJSON)
+		inbs := doc["inbounds"].([]any)
+		users := inbs[0].(map[string]any)["users"].([]any)
+		if len(users) != 5 {
+			t.Fatalf("expected 5 users (1 end + 4 relay), got %d: %#v", len(users), users)
+		}
+		seenNames := make(map[string]int, len(users))
+		for _, rawU := range users {
+			u := rawU.(map[string]any)
+			name, _ := u["name"].(string)
+			if name == "" {
+				t.Fatalf("empty user name in %#v", u)
+			}
+			seenNames[name]++
+		}
+		for name, count := range seenNames {
+			if count != 1 {
+				t.Fatalf("duplicate compiled user name %q (count=%d) in %#v", name, count, users)
+			}
+		}
+		statsUsers := doc["experimental"].(map[string]any)["v2ray_api"].(map[string]any)["stats"].(map[string]any)["users"].([]any)
+		if len(statsUsers) != 1 || statsUsers[0] != "in-coll::"+uEnd {
+			t.Fatalf("expected only end-user in stats.users, got %#v", statsUsers)
+		}
+	})
+
+	t.Run("settings_json_detour_rejected_across_self_cycle_and_direct", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			outbounds []domain.Outbound
+		}{
+			{
+				name: "self_detour",
+				outbounds: []domain.Outbound{
+					{ID: "o1", Tag: "self-detour", Type: domain.OutboundTypeSocks, SettingsJSON: `{"server":"198.51.100.2","server_port":1080,"detour":"self-detour"}`, Enabled: true},
+				},
+			},
+			{
+				name: "cycle_via_settings_detour",
+				outbounds: []domain.Outbound{
+					{ID: "o1", Tag: "a", Type: domain.OutboundTypeSocks, SettingsJSON: `{"server":"198.51.100.2","server_port":1080,"detour":"b"}`, Enabled: true},
+					{ID: "o2", Tag: "b", Type: domain.OutboundTypeSocks, SettingsJSON: `{"server":"198.51.100.3","server_port":1080,"detour":"a"}`, Enabled: true},
+				},
+			},
+			{
+				name: "direct_with_settings_detour",
+				outbounds: []domain.Outbound{
+					{ID: "o1", Tag: "proxy-a", Type: domain.OutboundTypeSocks, SettingsJSON: `{"server":"198.51.100.2","server_port":1080}`, Enabled: true},
+					{ID: "o2", Tag: "fake-direct", Type: domain.OutboundTypeDirect, SettingsJSON: `{"detour":"proxy-a"}`, Enabled: true},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := c.Compile(context.Background(), compiler.CompileInput{
+					Now:       now,
+					Machine:   domain.Machine{ID: "m-detour-bypass", DNSMode: domain.DNSModeSystem},
+					Outbounds: tc.outbounds,
+				})
+				if !errors.Is(err, domain.ErrInvalidInput) {
+					t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("selector_urltest_detour_target_and_group_validation", func(t *testing.T) {
+		selID := "o-sel"
+		urlID := "o-url"
+		socksOut := domain.Outbound{ID: "o-socks", Tag: "socks-1", Type: domain.OutboundTypeSocks, SettingsJSON: `{"server":"198.51.100.2","server_port":1080}`, Enabled: true}
+
+		for _, tc := range []struct {
+			name      string
+			outbounds []domain.Outbound
+		}{
+			{
+				name: "detour_targeting_selector",
+				outbounds: []domain.Outbound{
+					socksOut,
+					{ID: selID, Tag: "sel-ok", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":["socks-1"]}`, Enabled: true},
+					{ID: "o-bad", Tag: "via-sel", Type: domain.OutboundTypeSocks, DetourOutboundID: &selID, SettingsJSON: `{"server":"198.51.100.3","server_port":1080}`, Enabled: true},
+				},
+			},
+			{
+				name: "detour_targeting_urltest",
+				outbounds: []domain.Outbound{
+					socksOut,
+					{ID: urlID, Tag: "url-ok", Type: domain.OutboundTypeURLTest, SettingsJSON: `{"outbounds":["socks-1"]}`, Enabled: true},
+					{ID: "o-bad", Tag: "via-url", Type: domain.OutboundTypeSocks, DetourOutboundID: &urlID, SettingsJSON: `{"server":"198.51.100.3","server_port":1080}`, Enabled: true},
+				},
+			},
+			{
+				name: "missing_group_member",
+				outbounds: []domain.Outbound{
+					{ID: selID, Tag: "sel-miss", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":["nonexistent"]}`, Enabled: true},
+				},
+			},
+			{
+				name: "empty_group_outbounds",
+				outbounds: []domain.Outbound{
+					{ID: selID, Tag: "sel-empty", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":[]}`, Enabled: true},
+				},
+			},
+			{
+				name: "group_self_reference",
+				outbounds: []domain.Outbound{
+					{ID: selID, Tag: "sel-self", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":["sel-self"]}`, Enabled: true},
+				},
+			},
+			{
+				name: "group_default_not_in_outbounds",
+				outbounds: []domain.Outbound{
+					socksOut,
+					{ID: selID, Tag: "sel-bad-def", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":["socks-1"],"default":"direct"}`, Enabled: true},
+				},
+			},
+			{
+				name: "cross_group_cycle_selector_urltest",
+				outbounds: []domain.Outbound{
+					{ID: selID, Tag: "grp-a", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":["grp-b"]}`, Enabled: true},
+					{ID: urlID, Tag: "grp-b", Type: domain.OutboundTypeURLTest, SettingsJSON: `{"outbounds":["grp-a"]}`, Enabled: true},
+				},
+			},
+			{
+				name: "group_member_builtin_block",
+				outbounds: []domain.Outbound{
+					socksOut,
+					{ID: selID, Tag: "sel-blk", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":["socks-1","block"]}`, Enabled: true},
+				},
+			},
+			{
+				name: "group_member_custom_block_outbound",
+				outbounds: []domain.Outbound{
+					socksOut,
+					{ID: "o-blk", Tag: "blk-custom", Type: domain.OutboundTypeBlock, SettingsJSON: `{}`, Enabled: true},
+					{ID: urlID, Tag: "url-blk", Type: domain.OutboundTypeURLTest, SettingsJSON: `{"outbounds":["socks-1","blk-custom"]}`, Enabled: true},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := c.Compile(context.Background(), compiler.CompileInput{
+					Now:       now,
+					Machine:   domain.Machine{ID: "m-grp", DNSMode: domain.DNSModeSystem},
+					Outbounds: tc.outbounds,
+				})
+				if !errors.Is(err, domain.ErrInvalidInput) {
+					t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
+				}
+			})
+		}
+
+		// Valid nested acyclic group DAG (selector -> urltest -> socks + direct) compiles cleanly.
+		if _, err := c.Compile(context.Background(), compiler.CompileInput{
+			Now:     now,
+			Machine: domain.Machine{ID: "m-grp-ok", DNSMode: domain.DNSModeSystem},
+			Outbounds: []domain.Outbound{
+				socksOut,
+				{ID: urlID, Tag: "grp-url", Type: domain.OutboundTypeURLTest, SettingsJSON: `{"outbounds":["socks-1","direct"]}`, Enabled: true},
+				{ID: selID, Tag: "grp-sel", Type: domain.OutboundTypeSelector, SettingsJSON: `{"outbounds":["grp-url","direct"],"default":"grp-url"}`, Enabled: true},
+			},
+		}); err != nil {
+			t.Fatalf("expected valid acyclic group DAG to compile, got %v", err)
+		}
+	})
 }

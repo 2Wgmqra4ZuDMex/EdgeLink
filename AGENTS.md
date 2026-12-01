@@ -3,6 +3,7 @@
 ## Terminology & Communication
 - Follow [GLOSSARY.md](./GLOSSARY.md) domain terms consistently.
 - When communicating in Chinese, refer to `edgelink-server` as **中心节点 / 中心服务器** and `edgelink-agent` as **边缘节点 / 边缘服务器** (avoid Master/Slave).
+- When presenting plans, task prompts, or architecture trade-offs to the user in Chinese, summarize user-visible capabilities, affected servers, and safety guardrails in plain everyday Chinese instead of raw English or code jargon.
 
 ## Public Repository & Secret Hygiene
 - This Git repository is public. Never commit `.env`, private SSH keys, `MASTER_SECRET`, DNS provider API tokens, or local `.agents/` files.
@@ -23,8 +24,11 @@
 - Per RFC 6125, a wildcard certificate (`*.example.com`) covers single-level subdomains (`node.example.com`) and does **not** cover the bare apex domain (`example.com`).
 - Never auto-fill or normalize wildcard cert SNI / WS Host to the bare apex domain; preserve concrete subdomains (see `resolveCertSNI` in `web/src/components/inbounds/inbound-form-dialog.tsx`).
 
-## Edge DNS Mode Safety Guardrail
-- Do not switch an Edge Node's `dns_mode` to `unbound_local` or `knot_local` unless a local resolver is verified listening on `127.0.0.1:53` (until Phase 2.3 `DNSManager` auto-management is implemented).
+## Edge Recursive DNS (Unbound) & Cross-Machine Resolution Invariant
+- Managed Unbound configs must always hard-lock `interface: 127.0.0.1`, `port: 53`, `access-control: 0.0.0.0/0 refuse`, and `do-ip6: no` (unless IPv6 is explicitly opted in). Custom Unbound directives (`dns_settings_json.custom_conf`) must be validated via a strict fail-closed safe-tuning allowlist (never a denylist).
+- On Debian/Ubuntu, on-demand `unbound` installation with `--no-install-recommends` must explicitly include `dns-root-data` so `/var/lib/unbound/root.key` is present for `unbound-checkconf`.
+- Apply DNS **before** `sing-box` in Agent desired-state reconciliation; if `unbound-checkconf`, reload, or the `127.0.0.1:53` probe fails, roll back and abort without switching `sing-box` to `127.0.0.1:53`.
+- Preserve cross-machine domain resolution: keep `{"action": "sniff"}` as route rule 0 and reject `"action": "resolve"` on rules targeting non-direct proxy/tunnel outbounds so final DNS lookup runs on the landing node.
 
 ## Edge Nginx & On-Demand Infra Invariant
 - Debian 12 (`nginx 1.22.1`) and Ubuntu 24.04 (`nginx 1.24.0`) stock Nginx do **not** support standalone `http2 on;` (introduced in Nginx `1.25.1`). Adapt HTTP/2 directives to the node's reported `nginx_version` (`listen <port> ssl http2;` for `< 1.25.1`, `http2 on;` for `>= 1.25.1`) rather than assuming `>= 1.25.1`.
@@ -32,6 +36,11 @@
 - Never emit `default_server` on generated port-80 blocks so EdgeLink coexists safely with stock `/etc/nginx/sites-enabled/default`.
 - Keep managed Nginx files isolated under `/etc/edgelink/nginx/{http,stream,snippets}`, never modify or delete host-owned sites, and include any touched host include bridge (`nginx.conf` / `conf.d/zz-edgelink-http.conf`) in the atomic byte-for-byte rollback snapshot.
 - On-demand Edge infra auto-install (`nginx` + stream module, and Phase 2.3 `unbound`) must **only** run when enabled configs exist for that machine, using `DEBIAN_FRONTEND=noninteractive` with a bounded timeout; unconfigured/pure-proxy machines must skip without invoking package managers.
+
+## NAT/Residential Ops Plane & Reverse Tunnel Invariant
+- Ephemeral ops sessions (`web_pty` / `reverse_ssh_tcp`) must remain strictly gated by `machines.ops_ssh_enabled`, bounded TTL (`60–3600s`), `ops_audit_logs`, and a hardcoded `127.0.0.1:22`-only allowlist enforced on **both** Center and Agent.
+- Data-plane reverse tunnels (`wireguard` / `wss_yamux`) must connect peer-to-peer between Entry and NAT Target (never routing proxy traffic through Center) and restrict Target dialing strictly to its allowlisted local loopback `sing-box` inbound port.
+- Persist or re-sync long-lived edge runtime state (including `DesiredTunnels` alongside `SingboxConfig` / `PortHops`) across converged agent restarts so a local daemon restart never drops active tunnels.
 
 ## Frontend (`web/`) Stack & UX Invariant
 - `web/` uses shadcn/ui v4 primitives backed by `@base-ui/react`: always use the `render={...}` prop (never Radix `asChild`).
@@ -41,4 +50,6 @@
 - Keep existing Phase 1 HTTP APIs (including `GET /api/traffic/logs`) and `internal/pkg/protocol` WebSocket frames backwards-compatible.
 - Before claiming backend or frontend work complete, run and confirm:
   - Backend: `CGO_ENABLED=0 go vet ./...` and `CGO_ENABLED=0 go test -count=1 ./...`
+  - Pre-release race check: `CGO_ENABLED=1 go test -race -count=1 ./internal/agent/ops ./internal/agent/dnsmgr ./internal/agent/tunnel ./internal/server/cluster ./internal/server`
+  - Cross-platform test sockets: on Windows, never assume a single free ephemeral TCP port is bindable on UDP (Hyper-V/WinNAT excluded port ranges); retry/probe paired ports cleanly.
   - Frontend (`web/`): `npx tsc --noEmit`, `node --test src/lib/__tests__/*.test.ts`, and `npm run build`

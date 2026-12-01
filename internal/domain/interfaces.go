@@ -149,6 +149,22 @@ type Store interface {
 	UpdateNginxConfig(ctx context.Context, cfg *NginxConfig) error
 	DeleteNginxConfig(ctx context.Context, id string) error
 
+	// Alerting
+	CreateAlertChannel(ctx context.Context, ch *AlertChannel) error
+	GetAlertChannel(ctx context.Context, id string) (*AlertChannel, error)
+	ListAlertChannels(ctx context.Context) ([]AlertChannel, error)
+	UpdateAlertChannel(ctx context.Context, ch *AlertChannel) error
+	DeleteAlertChannel(ctx context.Context, id string) error
+
+	CreateAlertRule(ctx context.Context, rule *AlertRule) error
+	GetAlertRule(ctx context.Context, id string) (*AlertRule, error)
+	ListAlertRules(ctx context.Context) ([]AlertRule, error)
+	UpdateAlertRule(ctx context.Context, rule *AlertRule) error
+	DeleteAlertRule(ctx context.Context, id string) error
+
+	CreateAlertEvent(ctx context.Context, ev *AlertEvent) error
+	ListAlertEvents(ctx context.Context, limit int) ([]AlertEvent, error)
+
 	Close() error
 }
 

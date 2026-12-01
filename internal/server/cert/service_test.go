@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
+	"edgelink/internal/server/entitlement"
 	"edgelink/internal/server/store/sqlite"
 )
 
@@ -384,5 +386,383 @@ func TestBuildMachineCerts_IncludesNginxOnlyCertificates(t *testing.T) {
 	}
 	if len(notified) != 1 || notified[0] != m1.ID {
 		t.Fatalf("notified = %v, want [%s]", notified, m1.ID)
+	}
+}
+
+type failingTestIssuer struct{}
+
+func (failingTestIssuer) Obtain(_ context.Context, _ ObtainRequest) (*IssuedCert, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestService_HookBusEventsAndEmptyConfigFallback(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "hookbus.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	key, _ := crypto.DeriveKey("hookbus-test-key")
+
+	bus := entitlement.NewHookBus(16)
+	defer bus.Close()
+
+	var mu sync.Mutex
+	var eventTypes []domain.EventType
+	bus.Subscribe(func(e domain.Event) {
+		mu.Lock()
+		eventTypes = append(eventTypes, e.Type)
+		mu.Unlock()
+	})
+
+	svc := NewService(st, key, WithIssuer(&stubIssuer{}), WithHookBus(bus))
+
+	// 1. IssueOrRenew success emits EventCertRenewed.
+	cOK, err := svc.CreateCertificate(ctx, CertificateInput{
+		Domains:      []string{"ok.example.com"},
+		ACMEProvider: "self_signed",
+		IssueNow:     false,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	if _, err := svc.IssueOrRenew(ctx, cOK.ID); err != nil {
+		t.Fatalf("IssueOrRenew success: %v", err)
+	}
+
+	// 2. Empty-string keys in config_json do not shadow credential values.
+	sshCred, err := svc.CreateCredential(ctx, "ssh-cred", "ssh", map[string]string{
+		"host":                 "198.51.100.20",
+		"port":                 "22",
+		"username":             "deploy",
+		"password":             "secret-pass",
+		"host_key_fingerprint": "SHA256:testfp",
+	})
+	if err != nil {
+		t.Fatalf("CreateCredential ssh: %v", err)
+	}
+	err = svc.CreateDeployment(ctx, &domain.CertDeployment{
+		CertificateID:  cOK.ID,
+		DeployerType:   "ssh",
+		TargetPathCert: "/etc/ssl/ok.crt",
+		TargetPathKey:  "/etc/ssl/ok.key",
+		AccessID:       &sshCred.ID,
+		ConfigJSON:     `{"host_key_fingerprint":"","post_command":""}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment ssh with blank override should fall back to credential: %v", err)
+	}
+
+	// 3. TriggerDeployment failure emits EventCertRenewFailed.
+	badWhCfg, _ := json.Marshal(map[string]any{"url": "http://127.0.0.1:1/unreachable"})
+	badDep := &domain.CertDeployment{
+		CertificateID: cOK.ID,
+		DeployerType:  "webhook",
+		ConfigJSON:    string(badWhCfg),
+	}
+	if err := svc.CreateDeployment(ctx, badDep); err != nil {
+		t.Fatalf("CreateDeployment webhook: %v", err)
+	}
+	if _, err := svc.TriggerDeployment(ctx, badDep.ID); err == nil {
+		t.Fatalf("expected TriggerDeployment failure")
+	}
+
+	// 4. ACME renew failure emits EventCertRenewFailed.
+	failSvc := NewService(st, key, WithIssuer(failingTestIssuer{}), WithHookBus(bus))
+	cFail, err := failSvc.CreateCertificate(ctx, CertificateInput{
+		Domains:      []string{"fail.example.com"},
+		ACMEProvider: "letsencrypt",
+		IssueNow:     false,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate fail: %v", err)
+	}
+	if _, err := failSvc.IssueOrRenew(ctx, cFail.ID); err == nil {
+		t.Fatalf("expected IssueOrRenew ACME failure")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(eventTypes)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(eventTypes) != 3 ||
+		eventTypes[0] != domain.EventCertRenewed ||
+		eventTypes[1] != domain.EventCertRenewFailed ||
+		eventTypes[2] != domain.EventCertRenewFailed {
+		t.Fatalf("unexpected HookBus events: %v", eventTypes)
+	}
+}
+
+func TestService_ConfigJSONNullAndInvalidHandling(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "nullcfg.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	key, err := crypto.DeriveKey("nullcfg-test-key")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+
+	bus := entitlement.NewHookBus(16)
+	defer bus.Close()
+
+	var mu sync.Mutex
+	var failedEvents int
+	bus.Subscribe(func(e domain.Event) {
+		if e.Type == domain.EventCertRenewFailed {
+			mu.Lock()
+			failedEvents++
+			mu.Unlock()
+		}
+	})
+
+	svc := NewService(st, key, WithIssuer(&stubIssuer{}), WithHookBus(bus))
+	c, err := svc.CreateCertificate(ctx, CertificateInput{
+		Domains:      []string{"nullcfg.example.com"},
+		ACMEProvider: "self_signed",
+		IssueNow:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+
+	outDir := t.TempDir()
+	certPath := filepath.Join(outDir, "fullchain.pem")
+	keyPath := filepath.Join(outDir, "privkey.pem")
+
+	// 1. CreateDeployment must reject config_json: "null" with ErrInvalidInput (no nil-map panic).
+	err = svc.CreateDeployment(ctx, &domain.CertDeployment{
+		CertificateID:  c.ID,
+		DeployerType:   "local_file",
+		TargetPathCert: certPath,
+		TargetPathKey:  keyPath,
+		ConfigJSON:     "null",
+	})
+	if !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("CreateDeployment(config_json=null) err = %v, want ErrInvalidInput", err)
+	}
+
+	// 2. Persisted config_json: "null" on local_file must not panic in TriggerDeployment.
+	localDep := &domain.CertDeployment{
+		CertificateID:  c.ID,
+		DeployerType:   "local_file",
+		TargetPathCert: certPath,
+		TargetPathKey:  keyPath,
+		ConfigJSON:     "null",
+	}
+	if err := st.CreateCertDeployment(ctx, localDep); err != nil {
+		t.Fatalf("store.CreateCertDeployment local_file: %v", err)
+	}
+	res, err := svc.TriggerDeployment(ctx, localDep.ID)
+	if err != nil || res.Status != "deployed" {
+		t.Fatalf("TriggerDeployment(local_file, config_json=null) = (%+v, %v), want deployed", res, err)
+	}
+
+	// 3. Persisted config_json: "null" on webhook (missing url) must not panic and must mark error + emit event.
+	whNullDep := &domain.CertDeployment{
+		CertificateID: c.ID,
+		DeployerType:  "webhook",
+		ConfigJSON:    "null",
+	}
+	if err := st.CreateCertDeployment(ctx, whNullDep); err != nil {
+		t.Fatalf("store.CreateCertDeployment webhook null: %v", err)
+	}
+	res, err = svc.TriggerDeployment(ctx, whNullDep.ID)
+	if !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("TriggerDeployment(webhook, config_json=null) err = %v, want ErrInvalidInput", err)
+	}
+	if res == nil || res.Status != "error" || res.LastError == "" {
+		t.Fatalf("expected error status persisted for webhook null config, got %+v", res)
+	}
+
+	// 4. Persisted malformed config_json must return explicit ErrInvalidInput and mark error.
+	badJSONDep := &domain.CertDeployment{
+		CertificateID: c.ID,
+		DeployerType:  "webhook",
+		ConfigJSON:    "{not-valid-json",
+	}
+	if err := st.CreateCertDeployment(ctx, badJSONDep); err != nil {
+		t.Fatalf("store.CreateCertDeployment bad json: %v", err)
+	}
+	res, err = svc.TriggerDeployment(ctx, badJSONDep.ID)
+	if !errors.Is(err, domain.ErrInvalidInput) || !strings.Contains(err.Error(), "invalid config_json") {
+		t.Fatalf("TriggerDeployment(malformed config_json) err = %v, want invalid config_json ErrInvalidInput", err)
+	}
+	if res == nil || res.Status != "error" || !strings.Contains(res.LastError, "invalid config_json") {
+		t.Fatalf("expected invalid config_json persisted in LastError, got %+v", res)
+	}
+
+	// 5. DistributeCertificate (also called by StartRenewLoop) must not panic on persisted null/malformed configs.
+	if err := svc.DistributeCertificate(ctx, c.ID); err == nil {
+		t.Fatalf("expected DistributeCertificate to report errors for invalid persisted targets")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := failedEvents
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if failedEvents < 3 {
+		t.Fatalf("expected at least 3 EventCertRenewFailed events, got %d", failedEvents)
+	}
+}
+
+func TestService_EdgeMachineNotifyErrorAndOfflineHandling(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "cert-edge-status.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	key, err := crypto.DeriveKey("cert-edge-status-key")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+
+	bus := entitlement.NewHookBus(16)
+	defer bus.Close()
+	var evMu sync.Mutex
+	var failedEvents []domain.Event
+	bus.Subscribe(func(e domain.Event) {
+		if e.Type == domain.EventCertRenewFailed {
+			evMu.Lock()
+			failedEvents = append(failedEvents, e)
+			evMu.Unlock()
+		}
+	})
+
+	var notifyErr error
+	svc := NewService(st, key, WithIssuer(&stubIssuer{}), WithHookBus(bus), WithNotifier(func(_ context.Context, _ string) error {
+		return notifyErr
+	}))
+
+	mBound := &domain.Machine{Name: "edge-bound", Region: "US", TokenHash: "h-bound"}
+	mStandalone := &domain.Machine{Name: "edge-standalone", Region: "US", TokenHash: "h-standalone"}
+	for _, m := range []*domain.Machine{mBound, mStandalone} {
+		if err := st.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine: %v", err)
+		}
+	}
+
+	c, err := svc.CreateCertificate(ctx, CertificateInput{
+		Domains:      []string{"edge-status.example.com"},
+		ACMEProvider: "self_signed",
+		IssueNow:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	if err := st.CreateInbound(ctx, &domain.Inbound{
+		MachineID:     mBound.ID,
+		Tag:           "tr-bound",
+		Protocol:      domain.ProtocolTrojan,
+		ListenPort:    443,
+		TLSMode:       domain.TLSModeACMECert,
+		CertificateID: &c.ID,
+		Enabled:       true,
+	}); err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+
+	depBound := &domain.CertDeployment{
+		CertificateID:   c.ID,
+		DeployerType:    "edge_machine",
+		TargetMachineID: &mBound.ID,
+	}
+	depStandalone := &domain.CertDeployment{
+		CertificateID:   c.ID,
+		DeployerType:    "edge_machine",
+		TargetMachineID: &mStandalone.ID,
+	}
+	if err := svc.CreateDeployment(ctx, depBound); err != nil {
+		t.Fatalf("CreateDeployment bound: %v", err)
+	}
+	if err := svc.CreateDeployment(ctx, depStandalone); err != nil {
+		t.Fatalf("CreateDeployment standalone: %v", err)
+	}
+
+	// 1. Offline target on DistributeCertificate -> status "pending" (never "deployed"), version stays 0.
+	notifyErr = domain.ErrMachineOffline
+	if err := svc.DistributeCertificate(ctx, c.ID); err != nil {
+		t.Fatalf("DistributeCertificate when machine offline should queue cleanly without error, got %v", err)
+	}
+	gotBound, _ := st.GetCertDeployment(ctx, depBound.ID)
+	gotStandalone, _ := st.GetCertDeployment(ctx, depStandalone.ID)
+	if gotBound.Status != "pending" || gotBound.LastDeployedVersion != 0 || gotBound.LastError == "" {
+		t.Fatalf("bound offline deployment = %+v, want pending v0 with last_error", gotBound)
+	}
+	if gotStandalone.Status != "pending" || gotStandalone.LastDeployedVersion != 0 || gotStandalone.LastError == "" {
+		t.Fatalf("standalone offline deployment = %+v, want pending v0 with last_error", gotStandalone)
+	}
+
+	// 2. Offline target on TriggerDeployment -> returns ErrMachineOffline, status stays "pending", emits EventCertRenewFailed.
+	resTrig, err := svc.TriggerDeployment(ctx, depStandalone.ID)
+	if !errors.Is(err, domain.ErrMachineOffline) {
+		t.Fatalf("TriggerDeployment offline err = %v, want ErrMachineOffline", err)
+	}
+	if resTrig == nil || resTrig.Status != "pending" || resTrig.LastDeployedVersion != 0 {
+		t.Fatalf("TriggerDeployment offline result = %+v, want pending v0", resTrig)
+	}
+
+	// 3. Non-offline notify error during DistributeCertificate -> marks "error" (never "deployed") and emits EventCertRenewFailed.
+	notifyErr = errors.New("cluster: connection send queue full")
+	if err := svc.DistributeCertificate(ctx, c.ID); err == nil {
+		t.Fatalf("expected DistributeCertificate error when notify fails")
+	}
+	gotBoundErr, _ := st.GetCertDeployment(ctx, depBound.ID)
+	gotStandaloneErr, _ := st.GetCertDeployment(ctx, depStandalone.ID)
+	if gotBoundErr.Status != "error" || !strings.Contains(gotBoundErr.LastError, "send queue full") || gotBoundErr.LastDeployedVersion != 0 {
+		t.Fatalf("expected bound deployment error status, got %+v", gotBoundErr)
+	}
+	if gotStandaloneErr.Status != "error" || !strings.Contains(gotStandaloneErr.LastError, "send queue full") || gotStandaloneErr.LastDeployedVersion != 0 {
+		t.Fatalf("expected standalone deployment error status, got %+v", gotStandaloneErr)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		evMu.Lock()
+		n := len(failedEvents)
+		evMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	evMu.Lock()
+	nFailed := len(failedEvents)
+	evMu.Unlock()
+	if nFailed < 2 {
+		t.Fatalf("expected >= 2 EventCertRenewFailed events, got %d", nFailed)
+	}
+
+	// 4. Recovery: notify succeeds -> both deployments transition to "deployed" v1 with empty LastError.
+	notifyErr = nil
+	if err := svc.DistributeCertificate(ctx, c.ID); err != nil {
+		t.Fatalf("DistributeCertificate recovery failed: %v", err)
+	}
+	gotBoundOK, _ := st.GetCertDeployment(ctx, depBound.ID)
+	gotStandaloneOK, _ := st.GetCertDeployment(ctx, depStandalone.ID)
+	if gotBoundOK.Status != "deployed" || gotBoundOK.LastDeployedVersion != 1 || gotBoundOK.LastError != "" {
+		t.Fatalf("expected bound deployed v1, got %+v", gotBoundOK)
+	}
+	if gotStandaloneOK.Status != "deployed" || gotStandaloneOK.LastDeployedVersion != 1 || gotStandaloneOK.LastError != "" {
+		t.Fatalf("expected standalone deployed v1, got %+v", gotStandaloneOK)
 	}
 }

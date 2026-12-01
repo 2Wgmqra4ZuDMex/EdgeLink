@@ -10,6 +10,7 @@ import {
   RouteIcon,
   SplitIcon,
   Trash2Icon,
+  WaypointsIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -21,6 +22,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Collapsible,
   CollapsibleContent,
@@ -73,13 +75,38 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
+import { RelayChainDialog } from "@/components/tunnels/relay-chain-dialog";
 import { api } from "@/lib/api-client";
 import { safeJsonParse } from "@/lib/format";
 import {
   buildReverseTunnelDefaults,
   validateReverseTunnelDraft,
 } from "@/lib/phase2-helpers";
+import {
+  applyOutboundTemplatePreset,
+  BUILTIN_ROUTE_PRESET_FALLBACK,
+  BUILTIN_RULE_SET_FALLBACK,
+  buildOutboundTemplateSettings,
+  buildRouteRuleMatchObject,
+  createDefaultOutboundFormState,
+  isOutboundTrueDirect,
+  NON_DETOURABLE_OUTBOUND_TYPES,
+  OUTBOUND_TYPE_ITEMS,
+  parseOutboundSettingsToForm,
+  parseRouteRuleMatchObject,
+  SHADOWSOCKS_METHODS,
+  summarizeRouteMatchJSON,
+  validateOutboundDraft,
+  validateRouteRuleMatchForm,
+  validateRouteRuleMatchJSON,
+  type OutboundFormState,
+  type OutboundTemplateKind,
+  type RoutePresetKind,
+  type RouteRuleMatchFormState,
+} from "@/lib/phase3-helpers";
 import type {
+  ChainListItem,
+  ChainPresetsResponse,
   Inbound,
   Machine,
   MachineTelemetry,
@@ -90,47 +117,50 @@ import type {
   RouteRule,
   TunnelTelemetry,
   TunnelTransport,
+  UserGroup,
 } from "@/types/api";
 
-const OUTBOUND_TYPE_ITEMS: { label: string; value: OutboundType }[] = [
-  { label: "direct (直连)", value: "direct" },
-  { label: "block (阻断)", value: "block" },
-  { label: "socks (SOCKS5)", value: "socks" },
-  { label: "vless (VLESS 出站)", value: "vless" },
-  { label: "wireguard (WireGuard)", value: "wireguard" },
-  { label: "selector (策略组)", value: "selector" },
-];
-
-function splitCommaList(raw: string): string[] {
-  return raw
-    .split(/[\s,，]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+function ChainStatusBadge({ status }: { status: string }) {
+  switch (status) {
+    case "active":
+      return <Badge variant="default">运行中</Badge>;
+    case "offline":
+      return <Badge variant="secondary">边缘节点离线</Badge>;
+    case "degraded":
+      return <Badge variant="destructive">部分资源停用</Badge>;
+    default:
+      return <Badge variant="outline">{status || "unknown"}</Badge>;
+  }
 }
 
-function summarizeMatchJSON(raw: string): string {
-  const obj = safeJsonParse<Record<string, unknown>>(raw, {});
-  const parts: string[] = [];
-  if (Array.isArray(obj.domain_suffix) && obj.domain_suffix.length > 0) {
-    parts.push(`域名后缀: ${obj.domain_suffix.join(", ")}`);
+function formatChainModeLabel(mode: string): string {
+  switch (mode) {
+    case "edgelink_machine":
+      return "边缘机中转";
+    case "reverse_tunnel":
+      return "反向隧道";
+    case "warp":
+      return "Cloudflare WARP";
+    case "residential_socks":
+      return "住宅代理";
+    default:
+      return mode;
   }
-  if (Array.isArray(obj.domain) && obj.domain.length > 0) {
-    parts.push(`域名: ${obj.domain.join(", ")}`);
+}
+
+function formatChainRouteModeLabel(routeMode: string): string {
+  switch (routeMode) {
+    case "ai_split":
+      return "AI 分流";
+    case "rule_set":
+      return "Rule-Set 规则集";
+    case "inbound":
+      return "按入站全转";
+    case "custom":
+      return "自定义匹配";
+    default:
+      return routeMode || "默认";
   }
-  if (Array.isArray(obj.ip_cidr) && obj.ip_cidr.length > 0) {
-    parts.push(`CIDR: ${obj.ip_cidr.join(", ")}`);
-  }
-  if (Array.isArray(obj.inbound) && obj.inbound.length > 0) {
-    parts.push(`入站: ${obj.inbound.join(", ")}`);
-  }
-  if (Array.isArray(obj.port) && obj.port.length > 0) {
-    parts.push(`端口: ${obj.port.join(", ")}`);
-  }
-  if (parts.length > 0) {
-    return parts.join(" · ");
-  }
-  const keys = Object.keys(obj);
-  return keys.length > 0 ? raw : "全部流量 (兜底匹配)";
 }
 
 function TunnelStatusBadge({ status }: { status: string }) {
@@ -149,9 +179,9 @@ function TunnelStatusBadge({ status }: { status: string }) {
 }
 
 export function TunnelsPage() {
-  const [activeTab, setActiveTab] = useState<"tunnels" | "outbounds" | "routes">(
-    "tunnels",
-  );
+  const [activeTab, setActiveTab] = useState<
+    "chains" | "tunnels" | "outbounds" | "routes"
+  >("chains");
   const [machineFilter, setMachineFilter] = useState("all");
   const [loading, setLoading] = useState(true);
 
@@ -160,6 +190,12 @@ export function TunnelsPage() {
   const [tunnels, setTunnels] = useState<ReverseTunnel[]>([]);
   const [outbounds, setOutbounds] = useState<Outbound[]>([]);
   const [routeRules, setRouteRules] = useState<RouteRule[]>([]);
+  const [chains, setChains] = useState<ChainListItem[]>([]);
+  const [chainPresets, setChainPresets] = useState<ChainPresetsResponse | null>(
+    null,
+  );
+  const [groups, setGroups] = useState<UserGroup[]>([]);
+  const [chainDialogOpen, setChainDialogOpen] = useState(false);
 
   // Reverse tunnel dialog state
   const [tunnelDialogOpen, setTunnelDialogOpen] = useState(false);
@@ -182,29 +218,79 @@ export function TunnelsPage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const filterId = machineFilter === "all" ? undefined : machineFilter;
-      const [mList, inbList, tunList, outList, ruleList] = await Promise.all([
+      const [
+        mList,
+        inbList,
+        tunList,
+        outList,
+        ruleList,
+        chainList,
+        presetRes,
+        groupList,
+      ] = await Promise.all([
         api.machines.list(),
         api.inbounds.list(),
-        api.reverseTunnels.list(filterId),
-        api.outbounds.list(filterId),
-        api.routeRules.list(filterId),
+        api.reverseTunnels.list(),
+        api.outbounds.list(),
+        api.routeRules.list(),
+        api.chains.list().catch(() => [] as ChainListItem[]),
+        api.chains.presets().catch(() => null),
+        api.groups.list().catch(() => [] as UserGroup[]),
       ]);
       setMachines(mList);
       setInbounds(inbList);
       setTunnels(tunList);
       setOutbounds(outList);
       setRouteRules(ruleList);
+      setChains(chainList);
+      setChainPresets(presetRes);
+      setGroups(groupList);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载反向隧道与路由配置失败");
     } finally {
       setLoading(false);
     }
-  }, [machineFilter]);
+  }, []);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const filteredChains = useMemo(() => {
+    if (machineFilter === "all") {
+      return chains;
+    }
+    return chains.filter(
+      (c) =>
+        c.entry_machine_id === machineFilter ||
+        c.landing_machine_id === machineFilter,
+    );
+  }, [chains, machineFilter]);
+
+  const filteredTunnels = useMemo(() => {
+    if (machineFilter === "all") {
+      return tunnels;
+    }
+    return tunnels.filter(
+      (t) =>
+        t.entry_machine_id === machineFilter ||
+        t.target_machine_id === machineFilter,
+    );
+  }, [tunnels, machineFilter]);
+
+  const filteredOutbounds = useMemo(() => {
+    if (machineFilter === "all") {
+      return outbounds;
+    }
+    return outbounds.filter((o) => o.machine_id === machineFilter);
+  }, [outbounds, machineFilter]);
+
+  const filteredRouteRules = useMemo(() => {
+    if (machineFilter === "all") {
+      return routeRules;
+    }
+    return routeRules.filter((r) => r.machine_id === machineFilter);
+  }, [routeRules, machineFilter]);
 
   const machineMap = useMemo(
     () => new Map(machines.map((m) => [m.id, m])),
@@ -362,28 +448,45 @@ export function TunnelsPage() {
       <Tabs
         value={activeTab}
         onValueChange={(v) => {
-          if (v === "tunnels" || v === "outbounds" || v === "routes") {
+          if (
+            v === "chains" ||
+            v === "tunnels" ||
+            v === "outbounds" ||
+            v === "routes"
+          ) {
             setActiveTab(v);
           }
         }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <TabsList>
+            <TabsTrigger value="chains">
+              <WaypointsIcon data-icon="inline-start" />
+              中转与多跳链路 ({filteredChains.length})
+            </TabsTrigger>
             <TabsTrigger value="tunnels">
               <GitForkIcon data-icon="inline-start" />
-              反向隧道 ({tunnels.length})
+              反向隧道 ({filteredTunnels.length})
             </TabsTrigger>
             <TabsTrigger value="outbounds">
               <SplitIcon data-icon="inline-start" />
-              出站规则 ({outbounds.length})
+              出站规则 ({filteredOutbounds.length})
             </TabsTrigger>
             <TabsTrigger value="routes">
               <RouteIcon data-icon="inline-start" />
-              路由规则 ({routeRules.length})
+              路由规则 ({filteredRouteRules.length})
             </TabsTrigger>
           </TabsList>
 
-          {activeTab === "tunnels" ? (
+          {activeTab === "chains" ? (
+            <Button
+              size="sm"
+              onClick={() => setChainDialogOpen(true)}
+            >
+              <PlusIcon data-icon="inline-start" />
+              新建中转 / 多跳链路
+            </Button>
+          ) : activeTab === "tunnels" ? (
             <Button
               size="sm"
               onClick={() => {
@@ -419,6 +522,142 @@ export function TunnelsPage() {
           )}
         </div>
 
+        <TabsContent value="chains" className="pt-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>中转与多跳链路 (Relay Chains)</CardTitle>
+              <CardDescription>
+                可视化串联入口边缘服务器、多跳前置代理、落地边缘服务器 / WARP / 住宅代理与 AI 分流规则，自动注入免计费中继凭证并保持落地本机 DNS 解析。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              {loading ? (
+                <div className="flex flex-col gap-3">
+                  <Skeleton className="h-10 w-full" />
+                  <Skeleton className="h-10 w-full" />
+                </div>
+              ) : filteredChains.length === 0 ? (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <WaypointsIcon />
+                    </EmptyMedia>
+                    <EmptyTitle>暂无多跳中转链路</EmptyTitle>
+                    <EmptyDescription>
+                      通过向导一键编排「边缘机中转 / NAT 反向隧道 / Cloudflare WARP / 住宅 Socks5」并自动生成路由分流与订阅线路。
+                    </EmptyDescription>
+                  </EmptyHeader>
+                  <EmptyContent>
+                    <Button
+                      size="sm"
+                      onClick={() => setChainDialogOpen(true)}
+                    >
+                      <PlusIcon data-icon="inline-start" />
+                      新建中转 / 多跳链路
+                    </Button>
+                  </EmptyContent>
+                </Empty>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>链路 / 订阅线路</TableHead>
+                      <TableHead>可视化跳点路径</TableHead>
+                      <TableHead>落地模式 / 目标出站</TableHead>
+                      <TableHead>分流策略 / Rule-Set</TableHead>
+                      <TableHead>状态</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredChains.map((chain) => {
+                      const landingLabel = chain.landing_machine_name
+                        ? `${chain.landing_machine_name} · 落地本机 DNS`
+                        : chain.mode === "warp"
+                          ? "Cloudflare WARP"
+                          : chain.mode === "residential_socks"
+                            ? "住宅 Socks5 / HTTP"
+                            : "落地目标";
+                      return (
+                        <TableRow key={chain.chain_id}>
+                          <TableCell>
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-medium">
+                                  {chain.node_name || chain.chain_id.slice(0, 8)}
+                                </span>
+                                <Badge variant="outline" className="font-mono text-[10px]">
+                                  {chain.rate}x
+                                </Badge>
+                                {!chain.visible ? (
+                                  <Badge variant="secondary" className="text-[10px]">
+                                    隐藏
+                                  </Badge>
+                                ) : null}
+                              </div>
+                              <span className="font-mono text-xs text-muted-foreground">
+                                {chain.chain_id.slice(0, 8)}
+                              </span>
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <Badge variant="outline">
+                                {chain.entry_machine_name || chain.entry_machine_id}
+                              </Badge>
+                              {chain.hop_tags.map((tag, idx) => (
+                                <span
+                                  key={`${chain.chain_id}-hop-${idx}`}
+                                  className="flex items-center gap-1.5"
+                                >
+                                  <ArrowRightIcon className="size-3.5 text-muted-foreground" />
+                                  <Badge variant="secondary" className="font-mono">
+                                    {tag}
+                                  </Badge>
+                                </span>
+                              ))}
+                              <ArrowRightIcon className="size-3.5 text-muted-foreground" />
+                              <Badge variant="secondary">{landingLabel}</Badge>
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex flex-col gap-1">
+                              <Badge variant="outline" className="w-fit">
+                                {formatChainModeLabel(chain.mode)}
+                              </Badge>
+                              <Badge variant="secondary" className="w-fit font-mono text-xs">
+                                {chain.outbound_tag}
+                              </Badge>
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <Badge variant="outline">
+                                {formatChainRouteModeLabel(chain.route_mode)}
+                              </Badge>
+                              {chain.rule_sets.map((rs) => (
+                                <Badge
+                                  key={`${chain.chain_id}-${rs}`}
+                                  variant="secondary"
+                                  className="font-mono text-[10px]"
+                                >
+                                  {rs}
+                                </Badge>
+                              ))}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <ChainStatusBadge status={chain.status} />
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
         <TabsContent value="tunnels" className="pt-2">
           <Card>
             <CardHeader>
@@ -433,7 +672,7 @@ export function TunnelsPage() {
                   <Skeleton className="h-10 w-full" />
                   <Skeleton className="h-10 w-full" />
                 </div>
-              ) : tunnels.length === 0 ? (
+              ) : filteredTunnels.length === 0 ? (
                 <Empty>
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
@@ -471,7 +710,7 @@ export function TunnelsPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {tunnels.map((tun) => {
+                    {filteredTunnels.map((tun) => {
                       const entryMachine = machineMap.get(tun.entry_machine_id);
                       const targetMachine = machineMap.get(tun.target_machine_id);
                       const targetInbound = inboundMap.get(tun.target_inbound_id);
@@ -587,7 +826,7 @@ export function TunnelsPage() {
                   <Skeleton className="h-10 w-full" />
                   <Skeleton className="h-10 w-full" />
                 </div>
-              ) : outbounds.length === 0 ? (
+              ) : filteredOutbounds.length === 0 ? (
                 <Empty>
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
@@ -624,7 +863,7 @@ export function TunnelsPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {outbounds.map((out) => {
+                    {filteredOutbounds.map((out) => {
                       const machine = machineMap.get(out.machine_id);
                       const detour = out.detour_outbound_id
                         ? outboundMap.get(out.detour_outbound_id)
@@ -706,7 +945,7 @@ export function TunnelsPage() {
                   <Skeleton className="h-10 w-full" />
                   <Skeleton className="h-10 w-full" />
                 </div>
-              ) : routeRules.length === 0 ? (
+              ) : filteredRouteRules.length === 0 ? (
                 <Empty>
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
@@ -743,7 +982,7 @@ export function TunnelsPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {routeRules.map((rule) => {
+                    {filteredRouteRules.map((rule) => {
                       const machine = machineMap.get(rule.machine_id);
                       return (
                         <TableRow key={rule.id}>
@@ -754,7 +993,7 @@ export function TunnelsPage() {
                             {machine?.name || rule.machine_id}
                           </TableCell>
                           <TableCell className="max-w-md truncate text-xs text-muted-foreground">
-                            {summarizeMatchJSON(rule.match_json)}
+                            {summarizeRouteMatchJSON(rule.match_json)}
                           </TableCell>
                           <TableCell>
                             <Badge variant="secondary" className="font-mono">
@@ -803,6 +1042,19 @@ export function TunnelsPage() {
         </TabsContent>
       </Tabs>
 
+      <RelayChainDialog
+        open={chainDialogOpen}
+        onOpenChange={setChainDialogOpen}
+        machines={machines}
+        inbounds={inbounds}
+        outbounds={outbounds}
+        reverseTunnels={tunnels}
+        groups={groups}
+        presets={chainPresets}
+        defaultEntryMachineId={machineFilter === "all" ? undefined : machineFilter}
+        onSaved={() => void loadAll()}
+      />
+
       <ReverseTunnelDialog
         open={tunnelDialogOpen}
         onOpenChange={setTunnelDialogOpen}
@@ -831,6 +1083,7 @@ export function TunnelsPage() {
         machines={machines}
         allOutbounds={outbounds}
         allInbounds={inbounds}
+        presets={chainPresets}
         defaultMachineId={machineFilter === "all" ? undefined : machineFilter}
         onSaved={() => void loadAll()}
       />
@@ -1274,6 +1527,35 @@ function ReverseTunnelDialog({
 // Outbound Form Dialog
 // ============================================================================
 
+const OUTBOUND_TEMPLATE_OPTIONS: {
+  label: string;
+  value: OutboundTemplateKind;
+}[] = [
+  { label: "Cloudflare WARP (WireGuard)", value: "warp" },
+  { label: "住宅 SOCKS5 代理", value: "residential_socks" },
+  { label: "住宅 HTTP / HTTPS 代理", value: "residential_http" },
+  { label: "VLESS 中继出站", value: "relay_vless" },
+  { label: "Trojan 中继出站", value: "relay_trojan" },
+  { label: "Hysteria2 中继出站", value: "relay_hysteria2" },
+  { label: "Shadowsocks 中继出站", value: "relay_shadowsocks" },
+  { label: "手动策略组 (selector)", value: "selector" },
+  { label: "自动测速组 (urltest)", value: "urltest" },
+  { label: "direct 直连", value: "direct" },
+  { label: "block 阻断", value: "block" },
+];
+
+const SOCKS_VERSION_ITEMS = [
+  { label: "SOCKS 5", value: "5" },
+  { label: "SOCKS 4a", value: "4a" },
+  { label: "SOCKS 4", value: "4" },
+];
+
+const TRANSPORT_ITEMS = [
+  { label: "TCP (默认)", value: "tcp" },
+  { label: "WebSocket (WS)", value: "ws" },
+  { label: "gRPC", value: "grpc" },
+];
+
 interface OutboundDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -1296,19 +1578,24 @@ function OutboundDialog({
   const isEdit = outbound !== null;
   const [machineId, setMachineId] = useState("");
   const [tag, setTag] = useState("");
-  const [type, setType] = useState<OutboundType>("direct");
   const [detourId, setDetourId] = useState("");
-  const [server, setServer] = useState("");
-  const [serverPort, setServerPort] = useState("");
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [vlessUUID, setVlessUUID] = useState("");
-  const [selectorTags, setSelectorTags] = useState("");
+  const [templateKind, setTemplateKind] = useState<string>("");
+  const [form, setForm] = useState<OutboundFormState>(() =>
+    createDefaultOutboundFormState("direct"),
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [useRawSettings, setUseRawSettings] = useState(false);
-  const [rawSettingsJSON, setRawSettingsJSON] = useState("{}");
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  const availableMachineTags = useMemo(() => {
+    const tags = new Set<string>(["direct"]);
+    for (const o of allOutbounds) {
+      if (o.machine_id === machineId && o.id !== outbound?.id) {
+        tags.add(o.tag);
+      }
+    }
+    return Array.from(tags);
+  }, [allOutbounds, machineId, outbound]);
 
   useEffect(() => {
     if (!open) {
@@ -1317,47 +1604,32 @@ function OutboundDialog({
     if (outbound) {
       setMachineId(outbound.machine_id);
       setTag(outbound.tag);
-      setType(outbound.type);
       setDetourId(outbound.detour_outbound_id ?? "");
       setEnabled(outbound.enabled);
-      const parsed = safeJsonParse<Record<string, unknown>>(
+      setTemplateKind("");
+      const tagsForMachine = [
+        "direct",
+        ...allOutbounds
+          .filter((o) => o.machine_id === outbound.machine_id && o.id !== outbound.id)
+          .map((o) => o.tag),
+      ];
+      const parsedForm = parseOutboundSettingsToForm(
+        outbound.type,
         outbound.settings_json,
-        {},
+        tagsForMachine,
       );
-      setServer(typeof parsed.server === "string" ? parsed.server : "");
-      setServerPort(
-        typeof parsed.server_port === "number" ? String(parsed.server_port) : "",
-      );
-      setUsername(typeof parsed.username === "string" ? parsed.username : "");
-      setPassword(typeof parsed.password === "string" ? parsed.password : "");
-      setVlessUUID(typeof parsed.uuid === "string" ? parsed.uuid : "");
-      setSelectorTags(
-        Array.isArray(parsed.outbounds) ? parsed.outbounds.join(", ") : "",
-      );
-      setRawSettingsJSON(outbound.settings_json || "{}");
-      const hasExtraKeys =
-        outbound.type === "wireguard" ||
-        (outbound.settings_json.trim() !== "" &&
-          outbound.settings_json.trim() !== "{}");
-      setUseRawSettings(outbound.type === "wireguard");
-      setAdvancedOpen(hasExtraKeys);
+      setForm(parsedForm);
+      setAdvancedOpen(parsedForm.has_extra_keys);
     } else {
       setMachineId(defaultMachineId || machines[0]?.id || "");
       setTag("");
-      setType("direct");
       setDetourId("");
-      setServer("");
-      setServerPort("");
-      setUsername("");
-      setPassword("");
-      setVlessUUID("");
-      setSelectorTags("");
-      setRawSettingsJSON("{}");
-      setUseRawSettings(false);
+      setTemplateKind("");
+      setForm(createDefaultOutboundFormState("direct"));
       setAdvancedOpen(false);
       setEnabled(true);
     }
-  }, [open, outbound, machines, defaultMachineId]);
+  }, [open, outbound, machines, allOutbounds, defaultMachineId]);
 
   const machineItems = useMemo(
     () =>
@@ -1376,7 +1648,7 @@ function OutboundDialog({
           (o) =>
             o.machine_id === machineId &&
             o.id !== outbound?.id &&
-            o.type !== "block",
+            !NON_DETOURABLE_OUTBOUND_TYPES.has(o.type),
         )
         .map((o) => ({
           label: `${o.tag} (${o.type})`,
@@ -1386,59 +1658,56 @@ function OutboundDialog({
     [allOutbounds, machineId, outbound],
   );
 
-  const buildSettingsJSON = (): string => {
-    if (useRawSettings) {
-      return rawSettingsJSON.trim() || "{}";
+  const updateForm = (patch: Partial<OutboundFormState>) => {
+    setForm((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleApplyTemplate = (kind: OutboundTemplateKind) => {
+    setTemplateKind(kind);
+    const next = applyOutboundTemplatePreset(kind, form);
+    setForm(next);
+    setAdvancedOpen(false);
+    if (!isEdit && !tag.trim()) {
+      const suggestedTags: Record<OutboundTemplateKind, string> = {
+        direct: "direct-out",
+        block: "block-out",
+        warp: "warp-out",
+        residential_socks: "res-socks",
+        residential_http: "res-http",
+        relay_vless: "relay-vless",
+        relay_trojan: "relay-trojan",
+        relay_hysteria2: "relay-hy2",
+        relay_shadowsocks: "relay-ss",
+        selector: "select-group",
+        urltest: "auto-urltest",
+      };
+      setTag(suggestedTags[kind]);
     }
-    const obj: Record<string, unknown> = {};
-    if (type === "socks" || type === "vless") {
-      if (server.trim()) {
-        obj.server = server.trim();
-      }
-      const p = Number(serverPort);
-      if (Number.isInteger(p) && p > 0) {
-        obj.server_port = p;
-      }
-      if (type === "socks") {
-        if (username.trim()) {
-          obj.username = username.trim();
-        }
-        if (password) {
-          obj.password = password;
-        }
-      }
-      if (type === "vless" && vlessUUID.trim()) {
-        obj.uuid = vlessUUID.trim();
-      }
-    } else if (type === "selector") {
-      const tags = splitCommaList(selectorTags);
-      if (tags.length > 0) {
-        obj.outbounds = tags;
-      }
-    }
-    return JSON.stringify(obj);
+  };
+
+  const toggleGroupOutboundTag = (candidateTag: string, checked: boolean) => {
+    setForm((prev) => {
+      const next = checked
+        ? Array.from(new Set([...prev.group_outbounds, candidateTag]))
+        : prev.group_outbounds.filter((t) => t !== candidateTag);
+      return { ...prev, group_outbounds: next };
+    });
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!machineId) {
-      toast.error("请选择所属边缘服务器");
-      return;
-    }
-    if (!tag.trim()) {
-      toast.error("请输入出站 Tag");
-      return;
-    }
-
-    const settingsJSON = buildSettingsJSON();
-    try {
-      const parsed: unknown = JSON.parse(settingsJSON);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        toast.error("settings_json 必须是合法 JSON 对象");
-        return;
-      }
-    } catch {
-      toast.error("settings_json 格式无效");
+    const machineOutbounds = allOutbounds.filter((o) => o.machine_id === machineId);
+    const check = validateOutboundDraft({
+      machine_id: machineId,
+      tag,
+      type: form.type,
+      detour_outbound_id: detourId || null,
+      editing_outbound_id: outbound?.id ?? null,
+      form,
+      machine_outbounds: machineOutbounds,
+    });
+    if (check.error || !check.settings_json) {
+      toast.error(check.error ?? "出站参数无效");
       return;
     }
 
@@ -1447,9 +1716,9 @@ function OutboundDialog({
       const payload = {
         machine_id: machineId,
         tag: tag.trim(),
-        type,
+        type: form.type,
         detour_outbound_id: detourId || null,
-        settings_json: settingsJSON,
+        settings_json: check.settings_json,
         enabled,
       };
       if (outbound) {
@@ -1470,16 +1739,52 @@ function OutboundDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑出站规则" : "新建出站规则"}</DialogTitle>
           <DialogDescription>
-            配置边缘服务器 sing-box 出站节点，支持通过 Detour 构建无环多跳链式出站。
+            支持图形化模板一键生成 sing-box 1.14 出站配置（含 WARP、住宅代理、VLESS/Trojan/Hysteria2/Shadowsocks 及策略组），并校验 Detour 无环。
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
           <FieldGroup>
+            {!isEdit ? (
+              <Field>
+                <FieldLabel htmlFor="outbound-template">
+                  图形化模板快速填充 (可选)
+                </FieldLabel>
+                <Select
+                  items={[
+                    { label: "手动选择类型与参数", value: "" },
+                    ...OUTBOUND_TEMPLATE_OPTIONS,
+                  ]}
+                  value={templateKind}
+                  onValueChange={(v) => {
+                    if (v) {
+                      handleApplyTemplate(v as OutboundTemplateKind);
+                    } else {
+                      setTemplateKind("");
+                    }
+                  }}
+                >
+                  <SelectTrigger id="outbound-template" className="w-full">
+                    <SelectValue placeholder="选择预设模板（WARP / 住宅代理 / 中继 / 策略组）" />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      <SelectItem value="">手动选择类型与参数</SelectItem>
+                      {OUTBOUND_TEMPLATE_OPTIONS.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+            ) : null}
+
             <div className="grid gap-4 sm:grid-cols-2">
               <Field>
                 <FieldLabel htmlFor="outbound-machine">所属边缘服务器</FieldLabel>
@@ -1512,7 +1817,7 @@ function OutboundDialog({
                   id="outbound-tag"
                   value={tag}
                   onChange={(e) => setTag(e.target.value)}
-                  placeholder="例如: socks-landing"
+                  placeholder="例如: warp-out"
                 />
               </Field>
             </div>
@@ -1522,15 +1827,16 @@ function OutboundDialog({
                 <FieldLabel htmlFor="outbound-type">出站类型</FieldLabel>
                 <Select
                   items={OUTBOUND_TYPE_ITEMS}
-                  value={type}
+                  value={form.type}
                   onValueChange={(v) => {
                     if (v) {
-                      const next = v as OutboundType;
-                      setType(next);
-                      if (next === "wireguard") {
-                        setUseRawSettings(true);
-                        setAdvancedOpen(true);
-                      }
+                      const nextType = v as OutboundType;
+                      const defaults = createDefaultOutboundFormState(nextType);
+                      setForm((prev) => ({
+                        ...defaults,
+                        use_raw_settings: prev.use_raw_settings,
+                        raw_settings_json: prev.raw_settings_json,
+                      }));
                     }
                   }}
                 >
@@ -1572,15 +1878,123 @@ function OutboundDialog({
               </Field>
             </div>
 
-            {!useRawSettings && (type === "socks" || type === "vless") ? (
+            {/* Graphical panels for each outbound type */}
+            {!form.use_raw_settings && form.type === "direct" ? (
+              <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="out-override-addr">
+                    覆盖目标地址 (可选，常用于回环转发)
+                  </FieldLabel>
+                  <Input
+                    id="out-override-addr"
+                    value={form.override_address}
+                    onChange={(e) =>
+                      updateForm({ override_address: e.target.value })
+                    }
+                    placeholder="例如: 127.0.0.1"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="out-override-port">
+                    覆盖目标端口 (可选)
+                  </FieldLabel>
+                  <Input
+                    id="out-override-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={form.override_port}
+                    onChange={(e) =>
+                      updateForm({ override_port: e.target.value })
+                    }
+                    placeholder="18443"
+                  />
+                </Field>
+              </div>
+            ) : null}
+
+            {!form.use_raw_settings && form.type === "wireguard" ? (
+              <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
+                <Field className="sm:col-span-2">
+                  <FieldLabel htmlFor="out-wg-priv">
+                    本地私钥 (private_key)
+                  </FieldLabel>
+                  <Input
+                    id="out-wg-priv"
+                    value={form.warp_private_key}
+                    onChange={(e) =>
+                      updateForm({ warp_private_key: e.target.value })
+                    }
+                    placeholder="WireGuard / WARP 44 位 Base64 私钥"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="out-wg-pub">对端公钥 (public_key)</FieldLabel>
+                  <Input
+                    id="out-wg-pub"
+                    value={form.warp_public_key}
+                    onChange={(e) =>
+                      updateForm({ warp_public_key: e.target.value })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="out-wg-ep">对端端点 (host:port)</FieldLabel>
+                  <Input
+                    id="out-wg-ep"
+                    value={form.warp_endpoint}
+                    onChange={(e) =>
+                      updateForm({ warp_endpoint: e.target.value })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="out-wg-addr">
+                    本地接口地址 (CIDR，逗号分隔)
+                  </FieldLabel>
+                  <Input
+                    id="out-wg-addr"
+                    value={form.warp_addresses_raw}
+                    onChange={(e) =>
+                      updateForm({ warp_addresses_raw: e.target.value })
+                    }
+                  />
+                </Field>
+                <div className="grid grid-cols-2 gap-2">
+                  <Field>
+                    <FieldLabel htmlFor="out-wg-res">Reserved (可选)</FieldLabel>
+                    <Input
+                      id="out-wg-res"
+                      value={form.warp_reserved_raw}
+                      onChange={(e) =>
+                        updateForm({ warp_reserved_raw: e.target.value })
+                      }
+                      placeholder="12, 34, 56"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="out-wg-mtu">MTU</FieldLabel>
+                    <Input
+                      id="out-wg-mtu"
+                      type="number"
+                      value={form.warp_mtu}
+                      onChange={(e) => updateForm({ warp_mtu: e.target.value })}
+                    />
+                  </Field>
+                </div>
+              </div>
+            ) : null}
+
+            {!form.use_raw_settings &&
+            (form.type === "socks" || form.type === "http") ? (
               <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="out-server">远端服务器地址</FieldLabel>
                   <Input
                     id="out-server"
-                    value={server}
-                    onChange={(e) => setServer(e.target.value)}
-                    placeholder="127.0.0.1 或落地域名"
+                    value={form.server}
+                    onChange={(e) => updateForm({ server: e.target.value })}
+                    placeholder="127.0.0.1 或代理主机"
                   />
                 </Field>
                 <Field>
@@ -1590,57 +2004,491 @@ function OutboundDialog({
                     type="number"
                     min={1}
                     max={65535}
-                    value={serverPort}
-                    onChange={(e) => setServerPort(e.target.value)}
-                    placeholder="1080"
+                    value={form.server_port}
+                    onChange={(e) => updateForm({ server_port: e.target.value })}
                   />
                 </Field>
-                {type === "socks" ? (
+                <Field>
+                  <FieldLabel htmlFor="out-user">用户名 (可选)</FieldLabel>
+                  <Input
+                    id="out-user"
+                    value={form.username}
+                    onChange={(e) => updateForm({ username: e.target.value })}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="out-pass">密码 (可选)</FieldLabel>
+                  <Input
+                    id="out-pass"
+                    type="password"
+                    value={form.password}
+                    onChange={(e) => updateForm({ password: e.target.value })}
+                  />
+                </Field>
+                {form.type === "socks" ? (
+                  <Field>
+                    <FieldLabel>SOCKS 版本</FieldLabel>
+                    <Select
+                      items={SOCKS_VERSION_ITEMS}
+                      value={form.socks_version}
+                      onValueChange={(v) =>
+                        updateForm({ socks_version: v ?? "5" })
+                      }
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent alignItemWithTrigger={false}>
+                        <SelectGroup>
+                          {SOCKS_VERSION_ITEMS.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                ) : (
                   <>
                     <Field>
-                      <FieldLabel htmlFor="out-user">用户名 (可选)</FieldLabel>
+                      <FieldLabel htmlFor="out-http-path">请求路径 (可选)</FieldLabel>
                       <Input
-                        id="out-user"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
+                        id="out-http-path"
+                        value={form.http_path}
+                        onChange={(e) => updateForm({ http_path: e.target.value })}
+                        placeholder="/"
                       />
                     </Field>
-                    <Field>
-                      <FieldLabel htmlFor="out-pass">密码 (可选)</FieldLabel>
-                      <Input
-                        id="out-pass"
-                        type="password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                    <Field orientation="horizontal" className="sm:col-span-2">
+                      <FieldContent>
+                        <FieldLabel htmlFor="out-http-tls">启用 HTTPS TLS</FieldLabel>
+                      </FieldContent>
+                      <Switch
+                        id="out-http-tls"
+                        checked={form.tls_enabled}
+                        onCheckedChange={(c) =>
+                          updateForm({ tls_enabled: Boolean(c) })
+                        }
                       />
                     </Field>
+                    {form.tls_enabled ? (
+                      <Field className="sm:col-span-2">
+                        <FieldLabel htmlFor="out-http-sni">TLS SNI</FieldLabel>
+                        <Input
+                          id="out-http-sni"
+                          value={form.server_name}
+                          onChange={(e) =>
+                            updateForm({ server_name: e.target.value })
+                          }
+                        />
+                      </Field>
+                    ) : null}
                   </>
-                ) : (
-                  <Field className="sm:col-span-2">
-                    <FieldLabel htmlFor="out-uuid">VLESS UUID</FieldLabel>
-                    <Input
-                      id="out-uuid"
-                      value={vlessUUID}
-                      onChange={(e) => setVlessUUID(e.target.value)}
-                      placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                    />
-                  </Field>
                 )}
               </div>
             ) : null}
 
-            {!useRawSettings && type === "selector" ? (
-              <Field>
-                <FieldLabel htmlFor="out-selector-tags">
-                  候选出站 Tag 列表 (逗号分隔)
-                </FieldLabel>
-                <Input
-                  id="out-selector-tags"
-                  value={selectorTags}
-                  onChange={(e) => setSelectorTags(e.target.value)}
-                  placeholder="direct, socks-landing"
-                />
-              </Field>
+            {!form.use_raw_settings &&
+            (form.type === "vless" ||
+              form.type === "trojan" ||
+              form.type === "hysteria2" ||
+              form.type === "shadowsocks") ? (
+              <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="out-relay-server">远端服务器地址</FieldLabel>
+                  <Input
+                    id="out-relay-server"
+                    value={form.server}
+                    onChange={(e) => updateForm({ server: e.target.value })}
+                    placeholder="landing.example.com"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="out-relay-port">端口</FieldLabel>
+                  <Input
+                    id="out-relay-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={form.server_port}
+                    onChange={(e) => updateForm({ server_port: e.target.value })}
+                  />
+                </Field>
+
+                {form.type === "vless" ? (
+                  <>
+                    <Field>
+                      <FieldLabel htmlFor="out-uuid">VLESS UUID</FieldLabel>
+                      <Input
+                        id="out-uuid"
+                        value={form.uuid}
+                        onChange={(e) => updateForm({ uuid: e.target.value })}
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="out-flow">Flow (可选)</FieldLabel>
+                      <Input
+                        id="out-flow"
+                        value={form.flow}
+                        onChange={(e) => updateForm({ flow: e.target.value })}
+                        placeholder="xtls-rprx-vision"
+                      />
+                    </Field>
+                  </>
+                ) : null}
+
+                {form.type === "trojan" || form.type === "hysteria2" ? (
+                  <Field className="sm:col-span-2">
+                    <FieldLabel htmlFor="out-relay-pass">认证密码</FieldLabel>
+                    <Input
+                      id="out-relay-pass"
+                      type="password"
+                      value={form.password}
+                      onChange={(e) => updateForm({ password: e.target.value })}
+                    />
+                  </Field>
+                ) : null}
+
+                {form.type === "shadowsocks" ? (
+                  <>
+                    <Field>
+                      <FieldLabel>加密方式</FieldLabel>
+                      <Select
+                        items={SHADOWSOCKS_METHODS.map((m) => ({
+                          label: m,
+                          value: m,
+                        }))}
+                        value={form.ss_method}
+                        onValueChange={(v) => {
+                          if (v) updateForm({ ss_method: v });
+                        }}
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent alignItemWithTrigger={false}>
+                          <SelectGroup>
+                            {SHADOWSOCKS_METHODS.map((m) => (
+                              <SelectItem key={m} value={m}>
+                                {m}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="out-ss-pass">密码</FieldLabel>
+                      <Input
+                        id="out-ss-pass"
+                        type="password"
+                        value={form.password}
+                        onChange={(e) => updateForm({ password: e.target.value })}
+                      />
+                    </Field>
+                  </>
+                ) : null}
+
+                {form.type === "hysteria2" ? (
+                  <>
+                    <Field>
+                      <FieldLabel htmlFor="out-hy2-up">上行 Mbps (可选)</FieldLabel>
+                      <Input
+                        id="out-hy2-up"
+                        type="number"
+                        value={form.up_mbps}
+                        onChange={(e) => updateForm({ up_mbps: e.target.value })}
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="out-hy2-down">下行 Mbps (可选)</FieldLabel>
+                      <Input
+                        id="out-hy2-down"
+                        type="number"
+                        value={form.down_mbps}
+                        onChange={(e) => updateForm({ down_mbps: e.target.value })}
+                      />
+                    </Field>
+                    <Field className="sm:col-span-2">
+                      <FieldLabel htmlFor="out-hy2-obfs">
+                        Salamander 混淆密码 (可选)
+                      </FieldLabel>
+                      <Input
+                        id="out-hy2-obfs"
+                        value={form.obfs_password}
+                        onChange={(e) =>
+                          updateForm({ obfs_password: e.target.value })
+                        }
+                      />
+                    </Field>
+                  </>
+                ) : null}
+
+                {form.type === "vless" ||
+                form.type === "trojan" ||
+                form.type === "hysteria2" ? (
+                  <>
+                    {form.type !== "hysteria2" ? (
+                      <Field orientation="horizontal" className="sm:col-span-2">
+                        <FieldContent>
+                          <FieldLabel htmlFor="out-tls-enabled">启用 TLS / Reality</FieldLabel>
+                        </FieldContent>
+                        <Switch
+                          id="out-tls-enabled"
+                          checked={form.tls_enabled}
+                          onCheckedChange={(c) =>
+                            updateForm({ tls_enabled: Boolean(c) })
+                          }
+                        />
+                      </Field>
+                    ) : null}
+
+                    {form.type === "hysteria2" || form.tls_enabled ? (
+                      <>
+                        <Field>
+                          <FieldLabel htmlFor="out-sni">TLS SNI</FieldLabel>
+                          <Input
+                            id="out-sni"
+                            value={form.server_name}
+                            onChange={(e) =>
+                              updateForm({ server_name: e.target.value })
+                            }
+                          />
+                        </Field>
+                        <Field>
+                          <FieldLabel htmlFor="out-fp">uTLS 指纹 (可选)</FieldLabel>
+                          <Input
+                            id="out-fp"
+                            value={form.utls_fingerprint}
+                            onChange={(e) =>
+                              updateForm({ utls_fingerprint: e.target.value })
+                            }
+                            placeholder="chrome"
+                          />
+                        </Field>
+                        <Field orientation="horizontal" className="sm:col-span-2">
+                          <FieldContent>
+                            <FieldLabel htmlFor="out-insecure">
+                              跳过证书校验 (insecure)
+                            </FieldLabel>
+                          </FieldContent>
+                          <Switch
+                            id="out-insecure"
+                            checked={form.insecure}
+                            onCheckedChange={(c) =>
+                              updateForm({ insecure: Boolean(c) })
+                            }
+                          />
+                        </Field>
+                        {form.type === "vless" ? (
+                          <>
+                            <Field>
+                              <FieldLabel htmlFor="out-r-pub">
+                                Reality Public Key (可选)
+                              </FieldLabel>
+                              <Input
+                                id="out-r-pub"
+                                value={form.reality_public_key}
+                                onChange={(e) =>
+                                  updateForm({ reality_public_key: e.target.value })
+                                }
+                              />
+                            </Field>
+                            <Field>
+                              <FieldLabel htmlFor="out-r-sid">
+                                Reality Short ID (可选)
+                              </FieldLabel>
+                              <Input
+                                id="out-r-sid"
+                                value={form.reality_short_id}
+                                onChange={(e) =>
+                                  updateForm({ reality_short_id: e.target.value })
+                                }
+                              />
+                            </Field>
+                          </>
+                        ) : null}
+                      </>
+                    ) : null}
+
+                    {form.type === "vless" || form.type === "trojan" ? (
+                      <>
+                        <Field>
+                          <FieldLabel>传输协议</FieldLabel>
+                          <Select
+                            items={TRANSPORT_ITEMS}
+                            value={form.transport_type}
+                            onValueChange={(v) => {
+                              if (v === "tcp" || v === "ws" || v === "grpc") {
+                                updateForm({ transport_type: v });
+                              }
+                            }}
+                          >
+                            <SelectTrigger className="w-full">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent alignItemWithTrigger={false}>
+                              <SelectGroup>
+                                {TRANSPORT_ITEMS.map((item) => (
+                                  <SelectItem key={item.value} value={item.value}>
+                                    {item.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectGroup>
+                            </SelectContent>
+                          </Select>
+                        </Field>
+                        {form.transport_type === "ws" ? (
+                          <>
+                            <Field>
+                              <FieldLabel htmlFor="out-ws-path">WS 路径</FieldLabel>
+                              <Input
+                                id="out-ws-path"
+                                value={form.ws_path}
+                                onChange={(e) =>
+                                  updateForm({ ws_path: e.target.value })
+                                }
+                              />
+                            </Field>
+                            <Field className="sm:col-span-2">
+                              <FieldLabel htmlFor="out-ws-host">WS Host (可选)</FieldLabel>
+                              <Input
+                                id="out-ws-host"
+                                value={form.ws_host}
+                                onChange={(e) =>
+                                  updateForm({ ws_host: e.target.value })
+                                }
+                                placeholder="cdn.example.com"
+                              />
+                            </Field>
+                          </>
+                        ) : form.transport_type === "grpc" ? (
+                          <Field>
+                            <FieldLabel htmlFor="out-grpc-sn">
+                              gRPC Service Name
+                            </FieldLabel>
+                            <Input
+                              id="out-grpc-sn"
+                              value={form.grpc_service_name}
+                              onChange={(e) =>
+                                updateForm({ grpc_service_name: e.target.value })
+                              }
+                            />
+                          </Field>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+
+            {!form.use_raw_settings &&
+            (form.type === "selector" || form.type === "urltest") ? (
+              <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3">
+                <span className="text-xs font-medium text-muted-foreground">
+                  勾选候选出站 Tag（支持与手动附加 Tag 合并）
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {availableMachineTags.map((t) => (
+                    <Field
+                      key={t}
+                      orientation="horizontal"
+                      className="w-fit rounded-md border bg-background px-2.5 py-1.5"
+                    >
+                      <Checkbox
+                        id={`out-grp-${t}`}
+                        checked={form.group_outbounds.includes(t)}
+                        onCheckedChange={(c) =>
+                          toggleGroupOutboundTag(t, Boolean(c))
+                        }
+                      />
+                      <FieldLabel
+                        htmlFor={`out-grp-${t}`}
+                        className="cursor-pointer font-mono text-xs"
+                      >
+                        {t}
+                      </FieldLabel>
+                    </Field>
+                  ))}
+                </div>
+                <Field>
+                  <FieldLabel htmlFor="out-extra-tags">
+                    附加候选 Tag (逗号分隔，可选)
+                  </FieldLabel>
+                  <Input
+                    id="out-extra-tags"
+                    value={form.group_extra_tags_raw}
+                    onChange={(e) =>
+                      updateForm({ group_extra_tags_raw: e.target.value })
+                    }
+                    placeholder="warp-out, res-socks"
+                  />
+                </Field>
+                {form.type === "selector" ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="out-sel-default">默认出站 Tag</FieldLabel>
+                      <Input
+                        id="out-sel-default"
+                        value={form.selector_default}
+                        onChange={(e) =>
+                          updateForm({ selector_default: e.target.value })
+                        }
+                      />
+                    </Field>
+                    <Field orientation="horizontal" className="self-end pb-2">
+                      <FieldContent>
+                        <FieldLabel htmlFor="out-sel-int">
+                          切换时中断已有连接
+                        </FieldLabel>
+                      </FieldContent>
+                      <Switch
+                        id="out-sel-int"
+                        checked={form.selector_interrupt}
+                        onCheckedChange={(c) =>
+                          updateForm({ selector_interrupt: Boolean(c) })
+                        }
+                      />
+                    </Field>
+                  </div>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <Field className="sm:col-span-2">
+                      <FieldLabel htmlFor="out-ut-url">测速 URL</FieldLabel>
+                      <Input
+                        id="out-ut-url"
+                        value={form.urltest_url}
+                        onChange={(e) =>
+                          updateForm({ urltest_url: e.target.value })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="out-ut-int">测速间隔</FieldLabel>
+                      <Input
+                        id="out-ut-int"
+                        value={form.urltest_interval}
+                        onChange={(e) =>
+                          updateForm({ urltest_interval: e.target.value })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="out-ut-tol">容差 (ms)</FieldLabel>
+                      <Input
+                        id="out-ut-tol"
+                        type="number"
+                        value={form.urltest_tolerance}
+                        onChange={(e) =>
+                          updateForm({ urltest_tolerance: e.target.value })
+                        }
+                      />
+                    </Field>
+                  </div>
+                )}
+              </div>
             ) : null}
 
             <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
@@ -1670,22 +2518,38 @@ function OutboundDialog({
                   </FieldContent>
                   <Switch
                     id="out-use-raw"
-                    checked={useRawSettings}
+                    checked={form.use_raw_settings}
                     onCheckedChange={(checked) => {
                       const next = Boolean(checked);
-                      if (next && rawSettingsJSON === "{}") {
-                        setRawSettingsJSON(buildSettingsJSON());
+                      if (next && form.raw_settings_json === "{}") {
+                        const built = buildOutboundTemplateSettings({
+                          ...form,
+                          use_raw_settings: false,
+                        });
+                        if (built.settings) {
+                          updateForm({
+                            use_raw_settings: true,
+                            raw_settings_json: JSON.stringify(
+                              built.settings,
+                              null,
+                              2,
+                            ),
+                          });
+                          return;
+                        }
                       }
-                      setUseRawSettings(next);
+                      updateForm({ use_raw_settings: next });
                     }}
                   />
                 </Field>
                 <Textarea
                   rows={5}
                   className="font-mono text-xs"
-                  value={rawSettingsJSON}
-                  onChange={(e) => setRawSettingsJSON(e.target.value)}
-                  disabled={!useRawSettings}
+                  value={form.raw_settings_json}
+                  onChange={(e) =>
+                    updateForm({ raw_settings_json: e.target.value })
+                  }
+                  disabled={!form.use_raw_settings}
                 />
               </CollapsibleContent>
             </Collapsible>
@@ -1733,6 +2597,7 @@ interface RouteRuleDialogProps {
   machines: Machine[];
   allOutbounds: Outbound[];
   allInbounds: Inbound[];
+  presets: ChainPresetsResponse | null;
   defaultMachineId?: string;
   onSaved: () => void;
 }
@@ -1744,6 +2609,7 @@ function RouteRuleDialog({
   machines,
   allOutbounds,
   allInbounds,
+  presets,
   defaultMachineId,
   onSaved,
 }: RouteRuleDialogProps) {
@@ -1751,16 +2617,28 @@ function RouteRuleDialog({
   const [machineId, setMachineId] = useState("");
   const [priority, setPriority] = useState("100");
   const [outboundTag, setOutboundTag] = useState("direct");
-  const [domainSuffixRaw, setDomainSuffixRaw] = useState("");
-  const [domainRaw, setDomainRaw] = useState("");
-  const [ipCidrRaw, setIpCidrRaw] = useState("");
-  const [inboundRaw, setInboundRaw] = useState("");
-  const [portRaw, setPortRaw] = useState("");
+  const [matchForm, setMatchForm] = useState<RouteRuleMatchFormState>(() =>
+    parseRouteRuleMatchObject("{}"),
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [useRawMatch, setUseRawMatch] = useState(false);
-  const [rawMatchJSON, setRawMatchJSON] = useState("{}");
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  const ruleSetCatalog = useMemo(
+    () => presets?.rule_sets ?? BUILTIN_RULE_SET_FALLBACK,
+    [presets],
+  );
+
+  const routePresetItems = useMemo(
+    () => [
+      { label: "自定义条件", value: "custom" },
+      ...(presets?.route_presets ?? BUILTIN_ROUTE_PRESET_FALLBACK).map((p) => ({
+        label: p.name,
+        value: p.preset,
+      })),
+    ],
+    [presets],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -1771,40 +2649,21 @@ function RouteRuleDialog({
       setPriority(String(rule.priority));
       setOutboundTag(rule.outbound_tag);
       setEnabled(rule.enabled);
-      const parsed = safeJsonParse<Record<string, unknown>>(rule.match_json, {});
-      setDomainSuffixRaw(
-        Array.isArray(parsed.domain_suffix)
-          ? parsed.domain_suffix.join(", ")
-          : "",
-      );
-      setDomainRaw(
-        Array.isArray(parsed.domain) ? parsed.domain.join(", ") : "",
-      );
-      setIpCidrRaw(
-        Array.isArray(parsed.ip_cidr) ? parsed.ip_cidr.join(", ") : "",
-      );
-      setInboundRaw(
-        Array.isArray(parsed.inbound) ? parsed.inbound.join(", ") : "",
-      );
-      setPortRaw(Array.isArray(parsed.port) ? parsed.port.join(", ") : "");
-      setRawMatchJSON(rule.match_json || "{}");
-      setUseRawMatch(false);
-      setAdvancedOpen(false);
+      const inbTags = allInbounds
+        .filter((i) => i.machine_id === rule.machine_id)
+        .map((i) => i.tag);
+      const parsedForm = parseRouteRuleMatchObject(rule.match_json, inbTags);
+      setMatchForm(parsedForm);
+      setAdvancedOpen(parsedForm.has_extra_keys);
     } else {
       setMachineId(defaultMachineId || machines[0]?.id || "");
       setPriority("100");
       setOutboundTag("direct");
-      setDomainSuffixRaw("");
-      setDomainRaw("");
-      setIpCidrRaw("");
-      setInboundRaw("");
-      setPortRaw("");
-      setRawMatchJSON("{}");
-      setUseRawMatch(false);
+      setMatchForm(parseRouteRuleMatchObject("{}"));
       setAdvancedOpen(false);
       setEnabled(true);
     }
-  }, [open, rule, machines, defaultMachineId]);
+  }, [open, rule, machines, allInbounds, defaultMachineId]);
 
   const machineItems = useMemo(
     () =>
@@ -1838,34 +2697,56 @@ function RouteRuleDialog({
     [allInbounds, machineId],
   );
 
+  const updateMatchForm = (patch: Partial<RouteRuleMatchFormState>) => {
+    setMatchForm((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handlePresetChange = (preset: RoutePresetKind) => {
+    const presetInfo = (
+      presets?.route_presets ?? BUILTIN_ROUTE_PRESET_FALLBACK
+    ).find((p) => p.preset === preset);
+    setMatchForm((prev) => ({
+      ...prev,
+      preset,
+      rule_set: presetInfo?.default_rule_sets
+        ? [...presetInfo.default_rule_sets]
+        : preset === "inbound_to_outbound"
+          ? []
+          : prev.rule_set,
+      use_raw_match: false,
+    }));
+    if (!isEdit) {
+      if (preset === "china_direct") {
+        setOutboundTag("direct");
+      } else if (preset === "ad_block") {
+        setOutboundTag("block");
+      }
+    }
+  };
+
+  const toggleRuleSetTag = (tag: string, checked: boolean) => {
+    setMatchForm((prev) => {
+      const next = checked
+        ? Array.from(new Set([...prev.rule_set, tag]))
+        : prev.rule_set.filter((t) => t !== tag);
+      return { ...prev, rule_set: next };
+    });
+  };
+
+  const toggleInboundTag = (tag: string, checked: boolean) => {
+    setMatchForm((prev) => {
+      const next = checked
+        ? Array.from(new Set([...prev.inbound_tags, tag]))
+        : prev.inbound_tags.filter((t) => t !== tag);
+      return { ...prev, inbound_tags: next };
+    });
+  };
+
   const buildMatchJSON = (): string => {
-    if (useRawMatch) {
-      return rawMatchJSON.trim() || "{}";
+    if (matchForm.use_raw_match) {
+      return matchForm.raw_match_json.trim() || "{}";
     }
-    const obj: Record<string, unknown> = {};
-    const suffixes = splitCommaList(domainSuffixRaw);
-    if (suffixes.length > 0) {
-      obj.domain_suffix = suffixes;
-    }
-    const domains = splitCommaList(domainRaw);
-    if (domains.length > 0) {
-      obj.domain = domains;
-    }
-    const cidrs = splitCommaList(ipCidrRaw);
-    if (cidrs.length > 0) {
-      obj.ip_cidr = cidrs;
-    }
-    const inbTags = splitCommaList(inboundRaw);
-    if (inbTags.length > 0) {
-      obj.inbound = inbTags;
-    }
-    const ports = splitCommaList(portRaw)
-      .map((s) => Number(s))
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535);
-    if (ports.length > 0) {
-      obj.port = ports;
-    }
-    return JSON.stringify(obj);
+    return JSON.stringify(buildRouteRuleMatchObject(matchForm));
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -1879,20 +2760,31 @@ function RouteRuleDialog({
       toast.error("优先级必须是 >= 0 的整数");
       return;
     }
-    if (!outboundTag.trim()) {
+    const targetTag = outboundTag.trim();
+    if (!targetTag) {
       toast.error("请选择目标出站 Tag");
       return;
     }
 
-    const matchJSON = buildMatchJSON();
-    try {
-      const parsed: unknown = JSON.parse(matchJSON);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        toast.error("match_json 必须是合法 JSON 对象");
+    const matchedOutbound = allOutbounds.find(
+      (o) => o.machine_id === machineId && o.tag === targetTag,
+    );
+    const isTrueDirect = matchedOutbound
+      ? isOutboundTrueDirect(matchedOutbound)
+      : targetTag === "direct";
+
+    if (!matchForm.use_raw_match) {
+      const formCheck = validateRouteRuleMatchForm(matchForm);
+      if (formCheck.error) {
+        toast.error(formCheck.error);
         return;
       }
-    } catch {
-      toast.error("match_json 格式无效");
+    }
+
+    const matchJSON = buildMatchJSON();
+    const check = validateRouteRuleMatchJSON(matchJSON, isTrueDirect);
+    if (check.error) {
+      toast.error(check.error);
       return;
     }
 
@@ -1902,7 +2794,7 @@ function RouteRuleDialog({
         machine_id: machineId,
         priority: prio,
         match_json: matchJSON,
-        outbound_tag: outboundTag.trim(),
+        outbound_tag: targetTag,
         enabled,
       };
       if (rule) {
@@ -1923,23 +2815,68 @@ function RouteRuleDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑路由规则" : "新建路由规则"}</DialogTitle>
           <DialogDescription>
-            支持基于 sniff 嗅探域名的无解析透明分流；对非 direct 出站严禁配置 resolve。
+            支持基于预设模板与远程二进制 Rule-Set 的无解析透明分流；对非 direct 出站严禁配置 resolve。
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
           <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="rule-preset">分流规则预设</FieldLabel>
+              <Select
+                items={routePresetItems}
+                value={matchForm.preset}
+                onValueChange={(v) => {
+                  if (v) handlePresetChange(v as RoutePresetKind);
+                }}
+              >
+                <SelectTrigger id="rule-preset" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {routePresetItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+
             <div className="grid gap-4 sm:grid-cols-3">
               <Field className="sm:col-span-2">
                 <FieldLabel htmlFor="rule-machine">所属边缘服务器</FieldLabel>
                 <Select
                   items={machineItems}
                   value={machineId}
-                  onValueChange={(v) => setMachineId(v ?? "")}
+                  onValueChange={(v) => {
+                    const nextMachineId = v ?? "";
+                    setMachineId(nextMachineId);
+                    setMatchForm((prev) => ({
+                      ...prev,
+                      inbound_tags: [],
+                    }));
+                    if (
+                      outboundTag !== "direct" &&
+                      outboundTag !== "block" &&
+                      outboundTag !== "reject"
+                    ) {
+                      const existsOnNewMachine = allOutbounds.some(
+                        (o) =>
+                          o.machine_id === nextMachineId &&
+                          o.tag === outboundTag,
+                      );
+                      if (!existsOnNewMachine) {
+                        setOutboundTag("direct");
+                      }
+                    }
+                  }}
                 >
                   <SelectTrigger id="rule-machine" className="w-full">
                     <SelectValue placeholder="选择边缘服务器" />
@@ -1990,16 +2927,63 @@ function RouteRuleDialog({
               </Select>
             </Field>
 
-            {!useRawMatch ? (
+            {!matchForm.use_raw_match ? (
               <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3">
+                <div className="flex flex-col gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    内置 Rule-Set 多选（中心节点自动合成 sing-box 1.14 远程 SRS）
+                  </span>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {ruleSetCatalog.map((rs) => (
+                      <Field
+                        key={rs.tag}
+                        orientation="horizontal"
+                        className="rounded-md border bg-background px-2.5 py-1.5"
+                      >
+                        <Checkbox
+                          id={`rule-rs-${rs.tag}`}
+                          checked={matchForm.rule_set.includes(rs.tag)}
+                          onCheckedChange={(c) =>
+                            toggleRuleSetTag(rs.tag, Boolean(c))
+                          }
+                        />
+                        <FieldLabel
+                          htmlFor={`rule-rs-${rs.tag}`}
+                          className="flex flex-1 cursor-pointer items-center justify-between gap-2 text-xs"
+                        >
+                          <span>{rs.name}</span>
+                          <Badge variant="outline" className="font-mono text-[10px]">
+                            {rs.tag}
+                          </Badge>
+                        </FieldLabel>
+                      </Field>
+                    ))}
+                  </div>
+                  <Field>
+                    <FieldLabel htmlFor="rule-extra-rs">
+                      附加 Rule-Set Tag (可选，逗号分隔)
+                    </FieldLabel>
+                    <Input
+                      id="rule-extra-rs"
+                      value={matchForm.extra_rule_set_raw}
+                      onChange={(e) =>
+                        updateMatchForm({ extra_rule_set_raw: e.target.value })
+                      }
+                      placeholder="custom-geosite"
+                    />
+                  </Field>
+                </div>
+
                 <Field>
                   <FieldLabel htmlFor="rule-domain-suffix">
                     域名后缀匹配 (domain_suffix, 逗号分隔)
                   </FieldLabel>
                   <Input
                     id="rule-domain-suffix"
-                    value={domainSuffixRaw}
-                    onChange={(e) => setDomainSuffixRaw(e.target.value)}
+                    value={matchForm.domain_suffix_raw}
+                    onChange={(e) =>
+                      updateMatchForm({ domain_suffix_raw: e.target.value })
+                    }
                     placeholder="openai.com, anthropic.com"
                   />
                 </Field>
@@ -2009,8 +2993,10 @@ function RouteRuleDialog({
                   </FieldLabel>
                   <Input
                     id="rule-domain"
-                    value={domainRaw}
-                    onChange={(e) => setDomainRaw(e.target.value)}
+                    value={matchForm.domain_raw}
+                    onChange={(e) =>
+                      updateMatchForm({ domain_raw: e.target.value })
+                    }
                     placeholder="ifconfig.me"
                   />
                 </Field>
@@ -2019,8 +3005,10 @@ function RouteRuleDialog({
                     <FieldLabel htmlFor="rule-cidr">目标 IP CIDR</FieldLabel>
                     <Input
                       id="rule-cidr"
-                      value={ipCidrRaw}
-                      onChange={(e) => setIpCidrRaw(e.target.value)}
+                      value={matchForm.ip_cidr_raw}
+                      onChange={(e) =>
+                        updateMatchForm({ ip_cidr_raw: e.target.value })
+                      }
                       placeholder="10.0.0.0/8"
                     />
                   </Field>
@@ -2028,23 +3016,57 @@ function RouteRuleDialog({
                     <FieldLabel htmlFor="rule-port">目标端口</FieldLabel>
                     <Input
                       id="rule-port"
-                      value={portRaw}
-                      onChange={(e) => setPortRaw(e.target.value)}
+                      value={matchForm.port_raw}
+                      onChange={(e) =>
+                        updateMatchForm({ port_raw: e.target.value })
+                      }
                       placeholder="80, 443"
                     />
                   </Field>
                 </div>
+
+                {machineInboundTags.length > 0 ? (
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      入口入站 Tag 快捷勾选 (inbound)
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      {machineInboundTags.map((t) => (
+                        <Field
+                          key={t}
+                          orientation="horizontal"
+                          className="w-fit rounded-md border bg-background px-2.5 py-1.5"
+                        >
+                          <Checkbox
+                            id={`rule-inb-${t}`}
+                            checked={matchForm.inbound_tags.includes(t)}
+                            onCheckedChange={(c) =>
+                              toggleInboundTag(t, Boolean(c))
+                            }
+                          />
+                          <FieldLabel
+                            htmlFor={`rule-inb-${t}`}
+                            className="cursor-pointer font-mono text-xs"
+                          >
+                            {t}
+                          </FieldLabel>
+                        </Field>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
                 <Field>
-                  <FieldLabel htmlFor="rule-inbound">入站 Tag 匹配 (inbound)</FieldLabel>
+                  <FieldLabel htmlFor="rule-inbound">
+                    附加 / 手动入站 Tag (可选，逗号分隔)
+                  </FieldLabel>
                   <Input
                     id="rule-inbound"
-                    value={inboundRaw}
-                    onChange={(e) => setInboundRaw(e.target.value)}
-                    placeholder={
-                      machineInboundTags.length > 0
-                        ? `可用入站: ${machineInboundTags.join(", ")}`
-                        : "vless-ws"
+                    value={matchForm.extra_inbound_raw}
+                    onChange={(e) =>
+                      updateMatchForm({ extra_inbound_raw: e.target.value })
                     }
+                    placeholder="vless-ws"
                   />
                 </Field>
               </div>
@@ -2077,22 +3099,32 @@ function RouteRuleDialog({
                   </FieldContent>
                   <Switch
                     id="rule-use-raw"
-                    checked={useRawMatch}
+                    checked={matchForm.use_raw_match}
                     onCheckedChange={(checked) => {
                       const next = Boolean(checked);
-                      if (next && rawMatchJSON === "{}") {
-                        setRawMatchJSON(buildMatchJSON());
+                      if (next && matchForm.raw_match_json === "{}") {
+                        updateMatchForm({
+                          use_raw_match: true,
+                          raw_match_json: JSON.stringify(
+                            buildRouteRuleMatchObject(matchForm),
+                            null,
+                            2,
+                          ),
+                        });
+                        return;
                       }
-                      setUseRawMatch(next);
+                      updateMatchForm({ use_raw_match: next });
                     }}
                   />
                 </Field>
                 <Textarea
                   rows={5}
                   className="font-mono text-xs"
-                  value={rawMatchJSON}
-                  onChange={(e) => setRawMatchJSON(e.target.value)}
-                  disabled={!useRawMatch}
+                  value={matchForm.raw_match_json}
+                  onChange={(e) =>
+                    updateMatchForm({ raw_match_json: e.target.value })
+                  }
+                  disabled={!matchForm.use_raw_match}
                 />
               </CollapsibleContent>
             </Collapsible>

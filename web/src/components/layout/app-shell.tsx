@@ -2,6 +2,7 @@ import type { ComponentType } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import {
   ActivityIcon,
+  BellRingIcon,
   GitForkIcon,
   GlobeIcon,
   LayersIcon,
@@ -81,6 +82,7 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/users", label: "用户管理", icon: UsersIcon },
       { path: "/groups", label: "用户组", icon: UsersRoundIcon },
       { path: "/traffic", label: "流量审计", icon: ActivityIcon },
+      { path: "/alerts", label: "监控与告警", icon: BellRingIcon },
     ],
   },
 ];

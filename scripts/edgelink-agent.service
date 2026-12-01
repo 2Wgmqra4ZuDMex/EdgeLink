@@ -8,7 +8,7 @@ Type=simple
 EnvironmentFile=/etc/edgelink-agent/agent.env
 WorkingDirectory=/var/lib/edgelink-agent
 ExecStart=/usr/local/bin/edgelink-agent
-Restart=on-failure
+Restart=always
 RestartSec=5s
 
 # A proxy edge node holds multiple file descriptors per connection.

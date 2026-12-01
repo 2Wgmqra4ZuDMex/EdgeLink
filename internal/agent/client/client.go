@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"edgelink/internal/agent/firewall"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/agent/tunnel"
+	"edgelink/internal/agent/updater"
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/protocol"
 )
@@ -52,6 +54,7 @@ type LocalState struct {
 	DNSSHA256      string                          `json:"dns_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
+	Tunnels        []protocol.DesiredTunnel        `json:"tunnels,omitempty"`
 	SingboxConfig  json.RawMessage                 `json:"singbox_config,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
 }
@@ -80,9 +83,11 @@ type Config struct {
 	TLSConfig          *tls.Config
 	Firewall           firewall.PortHopManager
 	Nginx              nginx.Manager
+	NginxLogDirs       []string
 	DNS                dnsmgr.Manager
 	Tunnel             tunnel.Manager
 	Ops                OpsExecutor
+	Updater            updater.Updater
 	TelemetryCollector func(context.Context) protocol.HeartbeatTelemetryPayload
 	Logger             *log.Logger
 }
@@ -101,9 +106,11 @@ type Client struct {
 	driver        domain.CoreDriver
 	firewall      firewall.PortHopManager
 	nginx         nginx.Manager
+	nginxLogDirs  []string
 	dnsMgr        dnsmgr.Manager
 	tunnelMgr     tunnel.Manager
 	ops           OpsExecutor
+	updater       updater.Updater
 	logger        *log.Logger
 	startedAt     time.Time
 	explicitHB    bool
@@ -261,11 +268,13 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 		stateDir:   stateDir,
 		statePath:  statePath,
 		driver:     driver,
-		firewall:   cfg.Firewall,
-		nginx:      cfg.Nginx,
-		dnsMgr:     cfg.DNS,
+		firewall:     cfg.Firewall,
+		nginx:        cfg.Nginx,
+		nginxLogDirs: append([]string(nil), cfg.NginxLogDirs...),
+		dnsMgr:       cfg.DNS,
 		tunnelMgr:  cfg.Tunnel,
 		ops:        cfg.Ops,
+		updater:    cfg.Updater,
 		logger:     logger,
 		startedAt:  time.Now(),
 		explicitHB: explicitHB,
@@ -399,7 +408,14 @@ func (c *Client) applyPersistedConfigOnStartup(ctx context.Context) {
 	sha := c.state.SingboxSHA256
 	appliedVer := c.state.AppliedVersion
 	portHops := append([]protocol.DesiredPortHop(nil), c.state.PortHops...)
+	tunnels := append([]protocol.DesiredTunnel(nil), c.state.Tunnels...)
 	c.stateMu.Unlock()
+
+	if c.tunnelMgr != nil && len(tunnels) > 0 {
+		if err := c.tunnelMgr.Reconcile(ctx, tunnels); err != nil {
+			c.logf("client: startup reverse tunnel reconcile warning: %v", err)
+		}
+	}
 
 	if c.firewall != nil && len(portHops) > 0 {
 		if err := c.firewall.Reconcile(ctx, portHops); err != nil {
@@ -952,6 +968,12 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
+	c.stateMu.Lock()
+	prevTunnels := append([]protocol.DesiredTunnel(nil), c.state.Tunnels...)
+	prevPortHops := append([]protocol.DesiredPortHop(nil), c.state.PortHops...)
+	c.stateMu.Unlock()
+
+	tunnelsReconciled := false
 	if c.tunnelMgr != nil {
 		tunStart := time.Now()
 		if err := c.tunnelMgr.Reconcile(ctx, payload.Tunnels); err != nil {
@@ -969,12 +991,14 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			})
 			return
 		}
+		tunnelsReconciled = true
 		steps["tunnels"] = protocol.ApplyStepResult{
 			Status:     "ok",
 			DurationMS: time.Since(tunStart).Milliseconds(),
 		}
 	}
 
+	firewallReconciled := false
 	if c.firewall != nil {
 		fwStart := time.Now()
 		if err := c.firewall.Reconcile(ctx, payload.PortHops); err != nil {
@@ -985,9 +1009,23 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			}
 			c.logf("client: port-hopping firewall reconcile warning: %v", err)
 		} else {
+			firewallReconciled = true
 			steps["firewall"] = protocol.ApplyStepResult{
 				Status:     "ok",
 				DurationMS: time.Since(fwStart).Milliseconds(),
+			}
+		}
+	}
+
+	rollbackPreSingbox := func() {
+		if tunnelsReconciled && c.tunnelMgr != nil {
+			if rbErr := c.tunnelMgr.Reconcile(ctx, prevTunnels); rbErr != nil {
+				c.logf("client: rollback reverse tunnels failed: %v", rbErr)
+			}
+		}
+		if firewallReconciled && c.firewall != nil {
+			if rbErr := c.firewall.Reconcile(ctx, prevPortHops); rbErr != nil {
+				c.logf("client: rollback port-hopping firewall failed: %v", rbErr)
 			}
 		}
 	}
@@ -1003,8 +1041,11 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
+		} else if len(payload.Certs) == 0 {
+			c.state.CertsSHA256 = ""
 		}
 		c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
+		c.state.Tunnels = append([]protocol.DesiredTunnel(nil), payload.Tunnels...)
 		_ = c.persistStateLocked()
 		c.stateMu.Unlock()
 
@@ -1032,6 +1073,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		if certsChanged {
 			reloadStart := time.Now()
 			if err := c.driver.Reload(ctx); err != nil {
+				rollbackPreSingbox()
 				steps["singbox"] = protocol.ApplyStepResult{
 					Status:     "failed",
 					DurationMS: time.Since(reloadStart).Milliseconds(),
@@ -1067,8 +1109,11 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
+		} else if len(payload.Certs) == 0 {
+			c.state.CertsSHA256 = ""
 		}
 		c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
+		c.state.Tunnels = append([]protocol.DesiredTunnel(nil), payload.Tunnels...)
 		_ = c.persistStateLocked()
 		c.stateMu.Unlock()
 
@@ -1085,7 +1130,8 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	err := c.driver.ApplyConfig(ctx, payload.Singbox.ConfigJSON, desiredSHA)
 	dur := time.Since(applyStart).Milliseconds()
 	if err != nil {
-		// Rollback: keep previous AppliedVersion, SingboxSHA256, SingboxConfig, and state.json intact.
+		// Rollback: revert pre-singbox subsystems and keep previous AppliedVersion, SingboxSHA256, SingboxConfig, and state.json intact.
+		rollbackPreSingbox()
 		steps["singbox"] = protocol.ApplyStepResult{
 			Status:     "failed",
 			DurationMS: dur,
@@ -1116,6 +1162,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		c.state.CertsSHA256 = ""
 	}
 	c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
+	c.state.Tunnels = append([]protocol.DesiredTunnel(nil), payload.Tunnels...)
 	c.state.SingboxConfig = append(json.RawMessage(nil), payload.Singbox.ConfigJSON...)
 	persistErr := c.persistStateLocked()
 	c.stateMu.Unlock()
@@ -1189,11 +1236,124 @@ func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlAc
 				ack.Data = b
 			}
 		}
+	case "upgrade_agent":
+		if c.updater == nil {
+			ack.Success = false
+			ack.Message = "agent self-update is disabled or not configured"
+		} else {
+			upgradeCtx := c.opsParentContext(ctx)
+			go c.handleUpgradeAction(upgradeCtx, act)
+			return
+		}
+	case "nginx_log_summary":
+		summaryCtx := c.opsParentContext(ctx)
+		go c.handleNginxLogSummaryAction(summaryCtx, act)
+		return
 	default:
 		ack.Success = false
 		ack.Message = fmt.Sprintf("unsupported control action %q", act.Action)
 	}
 
+	c.enqueueEnvelope(protocol.TypeControlAck, ack)
+}
+
+func (c *Client) handleUpgradeAction(ctx context.Context, act protocol.ControlActionPayload) {
+	ack := protocol.ControlAckPayload{
+		RequestID: act.RequestID,
+		Action:    act.Action,
+	}
+	var req updater.UpgradeRequest
+	if act.Params != nil {
+		req.TargetVersion = strings.TrimSpace(act.Params["target_version"])
+		req.DownloadURL = strings.TrimSpace(act.Params["download_url"])
+		req.SHA256 = strings.TrimSpace(act.Params["sha256"])
+		req.AuthToken = strings.TrimSpace(act.Params["auth_token"])
+	}
+
+	res, err := c.updater.Upgrade(ctx, req)
+	if err != nil {
+		ack.Success = false
+		ack.Message = err.Error()
+		c.enqueueEnvelope(protocol.TypeControlAck, ack)
+		return
+	}
+
+	ack.Success = true
+	ack.Message = "upgraded"
+	if b, merr := json.Marshal(res); merr == nil {
+		ack.Data = b
+	}
+	if !c.enqueueEnvelope(protocol.TypeControlAck, ack) {
+		c.logf("client: upgrade succeeded but failed to enqueue control.ack (request_id=%s); skipping automatic restart", act.RequestID)
+		return
+	}
+	c.updater.ScheduleRestart()
+}
+
+func (c *Client) handleNginxLogSummaryAction(ctx context.Context, act protocol.ControlActionPayload) {
+	ack := protocol.ControlAckPayload{
+		RequestID: act.RequestID,
+		Action:    act.Action,
+	}
+
+	windowMinutes := nginx.DefaultAccessLogWindowMinutes
+	maxLines := nginx.DefaultAccessLogMaxLines
+	logDir := ""
+
+	if act.Params != nil {
+		if rawWin := strings.TrimSpace(act.Params["window_minutes"]); rawWin != "" {
+			v, err := strconv.Atoi(rawWin)
+			if err != nil || v <= 0 || v > nginx.MaxAccessLogWindowMinutes {
+				ack.Success = false
+				ack.Message = fmt.Sprintf("invalid window_minutes %q", rawWin)
+				c.enqueueEnvelope(protocol.TypeControlAck, ack)
+				return
+			}
+			windowMinutes = v
+		}
+		if rawMax := strings.TrimSpace(act.Params["max_lines"]); rawMax != "" {
+			v, err := strconv.Atoi(rawMax)
+			if err != nil || v <= 0 {
+				ack.Success = false
+				ack.Message = fmt.Sprintf("invalid max_lines %q", rawMax)
+				c.enqueueEnvelope(protocol.TypeControlAck, ack)
+				return
+			}
+			maxLines = v
+		}
+		logDir = strings.TrimSpace(act.Params["log_dir"])
+	}
+
+	if err := ctx.Err(); err != nil {
+		ack.Success = false
+		ack.Message = err.Error()
+		c.enqueueEnvelope(protocol.TypeControlAck, ack)
+		return
+	}
+
+	summary, err := nginx.AnalyzeAccessLogs(nginx.LogAnalyzeOptions{
+		LogDir:        logDir,
+		AllowedDirs:   c.nginxLogDirs,
+		WindowMinutes: windowMinutes,
+		MaxLines:      maxLines,
+	})
+	if err != nil {
+		ack.Success = false
+		ack.Message = err.Error()
+		c.enqueueEnvelope(protocol.TypeControlAck, ack)
+		return
+	}
+
+	data, err := json.Marshal(summary)
+	if err != nil {
+		ack.Success = false
+		ack.Message = fmt.Sprintf("marshal nginx log summary: %v", err)
+		c.enqueueEnvelope(protocol.TypeControlAck, ack)
+		return
+	}
+	ack.Success = true
+	ack.Message = "ok"
+	ack.Data = data
 	c.enqueueEnvelope(protocol.TypeControlAck, ack)
 }
 
@@ -1288,6 +1448,7 @@ type localStateEnvelope struct {
 	DNSSHA256      string                          `json:"dns_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
+	Tunnels        []protocol.DesiredTunnel        `json:"tunnels,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
 }
 
@@ -1300,6 +1461,7 @@ func (c *Client) persistStateLocked() error {
 		DNSSHA256:      c.state.DNSSHA256,
 		CertsSHA256:    c.state.CertsSHA256,
 		PortHops:       c.state.PortHops,
+		Tunnels:        c.state.Tunnels,
 		PendingTraffic: c.state.PendingTraffic,
 	}
 	data, err := json.MarshalIndent(env, "", "  ")

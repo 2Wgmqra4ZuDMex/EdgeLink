@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,12 @@ func SupportedDNSProviders() []DNSProviderInfo {
 			RequiredKeys: []string{"webhook_url"},
 			OptionalKeys: []string{"bearer_token"},
 		},
+		{
+			Type:         "ssh",
+			Label:        "通用 SSH 主机 (证书部署)",
+			RequiredKeys: []string{"host", "username"},
+			OptionalKeys: []string{"port", "private_key", "password", "passphrase", "host_key_fingerprint"},
+		},
 	}
 }
 
@@ -72,6 +79,8 @@ func NormalizeProviderType(raw string) string {
 		return "dnspod"
 	case "webhook":
 		return "webhook"
+	case "ssh":
+		return "ssh"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -99,10 +108,37 @@ func ValidateCredentialSecret(providerType string, secret map[string]string) err
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("%w: webhook requires valid http(s) webhook_url", domain.ErrInvalidInput)
 		}
+	case "ssh":
+		host := strings.TrimSpace(secret["host"])
+		if host == "" || hasWhitespaceOrControl(host) {
+			return fmt.Errorf("%w: ssh requires valid host", domain.ErrInvalidInput)
+		}
+		username := strings.TrimSpace(secret["username"])
+		if username == "" || hasWhitespaceOrControl(username) {
+			return fmt.Errorf("%w: ssh requires valid username", domain.ErrInvalidInput)
+		}
+		if strings.TrimSpace(secret["private_key"]) == "" && strings.TrimSpace(secret["password"]) == "" {
+			return fmt.Errorf("%w: ssh requires private_key or password", domain.ErrInvalidInput)
+		}
+		if portRaw := strings.TrimSpace(secret["port"]); portRaw != "" {
+			port, err := strconv.Atoi(portRaw)
+			if err != nil || port < 1 || port > 65535 {
+				return fmt.Errorf("%w: ssh port must be between 1 and 65535", domain.ErrInvalidInput)
+			}
+		}
 	default:
 		return fmt.Errorf("%w: unsupported provider_type %q", domain.ErrInvalidInput, providerType)
 	}
 	return nil
+}
+
+func hasWhitespaceOrControl(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 var newHTTPClient = func() *http.Client {
@@ -316,19 +352,46 @@ func (p *alidnsProvider) callRPC(ctx context.Context, extra map[string]string) e
 	return p.callRPCJSON(ctx, extra, nil)
 }
 
-func (p *alidnsProvider) callRPCJSON(ctx context.Context, extra map[string]string, out any) error {
+// AliyunRPCRequest configures a signed Aliyun OpenAPI RPC call (HMAC-SHA1).
+type AliyunRPCRequest struct {
+	Method          string
+	Endpoint        string
+	Version         string
+	AccessKeyID     string
+	AccessKeySecret string
+	Params          map[string]string
+}
+
+// CallAliyunRPC executes a signed Aliyun RPC request (GET or POST form-urlencoded) and decodes JSON into out.
+func CallAliyunRPC(ctx context.Context, client *http.Client, r AliyunRPCRequest, out any) error {
+	if client == nil {
+		client = newHTTPClient()
+	}
+	method := strings.ToUpper(strings.TrimSpace(r.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	version := strings.TrimSpace(r.Version)
+	if version == "" {
+		version = "2015-01-09"
+	}
+	endpoint := strings.TrimSpace(r.Endpoint)
+	if endpoint == "" {
+		endpoint = "https://alidns.aliyuncs.com/"
+	}
+
 	nonceBuf := make([]byte, 12)
 	_, _ = rand.Read(nonceBuf)
 	params := map[string]string{
 		"Format":           "JSON",
-		"Version":          "2015-01-09",
-		"AccessKeyId":      p.accessKeyID,
+		"Version":          version,
+		"AccessKeyId":      r.AccessKeyID,
 		"SignatureMethod":  "HMAC-SHA1",
 		"Timestamp":        time.Now().UTC().Format("2006-01-02T15:04:05Z"),
 		"SignatureVersion": "1.0",
 		"SignatureNonce":   hex.EncodeToString(nonceBuf),
 	}
-	for k, v := range extra {
+	for k, v := range r.Params {
 		params[k] = v
 	}
 	keys := make([]string, 0, len(params))
@@ -345,24 +408,40 @@ func (p *alidnsProvider) callRPCJSON(ctx context.Context, extra map[string]strin
 		canonical.WriteByte('=')
 		canonical.WriteString(aliPercentEncode(params[k]))
 	}
-	stringToSign := "GET&%2F&" + aliPercentEncode(canonical.String())
-	mac := hmac.New(sha1.New, []byte(p.accessKeySecret+"&"))
+	stringToSign := method + "&%2F&" + aliPercentEncode(canonical.String())
+	mac := hmac.New(sha1.New, []byte(r.AccessKeySecret+"&"))
 	_, _ = mac.Write([]byte(stringToSign))
 	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	signedQuery := canonical.String() + "&Signature=" + aliPercentEncode(sig)
 
-	fullURL := p.endpoint + "?" + canonical.String() + "&Signature=" + aliPercentEncode(sig)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-	if err != nil {
-		return err
+	var req *http.Request
+	var err error
+	if method == http.MethodPost {
+		postEndpoint := strings.TrimRight(endpoint, "?")
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, postEndpoint, strings.NewReader(signedQuery))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	} else {
+		sep := "?"
+		if strings.Contains(endpoint, "?") {
+			sep = "&"
+		}
+		req, err = http.NewRequestWithContext(ctx, method, endpoint+sep+signedQuery, nil)
+		if err != nil {
+			return err
+		}
 	}
-	resp, err := p.client.Do(req)
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("alidns HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("aliyun rpc HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if len(bytes.TrimSpace(raw)) > 0 {
 		var apiErr struct {
@@ -370,7 +449,7 @@ func (p *alidnsProvider) callRPCJSON(ctx context.Context, extra map[string]strin
 			Message string `json:"Message"`
 		}
 		if err := json.Unmarshal(raw, &apiErr); err == nil && strings.TrimSpace(apiErr.Code) != "" {
-			return fmt.Errorf("alidns %s: %s", apiErr.Code, apiErr.Message)
+			return fmt.Errorf("aliyun %s: %s", apiErr.Code, apiErr.Message)
 		}
 	}
 	if out != nil {
@@ -379,6 +458,17 @@ func (p *alidnsProvider) callRPCJSON(ctx context.Context, extra map[string]strin
 		}
 	}
 	return nil
+}
+
+func (p *alidnsProvider) callRPCJSON(ctx context.Context, extra map[string]string, out any) error {
+	return CallAliyunRPC(ctx, p.client, AliyunRPCRequest{
+		Method:          http.MethodGet,
+		Endpoint:        p.endpoint,
+		Version:         "2015-01-09",
+		AccessKeyID:     p.accessKeyID,
+		AccessKeySecret: p.accessKeySecret,
+		Params:          extra,
+	}, out)
 }
 
 func aliPercentEncode(s string) string {
@@ -475,54 +565,104 @@ func (p *dnspodProvider) CleanUp(domainName, token, keyAuth string) error {
 	return nil
 }
 
-func (p *dnspodProvider) callTC3(ctx context.Context, action string, bodyMap map[string]any, out any) error {
+// TencentTC3Request configures a signed TencentCloud v3 (TC3-HMAC-SHA256) JSON RPC call.
+type TencentTC3Request struct {
+	Endpoint  string
+	Host      string
+	Service   string
+	Version   string
+	Action    string
+	Region    string
+	SecretID  string
+	SecretKey string
+	Body      map[string]any
+}
+
+// CallTencentTC3 executes a signed TencentCloud TC3 request and decodes the raw JSON response into out.
+// Callers inspect Response.Error directly when service-specific non-fatal error codes (e.g. ResourceNotFound) apply.
+func CallTencentTC3(ctx context.Context, client *http.Client, r TencentTC3Request, out any) error {
+	if client == nil {
+		client = newHTTPClient()
+	}
+	endpoint := strings.TrimSpace(r.Endpoint)
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		if parsed, err := url.Parse(endpoint); err == nil && parsed.Host != "" {
+			host = parsed.Host
+		}
+	}
+	service := strings.TrimSpace(r.Service)
+	if service == "" {
+		service = "dnspod"
+	}
+	bodyMap := r.Body
+	if bodyMap == nil {
+		bodyMap = map[string]any{}
+	}
 	payloadBytes, _ := json.Marshal(bodyMap)
 	now := time.Now().UTC()
 	ts := now.Unix()
 	date := now.Format("2006-01-02")
 
 	payloadHash := sha256HexBytes(payloadBytes)
-	canonicalHeaders := fmt.Sprintf("content-type:application/json; charset=utf-8\nhost:%s\nx-tc-action:%s\n", p.host, strings.ToLower(action))
+	canonicalHeaders := fmt.Sprintf("content-type:application/json; charset=utf-8\nhost:%s\nx-tc-action:%s\n", host, strings.ToLower(r.Action))
 	signedHeaders := "content-type;host;x-tc-action"
 	canonicalRequest := fmt.Sprintf("POST\n/\n\n%s\n%s\n%s", canonicalHeaders, signedHeaders, payloadHash)
 
-	credentialScope := date + "/dnspod/tc3_request"
+	credentialScope := date + "/" + service + "/tc3_request"
 	stringToSign := fmt.Sprintf("TC3-HMAC-SHA256\n%d\n%s\n%s", ts, credentialScope, sha256HexBytes([]byte(canonicalRequest)))
 
-	secretDate := hmacSHA256Bytes([]byte("TC3"+p.secretKey), []byte(date))
-	secretService := hmacSHA256Bytes(secretDate, []byte("dnspod"))
+	secretDate := hmacSHA256Bytes([]byte("TC3"+r.SecretKey), []byte(date))
+	secretService := hmacSHA256Bytes(secretDate, []byte(service))
 	secretSigning := hmacSHA256Bytes(secretService, []byte("tc3_request"))
 	signature := hex.EncodeToString(hmacSHA256Bytes(secretSigning, []byte(stringToSign)))
 
 	authHeader := fmt.Sprintf(
 		"TC3-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		p.secretID, credentialScope, signedHeaders, signature,
+		r.SecretID, credentialScope, signedHeaders, signature,
 	)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(payloadBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return err
 	}
+	req.Host = host
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	req.Header.Set("Host", p.host)
-	req.Header.Set("X-TC-Action", action)
-	req.Header.Set("X-TC-Version", "2021-03-23")
+	req.Header.Set("Host", host)
+	req.Header.Set("X-TC-Action", r.Action)
+	req.Header.Set("X-TC-Version", r.Version)
 	req.Header.Set("X-TC-Timestamp", fmt.Sprintf("%d", ts))
+	if region := strings.TrimSpace(r.Region); region != "" {
+		req.Header.Set("X-TC-Region", region)
+	}
 	req.Header.Set("Authorization", authHeader)
 
-	resp, err := p.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("dnspod HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("%s HTTP %d: %s", service, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if out != nil {
 		return json.Unmarshal(raw, out)
 	}
 	return nil
+}
+
+func (p *dnspodProvider) callTC3(ctx context.Context, action string, bodyMap map[string]any, out any) error {
+	return CallTencentTC3(ctx, p.client, TencentTC3Request{
+		Endpoint:  p.endpoint,
+		Host:      p.host,
+		Service:   "dnspod",
+		Version:   "2021-03-23",
+		Action:    action,
+		SecretID:  p.secretID,
+		SecretKey: p.secretKey,
+		Body:      bodyMap,
+	}, out)
 }
 
 // --- Generic Webhook DNS-01 Provider ---

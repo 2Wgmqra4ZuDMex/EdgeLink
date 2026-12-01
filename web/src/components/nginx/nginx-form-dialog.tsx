@@ -5,6 +5,7 @@ import {
   CodeIcon,
   EyeIcon,
   PlusIcon,
+  ShieldAlertIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -55,6 +56,7 @@ import {
   buildHTTPDecoyVars,
   buildHTTPProxyTransportVars,
   buildStreamSNIRouterVars,
+  cleanHTTPSecurityPolicy,
   deriveInboundNginxDefaults,
   hasWildcardDomain,
   isWildcardDomain,
@@ -66,8 +68,13 @@ import {
   suggestDomainForCert,
   validatePortListInput,
 } from "@/lib/nginx-templates";
+import {
+  parseIPOrCIDRList,
+  validateHTTPSecurityPolicyDraft,
+} from "@/lib/phase3-helpers";
 import type {
   CertificateView,
+  HTTPSecurityPolicy,
   HTTPTransportRoute,
   Inbound,
   Machine,
@@ -178,6 +185,17 @@ export function NginxFormDialog({
     createEmptyHTTPRoute(),
   ]);
 
+  // HTTP security policy (http_decoy & http_proxy_transport)
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [accessLogEnabled, setAccessLogEnabled] = useState(false);
+  const [blockBadBots, setBlockBadBots] = useState(false);
+  const [blockSensitivePaths, setBlockSensitivePaths] = useState(false);
+  const [rateLimitRPS, setRateLimitRPS] = useState("");
+  const [rateLimitBurst, setRateLimitBurst] = useState("");
+  const [maxConnsPerIP, setMaxConnsPerIP] = useState("");
+  const [ipBlacklistRaw, setIpBlacklistRaw] = useState("");
+  const [ipWhitelistRaw, setIpWhitelistRaw] = useState("");
+
   // stream_sni_router fields
   const [sniRoutes, setSniRoutes] = useState<StreamSNIRoute[]>([
     createEmptySNIRoute(),
@@ -253,8 +271,41 @@ export function NginxFormDialog({
         setSniRoutes([createEmptySNIRoute()]);
         setDefaultInboundId("");
         setDefaultBackend("127.0.0.1:8443");
+        setSecurityOpen(false);
+        setAccessLogEnabled(false);
+        setBlockBadBots(false);
+        setBlockSensitivePaths(false);
+        setRateLimitRPS("");
+        setRateLimitBurst("");
+        setMaxConnsPerIP("");
+        setIpBlacklistRaw("");
+        setIpWhitelistRaw("");
         return;
       }
+
+      const hydrateSecurity = (sec?: HTTPSecurityPolicy) => {
+        if (!sec) {
+          setSecurityOpen(false);
+          setAccessLogEnabled(false);
+          setBlockBadBots(false);
+          setBlockSensitivePaths(false);
+          setRateLimitRPS("");
+          setRateLimitBurst("");
+          setMaxConnsPerIP("");
+          setIpBlacklistRaw("");
+          setIpWhitelistRaw("");
+          return;
+        }
+        setSecurityOpen(true);
+        setAccessLogEnabled(Boolean(sec.access_log_enabled));
+        setBlockBadBots(Boolean(sec.block_bad_bots));
+        setBlockSensitivePaths(Boolean(sec.block_sensitive_paths));
+        setRateLimitRPS(sec.rate_limit_rps ? String(sec.rate_limit_rps) : "");
+        setRateLimitBurst(sec.rate_limit_burst ? String(sec.rate_limit_burst) : "");
+        setMaxConnsPerIP(sec.max_conns_per_ip ? String(sec.max_conns_per_ip) : "");
+        setIpBlacklistRaw((sec.ip_blacklist ?? []).join("\n"));
+        setIpWhitelistRaw((sec.ip_whitelist ?? []).join("\n"));
+      };
 
       setAdvancedOpen(false);
       setUseAdvancedMode(false);
@@ -278,6 +329,7 @@ export function NginxFormDialog({
         setHttp2(true);
         setIncludeSnippetsRaw("");
         setHttpRoutes([createEmptyHTTPRoute()]);
+        hydrateSecurity(undefined);
       } else if (config.template_id === "http_proxy_transport") {
         setGraphicalTemplate("http_proxy_transport");
         const vars = parseHTTPProxyTransportVars(config.template_vars_json);
@@ -298,6 +350,7 @@ export function NginxFormDialog({
         setSniRoutes([createEmptySNIRoute()]);
         setDefaultInboundId("");
         setDefaultBackend("127.0.0.1:8443");
+        hydrateSecurity(vars.security);
       } else {
         setGraphicalTemplate("http_decoy");
         const vars = parseHTTPDecoyVars(config.template_vars_json);
@@ -316,6 +369,7 @@ export function NginxFormDialog({
         setSniRoutes([createEmptySNIRoute()]);
         setDefaultInboundId("");
         setDefaultBackend("127.0.0.1:8443");
+        hydrateSecurity(vars.security);
       }
       return;
     }
@@ -340,6 +394,15 @@ export function NginxFormDialog({
     setSniRoutes([createEmptySNIRoute()]);
     setDefaultInboundId("");
     setDefaultBackend("127.0.0.1:8443");
+    setSecurityOpen(false);
+    setAccessLogEnabled(false);
+    setBlockBadBots(false);
+    setBlockSensitivePaths(false);
+    setRateLimitRPS("");
+    setRateLimitBurst("");
+    setMaxConnsPerIP("");
+    setIpBlacklistRaw("");
+    setIpWhitelistRaw("");
     setAdvancedOpen(false);
     setUseAdvancedMode(false);
     setAdvancedKind("http_site");
@@ -519,7 +582,70 @@ export function NginxFormDialog({
     );
   };
 
-  const buildPayload = (): NginxConfigPayload => {
+  const buildSecurityPolicy = (): {
+    security?: HTTPSecurityPolicy;
+    error?: string;
+  } => {
+    const parseNonNegInt = (
+      raw: string,
+      fieldLabel: string,
+    ): { val: number; error?: string } => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return { val: 0 };
+      }
+      if (!/^\d+$/.test(trimmed)) {
+        return { val: 0, error: `${fieldLabel}必须为非负整数` };
+      }
+      return { val: Number(trimmed) };
+    };
+
+    const rpsRes = parseNonNegInt(rateLimitRPS, "每秒请求限速 (RPS)");
+    if (rpsRes.error) {
+      return { error: rpsRes.error };
+    }
+    const burstRes = parseNonNegInt(rateLimitBurst, "突发缓冲 (Burst)");
+    if (burstRes.error) {
+      return { error: burstRes.error };
+    }
+    const maxConnsRes = parseNonNegInt(maxConnsPerIP, "单 IP 最大并发连接数");
+    if (maxConnsRes.error) {
+      return { error: maxConnsRes.error };
+    }
+
+    const blackRes = parseIPOrCIDRList(ipBlacklistRaw);
+    if (blackRes.invalid.length > 0) {
+      return {
+        error: `IP 黑名单包含无效 IP 或 CIDR：${blackRes.invalid.join(", ")}`,
+      };
+    }
+    const whiteRes = parseIPOrCIDRList(ipWhitelistRaw);
+    if (whiteRes.invalid.length > 0) {
+      return {
+        error: `IP 白名单包含无效 IP 或 CIDR：${whiteRes.invalid.join(", ")}`,
+      };
+    }
+
+    const candidate: HTTPSecurityPolicy = {
+      rate_limit_rps: rpsRes.val,
+      rate_limit_burst: burstRes.val,
+      max_conns_per_ip: maxConnsRes.val,
+      block_bad_bots: blockBadBots,
+      block_sensitive_paths: blockSensitivePaths,
+      ip_blacklist: blackRes.entries,
+      ip_whitelist: whiteRes.entries,
+      access_log_enabled: accessLogEnabled,
+    };
+
+    const validationErr = validateHTTPSecurityPolicyDraft(candidate);
+    if (validationErr) {
+      return { error: validationErr };
+    }
+
+    return { security: cleanHTTPSecurityPolicy(candidate) };
+  };
+
+  const buildPayload = (security?: HTTPSecurityPolicy): NginxConfigPayload => {
     const snippets = parseDomainList(includeSnippetsRaw);
     const domains = parseDomainList(domainsRaw);
     const listenPorts = parsePortList(portsRaw, [443]);
@@ -587,6 +713,7 @@ export function NginxFormDialog({
         enable_ipv6: enableIPv6,
         http2,
         include_snippets: snippets,
+        security,
       });
       return {
         machine_id: machineId,
@@ -611,6 +738,7 @@ export function NginxFormDialog({
       enable_ipv6: enableIPv6,
       http2,
       include_snippets: snippets,
+      security,
     });
     return {
       machine_id: machineId,
@@ -632,7 +760,20 @@ export function NginxFormDialog({
       toast.error(portErrorMessage);
       return;
     }
-    const payload = buildPayload();
+    let security: HTTPSecurityPolicy | undefined;
+    if (
+      !useAdvancedMode &&
+      (graphicalTemplate === "http_decoy" ||
+        graphicalTemplate === "http_proxy_transport")
+    ) {
+      const secRes = buildSecurityPolicy();
+      if (secRes.error) {
+        toast.error(secRes.error);
+        return;
+      }
+      security = secRes.security;
+    }
+    const payload = buildPayload(security);
     const previewReq: NginxConfigPreviewPayload = {
       ...payload,
       name: payload.name || "preview",
@@ -667,7 +808,21 @@ export function NginxFormDialog({
       return;
     }
 
-    const payload = buildPayload();
+    let security: HTTPSecurityPolicy | undefined;
+    if (
+      !useAdvancedMode &&
+      (graphicalTemplate === "http_decoy" ||
+        graphicalTemplate === "http_proxy_transport")
+    ) {
+      const secRes = buildSecurityPolicy();
+      if (secRes.error) {
+        toast.error(secRes.error);
+        return;
+      }
+      security = secRes.security;
+    }
+
+    const payload = buildPayload(security);
     if (useAdvancedMode && !payload.raw_content?.trim()) {
       toast.error("高级模式下配置内容不能为空");
       return;
@@ -1427,6 +1582,163 @@ export function NginxFormDialog({
                           />
                         </Field>
                       </div>
+
+                      <Collapsible open={securityOpen} onOpenChange={setSecurityOpen}>
+                        <CollapsibleTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="w-full justify-between"
+                            />
+                          }
+                        >
+                          <span className="flex items-center gap-2">
+                            <ShieldAlertIcon />
+                            安全防护与访问日志
+                          </span>
+                          <ChevronDownIcon
+                            className={
+                              securityOpen
+                                ? "rotate-180 transition-transform"
+                                : "transition-transform"
+                            }
+                          />
+                        </CollapsibleTrigger>
+
+                        <CollapsibleContent className="mt-3 flex flex-col gap-4 rounded-lg border p-3">
+                          <div className="grid gap-3 sm:grid-cols-3">
+                            <Field orientation="horizontal">
+                              <FieldContent>
+                                <FieldLabel htmlFor="sec-access-log">
+                                  启用访问日志
+                                </FieldLabel>
+                                <FieldDescription>
+                                  写入独立日志目录供安全分析。
+                                </FieldDescription>
+                              </FieldContent>
+                              <Switch
+                                id="sec-access-log"
+                                checked={accessLogEnabled}
+                                onCheckedChange={(c) =>
+                                  setAccessLogEnabled(Boolean(c))
+                                }
+                              />
+                            </Field>
+
+                            <Field orientation="horizontal">
+                              <FieldContent>
+                                <FieldLabel htmlFor="sec-bad-bots">
+                                  拦截恶意爬虫/扫描器
+                                </FieldLabel>
+                                <FieldDescription>
+                                  拦截 sqlmap/nikto/nuclei 等扫描 UA。
+                                </FieldDescription>
+                              </FieldContent>
+                              <Switch
+                                id="sec-bad-bots"
+                                checked={blockBadBots}
+                                onCheckedChange={(c) =>
+                                  setBlockBadBots(Boolean(c))
+                                }
+                              />
+                            </Field>
+
+                            <Field orientation="horizontal">
+                              <FieldContent>
+                                <FieldLabel htmlFor="sec-sensitive-paths">
+                                  屏蔽敏感路径
+                                </FieldLabel>
+                                <FieldDescription>
+                                  直接丢弃 /.git /.env /wp-login 等探测。
+                                </FieldDescription>
+                              </FieldContent>
+                              <Switch
+                                id="sec-sensitive-paths"
+                                checked={blockSensitivePaths}
+                                onCheckedChange={(c) =>
+                                  setBlockSensitivePaths(Boolean(c))
+                                }
+                              />
+                            </Field>
+                          </div>
+
+                          <div className="grid gap-3 sm:grid-cols-3">
+                            <Field>
+                              <FieldLabel htmlFor="sec-rps">
+                                请求限速 (RPS)
+                              </FieldLabel>
+                              <Input
+                                id="sec-rps"
+                                type="number"
+                                min={0}
+                                max={10000}
+                                value={rateLimitRPS}
+                                onChange={(e) => setRateLimitRPS(e.target.value)}
+                                placeholder="0 表示不限速"
+                              />
+                            </Field>
+                            <Field>
+                              <FieldLabel htmlFor="sec-burst">
+                                突发缓冲 (Burst)
+                              </FieldLabel>
+                              <Input
+                                id="sec-burst"
+                                type="number"
+                                min={0}
+                                max={50000}
+                                value={rateLimitBurst}
+                                onChange={(e) => setRateLimitBurst(e.target.value)}
+                                placeholder="例如 40 (RPS>0 生效)"
+                              />
+                            </Field>
+                            <Field>
+                              <FieldLabel htmlFor="sec-max-conns">
+                                单 IP 最大连接数
+                              </FieldLabel>
+                              <Input
+                                id="sec-max-conns"
+                                type="number"
+                                min={0}
+                                max={10000}
+                                value={maxConnsPerIP}
+                                onChange={(e) => setMaxConnsPerIP(e.target.value)}
+                                placeholder="0 表示不限制"
+                              />
+                            </Field>
+                          </div>
+
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <Field>
+                              <FieldLabel htmlFor="sec-blacklist">
+                                IP 黑名单（换行或逗号分隔 IP/CIDR）
+                              </FieldLabel>
+                              <Textarea
+                                id="sec-blacklist"
+                                rows={3}
+                                className="font-mono text-xs"
+                                value={ipBlacklistRaw}
+                                onChange={(e) => setIpBlacklistRaw(e.target.value)}
+                                placeholder={"198.51.100.12\n203.0.113.0/24"}
+                              />
+                            </Field>
+                            <Field>
+                              <FieldLabel htmlFor="sec-whitelist">
+                                IP 白名单（可选，配置后仅放行列表）
+                              </FieldLabel>
+                              <Textarea
+                                id="sec-whitelist"
+                                rows={3}
+                                className="font-mono text-xs"
+                                value={ipWhitelistRaw}
+                                onChange={(e) => setIpWhitelistRaw(e.target.value)}
+                                placeholder={"10.0.0.0/8\n192.0.2.10"}
+                              />
+                            </Field>
+                          </div>
+                        </CollapsibleContent>
+                      </Collapsible>
                     </>
                   )}
                 </>

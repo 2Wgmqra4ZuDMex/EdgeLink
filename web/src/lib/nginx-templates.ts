@@ -1,6 +1,7 @@
 import type {
   HTTPDecoyVars,
   HTTPProxyTransportVars,
+  HTTPSecurityPolicy,
   HTTPTransportRoute,
   Inbound,
   NginxProxyTransport,
@@ -179,11 +180,100 @@ function cleanSnippets(snippets: readonly string[] | undefined): string[] {
   return out;
 }
 
+function asNonNegativeInt(val: unknown): number {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return Math.max(0, Math.trunc(val));
+  }
+  if (typeof val === "string" && /^\d+$/.test(val.trim())) {
+    return Math.max(0, Number(val.trim()));
+  }
+  return 0;
+}
+
+function cleanIPStringList(list: readonly string[] | undefined): string[] {
+  if (!list || list.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    const trimmed = raw.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+export function cleanHTTPSecurityPolicy(
+  input: HTTPSecurityPolicy | null | undefined,
+): HTTPSecurityPolicy | undefined {
+  if (!input) {
+    return undefined;
+  }
+  const rateLimitRPS = asNonNegativeInt(input.rate_limit_rps);
+  const rateLimitBurst = asNonNegativeInt(input.rate_limit_burst);
+  const maxConnsPerIP = asNonNegativeInt(input.max_conns_per_ip);
+  const blockBadBots = Boolean(input.block_bad_bots);
+  const blockSensitivePaths = Boolean(input.block_sensitive_paths);
+  const ipBlacklist = cleanIPStringList(input.ip_blacklist);
+  const ipWhitelist = cleanIPStringList(input.ip_whitelist);
+  const accessLogEnabled = Boolean(input.access_log_enabled);
+
+  const out: HTTPSecurityPolicy = {};
+  if (rateLimitRPS > 0) {
+    out.rate_limit_rps = rateLimitRPS;
+  }
+  if (rateLimitBurst > 0) {
+    out.rate_limit_burst = rateLimitBurst;
+  }
+  if (maxConnsPerIP > 0) {
+    out.max_conns_per_ip = maxConnsPerIP;
+  }
+  if (blockBadBots) {
+    out.block_bad_bots = true;
+  }
+  if (blockSensitivePaths) {
+    out.block_sensitive_paths = true;
+  }
+  if (ipBlacklist.length > 0) {
+    out.ip_blacklist = ipBlacklist;
+  }
+  if (ipWhitelist.length > 0) {
+    out.ip_whitelist = ipWhitelist;
+  }
+  if (accessLogEnabled) {
+    out.access_log_enabled = true;
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function parseHTTPSecurityPolicy(
+  raw: unknown,
+): HTTPSecurityPolicy | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  return cleanHTTPSecurityPolicy({
+    rate_limit_rps: asNonNegativeInt(rec.rate_limit_rps),
+    rate_limit_burst: asNonNegativeInt(rec.rate_limit_burst),
+    max_conns_per_ip: asNonNegativeInt(rec.max_conns_per_ip),
+    block_bad_bots: Boolean(rec.block_bad_bots),
+    block_sensitive_paths: Boolean(rec.block_sensitive_paths),
+    ip_blacklist: asStringArray(rec.ip_blacklist),
+    ip_whitelist: asStringArray(rec.ip_whitelist),
+    access_log_enabled: Boolean(rec.access_log_enabled),
+  });
+}
+
 export function parseHTTPDecoyVars(
   rawJson: string | null | undefined,
 ): HTTPDecoyVars {
   const raw = parseTemplateVars(rawJson);
-  return {
+  const out: HTTPDecoyVars = {
     upstream_url: asString(raw.upstream_url),
     root_dir: asString(raw.root_dir),
     listen_addr: asString(raw.listen_addr),
@@ -193,6 +283,11 @@ export function parseHTTPDecoyVars(
     http2: raw.http2 !== false,
     include_snippets: asStringArray(raw.include_snippets),
   };
+  const security = parseHTTPSecurityPolicy(raw.security);
+  if (security) {
+    out.security = security;
+  }
+  return out;
 }
 
 export function buildHTTPDecoyVars(input: HTTPDecoyVars): HTTPDecoyVars {
@@ -220,6 +315,10 @@ export function buildHTTPDecoyVars(input: HTTPDecoyVars): HTTPDecoyVars {
   if (snippets.length > 0) {
     out.include_snippets = snippets;
   }
+  const security = cleanHTTPSecurityPolicy(input.security);
+  if (security) {
+    out.security = security;
+  }
   return out;
 }
 
@@ -242,7 +341,7 @@ export function parseHTTPProxyTransportVars(
       host_header: asString(rec.host_header),
     });
   }
-  return {
+  const out: HTTPProxyTransportVars = {
     routes,
     upstream_url: asString(raw.upstream_url),
     root_dir: asString(raw.root_dir),
@@ -253,6 +352,11 @@ export function parseHTTPProxyTransportVars(
     http2: raw.http2 !== false,
     include_snippets: asStringArray(raw.include_snippets),
   };
+  const security = parseHTTPSecurityPolicy(raw.security);
+  if (security) {
+    out.security = security;
+  }
+  return out;
 }
 
 export function buildHTTPProxyTransportVars(

@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIcon,
   AlertTriangleIcon,
+  BanIcon,
   EyeIcon,
+  FileTextIcon,
   GlobeIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
   RotateCwIcon,
+  ShieldAlertIcon,
   ShieldCheckIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -48,7 +52,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { NginxFormDialog } from "@/components/nginx/nginx-form-dialog";
 import { NginxPreviewDialog } from "@/components/nginx/nginx-preview-dialog";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
@@ -57,8 +61,14 @@ import {
   SyncStateBadge,
 } from "@/components/shared/status-badge";
 import { api } from "@/lib/api-client";
-import { safeJsonParse } from "@/lib/format";
+import { formatDateTime, safeJsonParse } from "@/lib/format";
+import { parseHTTPDecoyVars } from "@/lib/nginx-templates";
+import {
+  appendIPToSecurityBlacklist,
+  canonicalizeIPOrCIDR,
+} from "@/lib/phase3-helpers";
 import type {
+  AccessLogSummary,
   CertificateView,
   Inbound,
   Machine,
@@ -86,8 +96,43 @@ function formatTemplateBadge(cfg: NginxConfig): string {
   }
 }
 
+function formatSuspiciousReason(reason: string): {
+  label: string;
+  variant: "default" | "destructive" | "outline" | "secondary";
+} {
+  switch (reason) {
+    case "blocked_444":
+      return { label: "已丢弃 (444)", variant: "destructive" };
+    case "rate_limited_429":
+      return { label: "触发限速 (429)", variant: "destructive" };
+    case "scanner_ua":
+      return { label: "恶意扫描 UA", variant: "destructive" };
+    case "sensitive_path":
+      return { label: "敏感路径探测", variant: "destructive" };
+    case "forbidden_403":
+      return { label: "禁止访问 (403)", variant: "outline" };
+    case "unauthorized_401":
+      return { label: "未授权 (401)", variant: "outline" };
+    case "not_found_404":
+      return { label: "资源不存在 (404)", variant: "secondary" };
+    case "bad_request_400":
+      return { label: "异常请求 (400)", variant: "secondary" };
+    default:
+      return { label: reason || "可疑行为", variant: "outline" };
+  }
+}
+
+const LOG_WINDOW_ITEMS = [
+  { label: "最近 15 分钟", value: "15" },
+  { label: "最近 1 小时", value: "60" },
+  { label: "最近 6 小时", value: "360" },
+  { label: "最近 24 小时", value: "1440" },
+  { label: "最近 7 天", value: "10080" },
+];
+
 export function NginxPage() {
-  const [configs, setConfigs] = useState<NginxConfig[]>([]);
+  const [pageTab, setPageTab] = useState<"configs" | "analytics">("configs");
+  const [allConfigs, setAllConfigs] = useState<NginxConfig[]>([]);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [certificates, setCertificates] = useState<CertificateView[]>([]);
   const [inbounds, setInbounds] = useState<Inbound[]>([]);
@@ -108,32 +153,61 @@ export function NginxPage() {
   const [previewData, setPreviewData] = useState<NginxPreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
+  // Access log analytics state
+  const [analyticsMachineId, setAnalyticsMachineId] = useState("");
+  const [windowMinutes, setWindowMinutes] = useState("60");
+  const [targetBlacklistSiteId, setTargetBlacklistSiteId] = useState("");
+  const [logSummary, setLogSummary] = useState<AccessLogSummary | null>(null);
+  const [logLoading, setLogLoading] = useState(false);
+  const [logError, setLogError] = useState<string | null>(null);
+  const [blacklistingIP, setBlacklistingIP] = useState<string | null>(null);
+  const logRequestSeqRef = useRef(0);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
       const [machineList, configList, certList, inboundList] = await Promise.all([
         api.machines.list(),
-        api.nginxConfigs.list({
-          machine_id: machineFilter === "all" ? undefined : machineFilter,
-          kind: kindFilter === "all" ? undefined : kindFilter,
-        }),
+        api.nginxConfigs.list(),
         api.certificates.list(),
         api.inbounds.list(),
       ]);
       setMachines(machineList);
-      setConfigs(configList);
+      setAllConfigs(configList);
       setCertificates(certList);
       setInbounds(inboundList);
+      setAnalyticsMachineId((prev) => {
+        if (prev && machineList.some((m) => m.id === prev)) {
+          return prev;
+        }
+        const preferred =
+          machineList.find((m) => m.status === "online") ?? machineList[0];
+        return preferred?.id ?? "";
+      });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载 Nginx 配置失败");
     } finally {
       setLoading(false);
     }
-  }, [machineFilter, kindFilter]);
+  }, []);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const configs = useMemo(
+    () =>
+      allConfigs.filter((cfg) => {
+        if (machineFilter !== "all" && cfg.machine_id !== machineFilter) {
+          return false;
+        }
+        if (kindFilter !== "all" && cfg.kind !== kindFilter) {
+          return false;
+        }
+        return true;
+      }),
+    [allConfigs, machineFilter, kindFilter],
+  );
 
   const machineItems = useMemo(
     () => [
@@ -150,6 +224,10 @@ export function NginxPage() {
     () => new Map(machines.map((m) => [m.id, m])),
     [machines],
   );
+  const machineMapRef = useRef(machineMap);
+  useEffect(() => {
+    machineMapRef.current = machineMap;
+  }, [machineMap]);
 
   const certMap = useMemo(
     () => new Map(certificates.map((c) => [c.id, c])),
@@ -261,6 +339,170 @@ export function NginxPage() {
     }
   };
 
+  const analyticsMachineItems = useMemo(
+    () =>
+      machines.map((m) => ({
+        label: `${m.name} (${m.status === "online" ? "在线" : "离线"})`,
+        value: m.id,
+      })),
+    [machines],
+  );
+
+  const analyticsMachine = useMemo(
+    () => machineMap.get(analyticsMachineId) ?? null,
+    [machineMap, analyticsMachineId],
+  );
+
+  const eligibleBlacklistSites = useMemo(
+    () =>
+      allConfigs.filter(
+        (cfg) =>
+          cfg.machine_id === analyticsMachineId &&
+          cfg.enabled &&
+          cfg.kind === "http_site" &&
+          (cfg.template_id === "http_decoy" ||
+            cfg.template_id === "http_proxy_transport"),
+      ),
+    [allConfigs, analyticsMachineId],
+  );
+
+  useEffect(() => {
+    if (eligibleBlacklistSites.length === 0) {
+      setTargetBlacklistSiteId("");
+      return;
+    }
+    if (!eligibleBlacklistSites.some((cfg) => cfg.id === targetBlacklistSiteId)) {
+      setTargetBlacklistSiteId(eligibleBlacklistSites[0].id);
+    }
+  }, [eligibleBlacklistSites, targetBlacklistSiteId]);
+
+  const targetBlacklistSite = useMemo(
+    () =>
+      eligibleBlacklistSites.find((cfg) => cfg.id === targetBlacklistSiteId) ??
+      eligibleBlacklistSites[0] ??
+      null,
+    [eligibleBlacklistSites, targetBlacklistSiteId],
+  );
+
+  const targetBlacklistSet = useMemo(() => {
+    if (!targetBlacklistSite) {
+      return new Set<string>();
+    }
+    const parsed = parseHTTPDecoyVars(targetBlacklistSite.template_vars_json);
+    return new Set(
+      (parsed.security?.ip_blacklist ?? []).map(
+        (ip) => canonicalizeIPOrCIDR(ip) ?? ip.trim().toLowerCase(),
+      ),
+    );
+  }, [targetBlacklistSite]);
+
+  const blacklistSiteItems = useMemo(
+    () =>
+      eligibleBlacklistSites.map((cfg) => ({
+        label: `${cfg.name} (${cfg.domains[0] || formatTemplateBadge(cfg)})`,
+        value: cfg.id,
+      })),
+    [eligibleBlacklistSites],
+  );
+
+  const loadLogSummary = useCallback(async () => {
+    const reqSeq = ++logRequestSeqRef.current;
+    if (!analyticsMachineId) {
+      setLogSummary(null);
+      setLogError(null);
+      setLogLoading(false);
+      return;
+    }
+    const targetMachine = machineMapRef.current.get(analyticsMachineId);
+    if (targetMachine && targetMachine.status !== "online") {
+      setLogSummary(null);
+      setLogError("当前边缘服务器离线，无法远程读取 Nginx 访问日志");
+      setLogLoading(false);
+      return;
+    }
+    setLogLoading(true);
+    setLogError(null);
+    try {
+      const summary = await api.machines.nginxLogSummary(analyticsMachineId, {
+        window_minutes: Number(windowMinutes) || 60,
+        max_lines: 5000,
+      });
+      if (reqSeq !== logRequestSeqRef.current) {
+        return;
+      }
+      setLogSummary(summary);
+    } catch (err) {
+      if (reqSeq !== logRequestSeqRef.current) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : "获取 Nginx 访问日志摘要失败";
+      setLogSummary(null);
+      setLogError(msg);
+      toast.error(msg);
+    } finally {
+      if (reqSeq === logRequestSeqRef.current) {
+        setLogLoading(false);
+      }
+    }
+  }, [analyticsMachineId, windowMinutes]);
+
+  useEffect(() => {
+    if (pageTab === "analytics") {
+      void loadLogSummary();
+    } else {
+      logRequestSeqRef.current += 1;
+      setLogLoading(false);
+    }
+  }, [pageTab, loadLogSummary]);
+
+  useEffect(
+    () => () => {
+      logRequestSeqRef.current += 1;
+    },
+    [],
+  );
+
+  const handleBlacklistIP = async (clientIP: string) => {
+    const ip = clientIP.trim();
+    if (!ip) {
+      return;
+    }
+    if (!targetBlacklistSite) {
+      toast.error(
+        "当前边缘服务器暂无已启用的图形化 HTTP 站点（HTTPS 伪装站或代理反代），请先创建或启用后再拉黑 IP",
+      );
+      return;
+    }
+
+    const res = appendIPToSecurityBlacklist(
+      targetBlacklistSite.template_vars_json,
+      ip,
+    );
+    if (res.error) {
+      toast.error(res.error);
+      return;
+    }
+    if (!res.added) {
+      toast.info(`${ip} 已存在于「${targetBlacklistSite.name}」的 IP 黑名单中`);
+      return;
+    }
+
+    setBlacklistingIP(ip);
+    try {
+      await api.nginxConfigs.update(targetBlacklistSite.id, {
+        template_vars_json: res.template_vars_json,
+      });
+      toast.success(
+        `已将 ${ip} 加入「${targetBlacklistSite.name}」IP 黑名单并下发至边缘服务器`,
+      );
+      await loadData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "一键拉黑 IP 失败");
+    } finally {
+      setBlacklistingIP(null);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -272,24 +514,36 @@ export function NginxPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Select
-            items={machineItems}
-            value={machineFilter}
-            onValueChange={(v) => setMachineFilter(v ?? "all")}
-          >
-            <SelectTrigger className="w-48">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {machineItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          {pageTab === "configs" ? (
+            <Select
+              items={machineItems}
+              value={machineFilter}
+              onValueChange={(v) => {
+                const next = v ?? "all";
+                setMachineFilter(next);
+                if (next !== "all" && next !== analyticsMachineId) {
+                  logRequestSeqRef.current += 1;
+                  setAnalyticsMachineId(next);
+                  setLogLoading(false);
+                  setLogSummary(null);
+                  setLogError(null);
+                }
+              }}
+            >
+              <SelectTrigger className="w-48">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent alignItemWithTrigger={false}>
+                <SelectGroup>
+                  {machineItems.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          ) : null}
 
           <Button variant="outline" size="sm" onClick={() => void loadData()}>
             <RefreshCwIcon data-icon="inline-start" />
@@ -309,6 +563,21 @@ export function NginxPage() {
           </Button>
         </div>
       </div>
+
+      <Tabs
+        value={pageTab}
+        onValueChange={(v) => {
+          if (v === "configs" || v === "analytics") {
+            setPageTab(v);
+          }
+        }}
+      >
+        <TabsList>
+          <TabsTrigger value="configs">托管配置列表</TabsTrigger>
+          <TabsTrigger value="analytics">访问日志与安全分析</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="configs" className="flex flex-col gap-6 pt-4">
 
       {selectedMachine ? (
         <div className="flex flex-col gap-3">
@@ -578,6 +847,421 @@ export function NginxPage() {
           )}
         </CardContent>
       </Card>
+        </TabsContent>
+
+        <TabsContent value="analytics" className="flex flex-col gap-6 pt-4">
+          <Card>
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 py-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <Select
+                  items={analyticsMachineItems}
+                  value={analyticsMachineId}
+                  onValueChange={(v) => {
+                    const next = v ?? "";
+                    if (next !== analyticsMachineId) {
+                      logRequestSeqRef.current += 1;
+                      setLogLoading(false);
+                      setLogSummary(null);
+                      setLogError(null);
+                    }
+                    setAnalyticsMachineId(next);
+                  }}
+                >
+                  <SelectTrigger className="w-56">
+                    <SelectValue placeholder="选择边缘服务器" />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {analyticsMachineItems.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+
+                <Select
+                  items={LOG_WINDOW_ITEMS}
+                  value={windowMinutes}
+                  onValueChange={(v) => setWindowMinutes(v ?? "60")}
+                >
+                  <SelectTrigger className="w-40">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {LOG_WINDOW_ITEMS.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+
+                {eligibleBlacklistSites.length > 0 ? (
+                  <Select
+                    items={blacklistSiteItems}
+                    value={targetBlacklistSite?.id ?? ""}
+                    onValueChange={(v) => setTargetBlacklistSiteId(v ?? "")}
+                  >
+                    <SelectTrigger className="w-60">
+                      <SelectValue placeholder="选择拉黑写入站点" />
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectGroup>
+                        {blacklistSiteItems.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                ) : null}
+              </div>
+
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={logLoading || !analyticsMachineId}
+                onClick={() => void loadLogSummary()}
+              >
+                {logLoading ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <RefreshCwIcon data-icon="inline-start" />
+                )}
+                分析最新日志
+              </Button>
+            </CardContent>
+          </Card>
+
+          {analyticsMachine && eligibleBlacklistSites.length === 0 ? (
+            <Alert>
+              <ShieldAlertIcon />
+              <AlertTitle>提示：当前边缘服务器尚未启用图形化 HTTP 站点</AlertTitle>
+              <AlertDescription className="text-xs">
+                若要开启日志采集与「一键拉黑 IP」防护，请先在「托管配置列表」中创建或启用至少一个「HTTPS 伪装站」或「代理反代」站点，并在「安全防护与访问日志」中打开访问日志。
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {logError ? (
+            <Alert variant="destructive">
+              <AlertTriangleIcon />
+              <AlertTitle>读取访问日志失败</AlertTitle>
+              <AlertDescription className="text-xs break-all">
+                {logError}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {logLoading ? (
+            <div className="grid gap-4 md:grid-cols-4">
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-24 w-full" />
+            </div>
+          ) : !logSummary ? (
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <ActivityIcon />
+                </EmptyMedia>
+                <EmptyTitle>暂无日志分析数据</EmptyTitle>
+                <EmptyDescription>
+                  {machines.length === 0
+                    ? "请先添加并上线边缘服务器。"
+                    : "选择一台在线的边缘服务器并点击「分析最新日志」，中心服务器将安全读取最近访问日志并聚合统计。"}
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            <>
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <Card>
+                  <CardHeader className="pb-2">
+                    <CardDescription>窗口总请求数</CardDescription>
+                    <CardTitle className="text-2xl">
+                      {logSummary.total_requests.toLocaleString()}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="text-xs text-muted-foreground">
+                    统计窗口：最近 {logSummary.window_minutes} 分钟
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-2">
+                    <CardDescription>已拦截 / 异常请求</CardDescription>
+                    <CardTitle className="text-2xl text-destructive">
+                      {logSummary.blocked_count.toLocaleString()}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="text-xs text-muted-foreground">
+                    含 444 丢弃、429 限速、403 拒绝及扫描特征命中
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-2">
+                    <CardDescription>HTTP 状态码分布</CardDescription>
+                    <CardTitle className="text-base font-mono">
+                      2xx: {logSummary.status_counts["2xx"] ?? 0} · 4xx:{" "}
+                      {logSummary.status_counts["4xx"] ?? 0}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="font-mono text-xs text-muted-foreground">
+                    3xx: {logSummary.status_counts["3xx"] ?? 0} · 5xx:{" "}
+                    {logSummary.status_counts["5xx"] ?? 0} · 其他:{" "}
+                    {logSummary.status_counts["other"] ?? 0}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-2">
+                    <CardDescription>扫描日志文件</CardDescription>
+                    <CardTitle className="flex items-center gap-2 text-2xl">
+                      <FileTextIcon className="size-5 text-muted-foreground" />
+                      {logSummary.files_scanned.length}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="truncate font-mono text-xs text-muted-foreground">
+                    {logSummary.files_scanned.length > 0
+                      ? logSummary.files_scanned.join(", ")
+                      : "未发现 *.access.log"}
+                  </CardContent>
+                </Card>
+              </div>
+
+              <div className="grid gap-6 lg:grid-cols-2">
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Top 来源 IP</CardTitle>
+                    <CardDescription>
+                      按请求频次排序（最多 20 条）；支持直接拉黑写入当前目标 HTTP 站点黑名单。
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    {logSummary.top_ips.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">暂无来源 IP 记录。</p>
+                    ) : (
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>来源 IP</TableHead>
+                            <TableHead>请求数</TableHead>
+                            <TableHead>拦截数</TableHead>
+                            <TableHead className="text-right">操作</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {logSummary.top_ips.map((entry) => {
+                            const alreadyBlocked = targetBlacklistSet.has(
+                              canonicalizeIPOrCIDR(entry.value) ??
+                                entry.value.trim().toLowerCase(),
+                            );
+                            return (
+                              <TableRow key={entry.value}>
+                                <TableCell className="font-mono text-xs">
+                                  {entry.value}
+                                </TableCell>
+                                <TableCell>{entry.count}</TableCell>
+                                <TableCell>
+                                  {entry.blocked_count ? (
+                                    <Badge variant="destructive">
+                                      {entry.blocked_count}
+                                    </Badge>
+                                  ) : (
+                                    <span className="text-xs text-muted-foreground">0</span>
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  {alreadyBlocked ? (
+                                    <Badge variant="secondary">已在黑名单</Badge>
+                                  ) : (
+                                    <Button
+                                      variant="outline"
+                                      size="xs"
+                                      disabled={blacklistingIP === entry.value}
+                                      onClick={() => void handleBlacklistIP(entry.value)}
+                                    >
+                                      {blacklistingIP === entry.value ? (
+                                        <Spinner data-icon="inline-start" />
+                                      ) : (
+                                        <BanIcon data-icon="inline-start" />
+                                      )}
+                                      一键拉黑 IP
+                                    </Button>
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+                        </TableBody>
+                      </Table>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <div className="flex flex-col gap-6">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Top 访问路径</CardTitle>
+                    </CardHeader>
+                    <CardContent>
+                      {logSummary.top_paths.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">暂无路径记录。</p>
+                      ) : (
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>请求路径</TableHead>
+                              <TableHead className="text-right">次数</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {logSummary.top_paths.slice(0, 10).map((entry) => (
+                              <TableRow key={entry.value}>
+                                <TableCell className="max-w-xs truncate font-mono text-xs">
+                                  {entry.value}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  {entry.count}
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Top User-Agent</CardTitle>
+                    </CardHeader>
+                    <CardContent>
+                      {logSummary.top_user_agents.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          暂无 User-Agent 记录。
+                        </p>
+                      ) : (
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>User-Agent</TableHead>
+                              <TableHead className="text-right">次数</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {logSummary.top_user_agents.slice(0, 10).map((entry) => (
+                              <TableRow key={entry.value}>
+                                <TableCell className="max-w-xs truncate font-mono text-xs">
+                                  {entry.value || "—"}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  {entry.count}
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      )}
+                    </CardContent>
+                  </Card>
+                </div>
+              </div>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle>近期可疑请求明细</CardTitle>
+                  <CardDescription>
+                    展示最近被拦截、触发限速、命中敏感路径或扫描器特征的请求（最多 100 条）。
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  {logSummary.recent_suspicious.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      统计窗口内未检测到可疑请求。
+                    </p>
+                  ) : (
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>时间</TableHead>
+                          <TableHead>来源 IP</TableHead>
+                          <TableHead>请求</TableHead>
+                          <TableHead>状态 / 原因</TableHead>
+                          <TableHead>User-Agent</TableHead>
+                          <TableHead className="text-right">操作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {logSummary.recent_suspicious.map((item, idx) => {
+                          const reasonMeta = formatSuspiciousReason(item.reason);
+                          const alreadyBlocked = targetBlacklistSet.has(
+                            canonicalizeIPOrCIDR(item.client_ip) ??
+                              item.client_ip.trim().toLowerCase(),
+                          );
+                          return (
+                            <TableRow key={`${item.timestamp}-${item.client_ip}-${idx}`}>
+                              <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                                {formatDateTime(item.timestamp)}
+                              </TableCell>
+                              <TableCell className="font-mono text-xs">
+                                {item.client_ip}
+                              </TableCell>
+                              <TableCell className="max-w-xs truncate font-mono text-xs">
+                                {item.method} {item.path}
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex items-center gap-1.5">
+                                  <Badge variant="outline">{item.status}</Badge>
+                                  <Badge variant={reasonMeta.variant}>
+                                    {reasonMeta.label}
+                                  </Badge>
+                                </div>
+                              </TableCell>
+                              <TableCell className="max-w-xs truncate font-mono text-xs text-muted-foreground">
+                                {item.user_agent || "—"}
+                              </TableCell>
+                              <TableCell className="text-right">
+                                {alreadyBlocked ? (
+                                  <Badge variant="secondary">已在黑名单</Badge>
+                                ) : (
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    disabled={blacklistingIP === item.client_ip}
+                                    onClick={() =>
+                                      void handleBlacklistIP(item.client_ip)
+                                    }
+                                  >
+                                    {blacklistingIP === item.client_ip ? (
+                                      <Spinner data-icon="inline-start" />
+                                    ) : (
+                                      <BanIcon data-icon="inline-start" />
+                                    )}
+                                    一键拉黑 IP
+                                  </Button>
+                                )}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  )}
+                </CardContent>
+              </Card>
+            </>
+          )}
+        </TabsContent>
+      </Tabs>
 
       <NginxFormDialog
         open={formOpen}

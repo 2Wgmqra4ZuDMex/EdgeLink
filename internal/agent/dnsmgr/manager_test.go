@@ -46,6 +46,9 @@ func newTestManager(t *testing.T) (*UnboundHostManager, string, string) {
 		ManagedConfPath: managedConf,
 	})
 	mgr.goos = "linux"
+	mgr.stat = func(string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	}
 	mgr.readinessTimeout = 80 * time.Millisecond
 	mgr.readinessInterval = 10 * time.Millisecond
 	return mgr, mainConf, managedConf
@@ -531,4 +534,214 @@ func TestProbeLocalDNS_TCPFallbackWhenUDPSilentlyDrops(t *testing.T) {
 	if err := probeLocalDNS(ctx, tcpLn.Addr().String()); err != nil {
 		t.Fatalf("probeLocalDNS TCP fallback failed under 400ms budget when UDP dropped packets: %v", err)
 	}
+}
+
+func TestInstallUnboundPackage_IncludesDNSRootDataOnApt(t *testing.T) {
+	dir := t.TempDir()
+	dummyFile := filepath.Join(dir, "dummy-file")
+	if err := os.WriteFile(dummyFile, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fileInfo, err := os.Stat(dummyFile)
+	if err != nil {
+		t.Fatalf("Stat(dummyFile): %v", err)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("Stat(dir): %v", err)
+	}
+
+	containsArgSet := func(args, want []string) bool {
+		if len(args) != len(want) {
+			return false
+		}
+		for i := range args {
+			if args[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	hasNonInteractiveEnv := func(env []string) bool {
+		for _, e := range env {
+			if e == "DEBIAN_FRONTEND=noninteractive" {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("root.key missing and helper exists runs root_trust_anchor_update", func(t *testing.T) {
+		mgr, _, _ := newTestManager(t)
+		var calls []cmdCall
+		mgr.lookPath = func(file string) (string, error) {
+			if file == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("not found")
+		}
+		mgr.stat = func(path string) (os.FileInfo, error) {
+			switch path {
+			case "/var/lib/unbound/root.key":
+				return nil, os.ErrNotExist
+			case "/usr/libexec/unbound-helper":
+				return fileInfo, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		}
+		mgr.runCmd = func(_ context.Context, env []string, bin string, args ...string) (string, error) {
+			calls = append(calls, cmdCall{env: env, bin: bin, args: append([]string(nil), args...)})
+			return "", nil
+		}
+
+		if err := mgr.installUnboundPackage(context.Background()); err != nil {
+			t.Fatalf("installUnboundPackage failed: %v", err)
+		}
+
+		wantInstallArgs := []string{"install", "-y", "--no-install-recommends", "unbound", "dns-root-data"}
+		sawInstall := false
+		sawHelper := false
+		for _, c := range calls {
+			if c.bin == "/usr/bin/apt-get" && len(c.args) > 0 && c.args[0] == "install" {
+				if !hasNonInteractiveEnv(c.env) {
+					t.Fatalf("apt-get install missing DEBIAN_FRONTEND=noninteractive: env=%v", c.env)
+				}
+				if !containsArgSet(c.args, wantInstallArgs) {
+					t.Fatalf("apt-get install args = %v, want %v", c.args, wantInstallArgs)
+				}
+				sawInstall = true
+			}
+			if c.bin == "/usr/libexec/unbound-helper" && containsArgSet(c.args, []string{"root_trust_anchor_update"}) {
+				sawHelper = true
+			}
+		}
+		if !sawInstall {
+			t.Fatalf("expected apt-get install call, got %+v", calls)
+		}
+		if !sawHelper {
+			t.Fatalf("expected /usr/libexec/unbound-helper root_trust_anchor_update call, got %+v", calls)
+		}
+	})
+
+	t.Run("root.key already exists skips unbound-helper", func(t *testing.T) {
+		mgr, _, _ := newTestManager(t)
+		var calls []cmdCall
+		mgr.lookPath = func(file string) (string, error) {
+			if file == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("not found")
+		}
+		mgr.stat = func(path string) (os.FileInfo, error) {
+			switch path {
+			case "/var/lib/unbound/root.key", "/usr/libexec/unbound-helper":
+				return fileInfo, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		}
+		mgr.runCmd = func(_ context.Context, env []string, bin string, args ...string) (string, error) {
+			calls = append(calls, cmdCall{env: env, bin: bin, args: append([]string(nil), args...)})
+			return "", nil
+		}
+
+		if err := mgr.installUnboundPackage(context.Background()); err != nil {
+			t.Fatalf("installUnboundPackage failed: %v", err)
+		}
+		for _, c := range calls {
+			if c.bin == "/usr/libexec/unbound-helper" {
+				t.Fatalf("unexpected unbound-helper invocation when root.key exists: %+v", calls)
+			}
+		}
+	})
+
+	t.Run("unbound-helper missing skips non-fatally", func(t *testing.T) {
+		mgr, _, _ := newTestManager(t)
+		var calls []cmdCall
+		mgr.lookPath = func(file string) (string, error) {
+			if file == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("not found")
+		}
+		mgr.stat = func(string) (os.FileInfo, error) {
+			return nil, os.ErrNotExist
+		}
+		mgr.runCmd = func(_ context.Context, env []string, bin string, args ...string) (string, error) {
+			calls = append(calls, cmdCall{env: env, bin: bin, args: append([]string(nil), args...)})
+			return "", nil
+		}
+
+		if err := mgr.installUnboundPackage(context.Background()); err != nil {
+			t.Fatalf("expected non-fatal nil error when helper missing, got %v", err)
+		}
+		for _, c := range calls {
+			if c.bin == "/usr/libexec/unbound-helper" {
+				t.Fatalf("unexpected unbound-helper invocation when helper missing: %+v", calls)
+			}
+		}
+	})
+
+	t.Run("unbound-helper is directory skips non-fatally", func(t *testing.T) {
+		mgr, _, _ := newTestManager(t)
+		var calls []cmdCall
+		mgr.lookPath = func(file string) (string, error) {
+			if file == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("not found")
+		}
+		mgr.stat = func(path string) (os.FileInfo, error) {
+			if path == "/usr/libexec/unbound-helper" {
+				return dirInfo, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		mgr.runCmd = func(_ context.Context, env []string, bin string, args ...string) (string, error) {
+			calls = append(calls, cmdCall{env: env, bin: bin, args: append([]string(nil), args...)})
+			return "", nil
+		}
+
+		if err := mgr.installUnboundPackage(context.Background()); err != nil {
+			t.Fatalf("expected non-fatal nil error when helper is dir, got %v", err)
+		}
+		for _, c := range calls {
+			if c.bin == "/usr/libexec/unbound-helper" {
+				t.Fatalf("unexpected unbound-helper invocation when helper is directory: %+v", calls)
+			}
+		}
+	})
+
+	t.Run("unbound-helper error is non-fatal", func(t *testing.T) {
+		mgr, _, _ := newTestManager(t)
+		sawHelper := false
+		mgr.lookPath = func(file string) (string, error) {
+			if file == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("not found")
+		}
+		mgr.stat = func(path string) (os.FileInfo, error) {
+			if path == "/usr/libexec/unbound-helper" {
+				return fileInfo, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		mgr.runCmd = func(_ context.Context, _ []string, bin string, _ ...string) (string, error) {
+			if bin == "/usr/libexec/unbound-helper" {
+				sawHelper = true
+				return "helper error", errors.New("exit status 1")
+			}
+			return "", nil
+		}
+
+		if err := mgr.installUnboundPackage(context.Background()); err != nil {
+			t.Fatalf("expected non-fatal nil error when helper fails, got %v", err)
+		}
+		if !sawHelper {
+			t.Fatal("expected unbound-helper to be invoked")
+		}
+	})
 }

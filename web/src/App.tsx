@@ -40,6 +40,9 @@ const UsersPage = lazy(() =>
 const TrafficLogsPage = lazy(() =>
   import("@/pages/traffic-logs-page").then((m) => ({ default: m.TrafficLogsPage })),
 );
+const AlertsPage = lazy(() =>
+  import("@/pages/alerts-page").then((m) => ({ default: m.AlertsPage })),
+);
 
 function PageFallback() {
   return (
@@ -99,6 +102,7 @@ export function App() {
           <Route path="/users" element={<UsersPage />} />
           <Route path="/groups" element={<GroupsPage />} />
           <Route path="/traffic" element={<TrafficLogsPage />} />
+          <Route path="/alerts" element={<AlertsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

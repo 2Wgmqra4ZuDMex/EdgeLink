@@ -263,3 +263,68 @@ test("deriveInboundNginxDefaults, parseDomainList, and parsePortList normalize i
     invalidTokens: ["0", "65536", "foo", "-1"],
   });
 });
+
+test("buildHTTPDecoyVars and buildHTTPProxyTransportVars omit inactive security and round-trip active security", () => {
+  const inactive = buildHTTPDecoyVars({
+    redirect_http: false,
+    proxy_protocol: false,
+    enable_ipv6: false,
+    security: {
+      rate_limit_rps: 0,
+      rate_limit_burst: 0,
+      max_conns_per_ip: 0,
+      block_bad_bots: false,
+      block_sensitive_paths: false,
+      ip_blacklist: [],
+      ip_whitelist: [],
+      access_log_enabled: false,
+    },
+  });
+  assert.equal("security" in inactive, false);
+  assert.equal("security" in parseHTTPDecoyVars(JSON.stringify(inactive)), false);
+
+  const activeDecoy = buildHTTPDecoyVars({
+    upstream_url: "https://example.org",
+    redirect_http: true,
+    security: {
+      rate_limit_rps: 20,
+      rate_limit_burst: 40,
+      max_conns_per_ip: 10,
+      block_bad_bots: true,
+      block_sensitive_paths: true,
+      ip_blacklist: [" 198.51.100.2 ", "198.51.100.2", "203.0.113.0/24"],
+      ip_whitelist: [" 10.0.0.0/8 "],
+      access_log_enabled: true,
+    },
+  });
+  assert.deepEqual(activeDecoy.security, {
+    rate_limit_rps: 20,
+    rate_limit_burst: 40,
+    max_conns_per_ip: 10,
+    block_bad_bots: true,
+    block_sensitive_paths: true,
+    ip_blacklist: ["198.51.100.2", "203.0.113.0/24"],
+    ip_whitelist: ["10.0.0.0/8"],
+    access_log_enabled: true,
+  });
+
+  const parsedDecoy = parseHTTPDecoyVars(JSON.stringify(activeDecoy));
+  assert.deepEqual(parsedDecoy.security, activeDecoy.security);
+
+  const activeProxy = buildHTTPProxyTransportVars({
+    routes: [{ inbound_id: "inb-1" }],
+    security: {
+      access_log_enabled: true,
+      ip_blacklist: ["192.0.2.5"],
+    },
+  });
+  assert.deepEqual(activeProxy.security, {
+    ip_blacklist: ["192.0.2.5"],
+    access_log_enabled: true,
+  });
+  const parsedProxy = parseHTTPProxyTransportVars(JSON.stringify(activeProxy));
+  assert.deepEqual(parsedProxy.security, {
+    ip_blacklist: ["192.0.2.5"],
+    access_log_enabled: true,
+  });
+});

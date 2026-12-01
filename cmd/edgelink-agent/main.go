@@ -28,6 +28,7 @@ import (
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/agent/ops"
 	"edgelink/internal/agent/tunnel"
+	"edgelink/internal/agent/updater"
 	"edgelink/internal/pkg/protocol"
 )
 
@@ -58,11 +59,13 @@ func main() {
 		unboundManagedConfFlag string
 		unboundAutoInstallFlag bool
 		allowOpsSSHFlag        bool
+		allowSelfUpdateFlag    bool
 	)
 
 	defaultAutoInstall := parseBoolEnvDefault("NGINX_AUTO_INSTALL", true)
 	defaultUnboundAutoInstall := parseBoolEnvDefault("UNBOUND_AUTO_INSTALL", true)
 	defaultAllowOpsSSH := parseBoolEnvDefault("ALLOW_OPS_SSH", false)
+	defaultAllowSelfUpdate := parseBoolEnvDefault("ALLOW_SELF_UPDATE", true)
 
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.StringVar(&serverURLFlag, "server-url", "", "Center server WebSocket or HTTP(S) URL (env: SERVER_URL, EDGELINK_SERVER)")
@@ -82,6 +85,7 @@ func main() {
 	flag.StringVar(&unboundManagedConfFlag, "unbound-managed-conf", "", "Path to EdgeLink-managed Unbound config file (env: UNBOUND_MANAGED_CONF, default: /etc/unbound/unbound.conf.d/zz-edgelink.conf)")
 	flag.BoolVar(&unboundAutoInstallFlag, "unbound-auto-install", defaultUnboundAutoInstall, "Automatically install unbound on Linux when unbound_local DNS mode is pushed (env: UNBOUND_AUTO_INSTALL)")
 	flag.BoolVar(&allowOpsSSHFlag, "allow-ops-ssh", defaultAllowOpsSSH, "Allow Center-initiated Web PTY and 127.0.0.1:22 reverse SSH ops sessions (env: ALLOW_OPS_SSH)")
+	flag.BoolVar(&allowSelfUpdateFlag, "allow-self-update", defaultAllowSelfUpdate, "Allow Center-initiated fail-closed agent self-update (env: ALLOW_SELF_UPDATE)")
 	flag.Parse()
 
 	if showVersion {
@@ -154,6 +158,24 @@ func main() {
 
 	tunnelMgr := tunnel.NewWSSYamuxManager(tunnel.Config{})
 
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	var agUpdater updater.Updater
+	if allowSelfUpdateFlag {
+		agUpdater, err = updater.NewHostUpdater(updater.HostConfig{
+			ServerURL: serverURL,
+			OnRestart: func() {
+				log.Printf("edgelink-agent: self-update applied, shutting down for restart")
+				stopSignals()
+			},
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "edgelink-agent: init updater: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	agClient, err := client.NewClient(client.Config{
 		ServerURL:         serverURL,
 		MachineToken:      machineToken,
@@ -167,6 +189,7 @@ func main() {
 		DNS:               dnsMgr,
 		Tunnel:            tunnelMgr,
 		Ops:               opsExec,
+		Updater:           agUpdater,
 	}, driver)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "edgelink-agent: init client: %v\n", err)
@@ -178,9 +201,6 @@ func main() {
 		}
 		return nil
 	})
-
-	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stopSignals()
 
 	log.Printf("edgelink-agent starting (server=%s state=%s singbox=%s)", serverURL, stateFile, singboxBin)
 	if err := agClient.Run(ctx); err != nil {

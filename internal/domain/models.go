@@ -13,6 +13,7 @@ var (
 	ErrForbidden          = errors.New("domain: forbidden")
 	ErrInvalidInput       = errors.New("domain: invalid input")
 	ErrAlreadyInitialized = errors.New("domain: already initialized")
+	ErrMachineOffline     = errors.New("domain: machine is offline")
 )
 
 type NetworkMode string
@@ -101,13 +102,37 @@ func (m TLSMode) Valid() bool {
 type OutboundType string
 
 const (
-	OutboundTypeDirect    OutboundType = "direct"
-	OutboundTypeBlock     OutboundType = "block"
-	OutboundTypeSocks     OutboundType = "socks"
-	OutboundTypeVLESS     OutboundType = "vless"
-	OutboundTypeWireGuard OutboundType = "wireguard"
-	OutboundTypeSelector  OutboundType = "selector"
+	OutboundTypeDirect      OutboundType = "direct"
+	OutboundTypeBlock       OutboundType = "block"
+	OutboundTypeSocks       OutboundType = "socks"
+	OutboundTypeHTTP        OutboundType = "http"
+	OutboundTypeVLESS       OutboundType = "vless"
+	OutboundTypeTrojan      OutboundType = "trojan"
+	OutboundTypeHysteria2   OutboundType = "hysteria2"
+	OutboundTypeShadowsocks OutboundType = "shadowsocks"
+	OutboundTypeWireGuard   OutboundType = "wireguard"
+	OutboundTypeSelector    OutboundType = "selector"
+	OutboundTypeURLTest     OutboundType = "urltest"
 )
+
+func (t OutboundType) Valid() bool {
+	switch t {
+	case OutboundTypeDirect,
+		OutboundTypeBlock,
+		OutboundTypeSocks,
+		OutboundTypeHTTP,
+		OutboundTypeVLESS,
+		OutboundTypeTrojan,
+		OutboundTypeHysteria2,
+		OutboundTypeShadowsocks,
+		OutboundTypeWireGuard,
+		OutboundTypeSelector,
+		OutboundTypeURLTest:
+		return true
+	default:
+		return false
+	}
+}
 
 type TunnelTransport string
 
@@ -162,10 +187,47 @@ const (
 	EventUserUpdated        EventType = "user.updated"
 	EventUserBanned         EventType = "user.banned"
 	EventTrafficExceeded    EventType = "traffic.exceeded"
+	EventTrafficAnomaly     EventType = "traffic.anomaly"
 	EventNodeOffline        EventType = "node.offline"
+	EventNodeOnline         EventType = "node.online"
 	EventCertRenewed        EventType = "cert.renewed"
+	EventCertRenewFailed    EventType = "cert.renew_failed"
+	EventAgentUpgraded      EventType = "agent.upgraded"
 	EventEntitlementApplied EventType = "entitlement.applied"
 )
+
+// Valid reports whether e is a supported EventType.
+func (e EventType) Valid() bool {
+	switch e {
+	case EventUserCreated,
+		EventUserUpdated,
+		EventUserBanned,
+		EventTrafficExceeded,
+		EventTrafficAnomaly,
+		EventNodeOffline,
+		EventNodeOnline,
+		EventCertRenewed,
+		EventCertRenewFailed,
+		EventAgentUpgraded,
+		EventEntitlementApplied:
+		return true
+	default:
+		return false
+	}
+}
+
+type AlertChannelType string
+
+const (
+	AlertChannelTelegram AlertChannelType = "telegram"
+	AlertChannelWebhook  AlertChannelType = "webhook"
+	AlertChannelSMTP     AlertChannelType = "smtp"
+)
+
+// Valid reports whether t is a supported AlertChannelType.
+func (t AlertChannelType) Valid() bool {
+	return t == AlertChannelTelegram || t == AlertChannelWebhook || t == AlertChannelSMTP
+}
 
 // AdminConfig stores the singleton center node bootstrap and operator 2FA state.
 type AdminConfig struct {
@@ -560,4 +622,42 @@ type Event struct {
 	Type      EventType      `json:"type"`
 	Timestamp time.Time      `json:"timestamp"`
 	Payload   map[string]any `json:"payload,omitempty"`
+}
+
+// AlertChannel stores an encrypted notification destination for alerting.
+type AlertChannel struct {
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	Type      AlertChannelType `json:"type"`
+	ConfigEnc string           `json:"-"`
+	Enabled   bool             `json:"enabled"`
+	CreatedAt time.Time        `json:"created_at"`
+	UpdatedAt time.Time        `json:"updated_at"`
+}
+
+// AlertRule defines matching criteria, cooldown deduplication, and target channels for alerts.
+type AlertRule struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	EventType     EventType `json:"event_type"`
+	ThresholdJSON string    `json:"threshold_json"`
+	ChannelIDs    []string  `json:"channel_ids"`
+	Enabled       bool      `json:"enabled"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// AlertEvent records an alert evaluation and delivery audit entry.
+type AlertEvent struct {
+	ID             string    `json:"id"`
+	RuleID         *string   `json:"rule_id,omitempty"`
+	EventType      EventType `json:"event_type"`
+	Severity       string    `json:"severity"`
+	MachineID      *string   `json:"machine_id,omitempty"`
+	CertificateID  *string   `json:"certificate_id,omitempty"`
+	Title          string    `json:"title"`
+	Message        string    `json:"message"`
+	DeliveryStatus string    `json:"delivery_status"`
+	DeliveryError  string    `json:"delivery_error"`
+	CreatedAt      time.Time `json:"created_at"`
 }

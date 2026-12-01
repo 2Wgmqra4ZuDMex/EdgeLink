@@ -249,6 +249,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			name:    "machine_dns_settings_and_ops_audit",
 			apply:   applyMigrationV4DNSAndOpsAudit,
 		},
+		{
+			version: 5,
+			name:    "alerts_and_monitoring",
+			apply:   applyMigrationV5Alerts,
+		},
 	}
 
 	for _, m := range migrations {
@@ -385,6 +390,48 @@ func applyMigrationV4DNSAndOpsAudit(ctx context.Context, tx *sql.Tx) error {
 		CREATE INDEX IF NOT EXISTS idx_ops_audit_machine_time ON ops_audit_logs(machine_id, opened_at DESC);
 	`); err != nil {
 		return fmt.Errorf("sqlite: create ops_audit_logs: %w", err)
+	}
+	return nil
+}
+
+func applyMigrationV5Alerts(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS alert_channels (
+			id         TEXT PRIMARY KEY,
+			name       TEXT NOT NULL,
+			type       TEXT NOT NULL,
+			config_enc TEXT NOT NULL DEFAULT '',
+			enabled    INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS alert_rules (
+			id               TEXT PRIMARY KEY,
+			name             TEXT NOT NULL,
+			event_type       TEXT NOT NULL,
+			threshold_json   TEXT NOT NULL DEFAULT '{}',
+			channel_ids_json TEXT NOT NULL DEFAULT '[]',
+			enabled          INTEGER NOT NULL DEFAULT 1,
+			created_at       INTEGER NOT NULL,
+			updated_at       INTEGER NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_alert_rules_event_enabled ON alert_rules(event_type, enabled);
+		CREATE TABLE IF NOT EXISTS alert_events (
+			id              TEXT PRIMARY KEY,
+			rule_id         TEXT NULL REFERENCES alert_rules(id) ON DELETE SET NULL,
+			event_type      TEXT NOT NULL,
+			severity        TEXT NOT NULL DEFAULT 'warning',
+			machine_id      TEXT NULL,
+			certificate_id  TEXT NULL,
+			title           TEXT NOT NULL DEFAULT '',
+			message         TEXT NOT NULL DEFAULT '',
+			delivery_status TEXT NOT NULL DEFAULT 'pending',
+			delivery_error  TEXT NOT NULL DEFAULT '',
+			created_at      INTEGER NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_alert_events_created_at ON alert_events(created_at DESC);
+	`); err != nil {
+		return fmt.Errorf("sqlite: create alerts tables: %w", err)
 	}
 	return nil
 }

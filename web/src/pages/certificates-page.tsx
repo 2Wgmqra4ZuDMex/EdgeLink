@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  CopyIcon,
   InfoIcon,
   KeyRoundIcon,
   PencilIcon,
@@ -39,16 +40,30 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { CertificateFormDialog } from "@/components/certificates/certificate-form-dialog";
 import { CredentialFormDialog } from "@/components/certificates/credential-form-dialog";
 import { DeploymentDialog } from "@/components/certificates/deployment-dialog";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { api } from "@/lib/api-client";
 import { formatDateTime } from "@/lib/format";
+import {
+  BUILTIN_DEPLOY_PROVIDERS_FALLBACK,
+  formatDeployStatus,
+  getCredentialProviderLabel,
+  getDeployerLabel,
+  isDNS01CredentialProvider,
+  summarizeDeploymentTarget,
+} from "@/lib/phase3-helpers";
 import type {
   AccessCredentialView,
   CertDeployment,
   CertificateView,
+  DeployProviderInfo,
   Machine,
 } from "@/types/api";
 
@@ -69,6 +84,9 @@ export function CertificatesPage() {
   const [certs, setCerts] = useState<CertificateView[]>([]);
   const [creds, setCreds] = useState<AccessCredentialView[]>([]);
   const [deployments, setDeployments] = useState<CertDeployment[]>([]);
+  const [deployProviders, setDeployProviders] = useState<DeployProviderInfo[]>(
+    BUILTIN_DEPLOY_PROVIDERS_FALLBACK,
+  );
   const [machines, setMachines] = useState<Machine[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -85,6 +103,7 @@ export function CertificatesPage() {
 
   const [deployOpen, setDeployOpen] = useState(false);
   const [defaultDeployCertId, setDefaultDeployCertId] = useState<string | undefined>(undefined);
+  const [sourceDeployment, setSourceDeployment] = useState<CertDeployment | null>(null);
   const [triggeringDepId, setTriggeringDepId] = useState<string | null>(null);
   const [deletingDep, setDeletingDep] = useState<CertDeployment | null>(null);
   const [deleteDepPending, setDeleteDepPending] = useState(false);
@@ -92,16 +111,22 @@ export function CertificatesPage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [certList, credList, depList, machList] = await Promise.all([
+      const [certList, credList, depList, machList, providerList] = await Promise.all([
         api.certificates.list(),
         api.credentials.list(),
         api.certDeployments.list(),
         api.machines.list(),
+        api.certDeployments
+          .providers()
+          .catch(() => BUILTIN_DEPLOY_PROVIDERS_FALLBACK),
       ]);
       setCerts(certList);
       setCreds(credList);
       setDeployments(depList);
       setMachines(machList);
+      setDeployProviders(
+        providerList.length > 0 ? providerList : BUILTIN_DEPLOY_PROVIDERS_FALLBACK,
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载证书数据失败");
     } finally {
@@ -116,6 +141,10 @@ export function CertificatesPage() {
   const certMap = useMemo(() => new Map(certs.map((c) => [c.id, c])), [certs]);
   const credMap = useMemo(() => new Map(creds.map((c) => [c.id, c])), [creds]);
   const machineMap = useMemo(() => new Map(machines.map((m) => [m.id, m.name])), [machines]);
+  const dnsCredentials = useMemo(
+    () => creds.filter((c) => isDNS01CredentialProvider(c.provider_type)),
+    [creds],
+  );
 
   const handleIssueOrRenew = async (c: CertificateView) => {
     setIssuingCertId(c.id);
@@ -155,11 +184,11 @@ export function CertificatesPage() {
     setDeleteCredPending(true);
     try {
       await api.credentials.delete(deletingCred.id);
-      toast.success(`DNS 凭证 ${deletingCred.name} 已删除`);
+      toast.success(`凭证 ${deletingCred.name} 已删除`);
       setDeletingCred(null);
       await loadAll();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除 DNS 凭证失败");
+      toast.error(err instanceof Error ? err.message : "删除凭证失败");
     } finally {
       setDeleteCredPending(false);
     }
@@ -215,14 +244,14 @@ export function CertificatesPage() {
         <InfoIcon />
         <AlertTitle>按需最小化自动下发已启用</AlertTitle>
         <AlertDescription>
-          DNS API Token 仅在中心节点加密保存，永不下发至边缘机；在「协议与线路」选中任意证书后，对应边缘服务器将自动收到证书与私钥并在续签后热重载。
+          API Token 与部署密钥仅在中心节点加密保存，永不下发至无关边缘服务器；在「协议与线路」选中任意证书后，对应边缘服务器将自动收到证书与私钥并在续签后热重载。
         </AlertDescription>
       </Alert>
 
       <Tabs defaultValue="certs">
         <TabsList>
           <TabsTrigger value="certs">SSL 证书 ({certs.length})</TabsTrigger>
-          <TabsTrigger value="creds">DNS 凭证 ({creds.length})</TabsTrigger>
+          <TabsTrigger value="creds">访问与分发凭证 ({creds.length})</TabsTrigger>
           <TabsTrigger value="deploys">外部分发目标 ({deployments.length})</TabsTrigger>
         </TabsList>
 
@@ -351,6 +380,7 @@ export function CertificatesPage() {
                                 variant="outline"
                                 size="xs"
                                 onClick={() => {
+                                  setSourceDeployment(null);
                                   setDefaultDeployCertId(c.id);
                                   setDeployOpen(true);
                                 }}
@@ -393,8 +423,10 @@ export function CertificatesPage() {
           <Card>
             <CardHeader className="flex flex-row items-center justify-between gap-4">
               <div className="flex flex-col gap-1">
-                <CardTitle>DNS-01 与外部服务商凭证</CardTitle>
-                <CardDescription>支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod 与 HTTP Webhook</CardDescription>
+                <CardTitle>访问与分发凭证</CardTitle>
+                <CardDescription>
+                  支持 Cloudflare、阿里云、腾讯云、HTTP Webhook 与通用 SSH 主机
+                </CardDescription>
               </div>
               <Button
                 size="sm"
@@ -414,8 +446,10 @@ export function CertificatesPage() {
                     <EmptyMedia variant="icon">
                       <KeyRoundIcon />
                     </EmptyMedia>
-                    <EmptyTitle>暂无 DNS 凭证</EmptyTitle>
-                    <EmptyDescription>添加域名所在云服务商 API 凭证即可自动完成 DNS-01 验证签发。</EmptyDescription>
+                    <EmptyTitle>暂无访问与分发凭证</EmptyTitle>
+                    <EmptyDescription>
+                      添加云服务商 API 凭证或 SSH 主机凭证，即可用于 DNS-01 自动签发及证书自动外部分发。
+                    </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
               ) : (
@@ -434,7 +468,14 @@ export function CertificatesPage() {
                       <TableRow key={cred.id}>
                         <TableCell className="font-medium">{cred.name}</TableCell>
                         <TableCell>
-                          <Badge variant="outline">{cred.provider_type}</Badge>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge variant="outline">
+                              {getCredentialProviderLabel(cred.provider_type)}
+                            </Badge>
+                            <span className="font-mono text-xs text-muted-foreground">
+                              {cred.provider_type}
+                            </span>
+                          </div>
                         </TableCell>
                         <TableCell>
                           <div className="flex flex-wrap gap-1">
@@ -486,13 +527,14 @@ export function CertificatesPage() {
               <div className="flex flex-col gap-1">
                 <CardTitle>额外分发目标</CardTitle>
                 <CardDescription>
-                  除入站自动绑定推送外，可显式推送至指定边缘路径、Webhook 或中心机本地路径
+                  除入站自动绑定推送外，可显式推送至指定边缘服务器路径、云平台 SSL/CDN/SLB、通用 SSH 主机、Webhook 或中心服务器本地路径
                 </CardDescription>
               </div>
               <Button
                 size="sm"
                 disabled={certs.length === 0}
                 onClick={() => {
+                  setSourceDeployment(null);
                   setDefaultDeployCertId(certs[0]?.id);
                   setDeployOpen(true);
                 }}
@@ -510,7 +552,7 @@ export function CertificatesPage() {
                     </EmptyMedia>
                     <EmptyTitle>暂无显式分发目标</EmptyTitle>
                     <EmptyDescription>
-                      已在「协议与线路」关联证书的边缘服务器会自动接收同步；若需向 Nginx 自定义路径或外部 Webhook 推送可在此新增。
+                      已在「协议与线路」关联证书的边缘服务器会自动接收同步；若需推送至云平台、SSH 主机、Webhook 或本地路径可在此新增。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
@@ -528,30 +570,47 @@ export function CertificatesPage() {
                   <TableBody>
                     {deployments.map((dep) => {
                       const cert = certMap.get(dep.certificate_id);
-                      const machName = dep.target_machine_id
-                        ? machineMap.get(dep.target_machine_id) ?? dep.target_machine_id
-                        : "";
+                      const statusInfo = formatDeployStatus(dep.status);
+                      const targetSummary = summarizeDeploymentTarget(dep, {
+                        machineMap,
+                        credMap,
+                      });
                       return (
                         <TableRow key={dep.id}>
                           <TableCell className="font-mono text-xs">
                             {cert?.domains.join(", ") ?? dep.certificate_id}
                           </TableCell>
                           <TableCell>
-                            <Badge variant="outline">{dep.deployer_type}</Badge>
+                            <div className="flex flex-col items-start gap-0.5">
+                              <Badge variant="outline">
+                                {getDeployerLabel(dep.deployer_type, deployProviders)}
+                              </Badge>
+                              <span className="font-mono text-xs text-muted-foreground">
+                                {dep.deployer_type}
+                              </span>
+                            </div>
                           </TableCell>
-                          <TableCell className="text-xs">
-                            {machName ? `${machName} · ` : ""}
-                            {dep.target_path_cert || "自定义配置"}
+                          <TableCell className="max-w-xs truncate text-xs" title={targetSummary}>
+                            {targetSummary}
                           </TableCell>
                           <TableCell>
-                            <div className="flex flex-col gap-0.5">
-                              <Badge variant={dep.status === "deployed" ? "default" : dep.status === "error" ? "destructive" : "outline"}>
-                                {dep.status} (v{dep.last_deployed_version})
+                            <div className="flex flex-col items-start gap-1">
+                              <Badge variant={statusInfo.variant}>
+                                {statusInfo.label} (v{dep.last_deployed_version})
                               </Badge>
                               {dep.last_error ? (
-                                <span className="max-w-xs truncate text-xs text-destructive" title={dep.last_error}>
-                                  {dep.last_error}
-                                </span>
+                                <Tooltip>
+                                  <TooltipTrigger
+                                    render={
+                                      <span className="max-w-xs cursor-help truncate text-xs text-destructive underline decoration-dotted" />
+                                    }
+                                  >
+                                    {dep.last_error}
+                                  </TooltipTrigger>
+                                  <TooltipContent className="max-w-md break-all">
+                                    {dep.last_error}
+                                  </TooltipContent>
+                                </Tooltip>
                               ) : null}
                             </div>
                           </TableCell>
@@ -568,7 +627,19 @@ export function CertificatesPage() {
                                 ) : (
                                   <SendIcon data-icon="inline-start" />
                                 )}
-                                立即分发
+                                {dep.status === "error" ? "重试分发" : "立即分发"}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label="复制此分发配置"
+                                onClick={() => {
+                                  setSourceDeployment(dep);
+                                  setDefaultDeployCertId(dep.certificate_id);
+                                  setDeployOpen(true);
+                                }}
+                              >
+                                <CopyIcon />
                               </Button>
                               <Button
                                 variant="destructive"
@@ -595,7 +666,7 @@ export function CertificatesPage() {
         open={certFormOpen}
         onOpenChange={setCertFormOpen}
         certificate={editingCert}
-        credentials={creds}
+        credentials={dnsCredentials}
         onSaved={() => void loadAll()}
       />
 
@@ -608,8 +679,15 @@ export function CertificatesPage() {
 
       <DeploymentDialog
         open={deployOpen}
-        onOpenChange={setDeployOpen}
+        onOpenChange={(nextOpen) => {
+          setDeployOpen(nextOpen);
+          if (!nextOpen) {
+            setSourceDeployment(null);
+          }
+        }}
         defaultCertificateId={defaultDeployCertId}
+        sourceDeployment={sourceDeployment}
+        providers={deployProviders}
         certificates={certs}
         machines={machines}
         credentials={creds}
@@ -637,7 +715,7 @@ export function CertificatesPage() {
             setDeletingCred(null);
           }
         }}
-        title="删除 DNS 凭证"
+        title="删除访问与分发凭证"
         description={`确认删除凭证「${deletingCred?.name ?? ""}」吗？`}
         confirmLabel="确认删除"
         pending={deleteCredPending}

@@ -54,6 +54,7 @@ func main() {
 		nginxConfFlag          string
 		nginxDirFlag           string
 		nginxAutoInstallFlag   bool
+		certDirFlag            string
 		unboundBinFlag         string
 		unboundConfFlag        string
 		unboundManagedConfFlag string
@@ -80,6 +81,7 @@ func main() {
 	flag.StringVar(&nginxConfFlag, "nginx-conf", "", "Path to host nginx.conf (env: NGINX_CONF, default: /etc/nginx/nginx.conf)")
 	flag.StringVar(&nginxDirFlag, "nginx-dir", "", "Directory for EdgeLink-managed nginx configs (env: NGINX_DIR, default: /etc/edgelink/nginx)")
 	flag.BoolVar(&nginxAutoInstallFlag, "nginx-auto-install", defaultAutoInstall, "Automatically install nginx and stream module on Linux when enabled configs are pushed (env: NGINX_AUTO_INSTALL)")
+	flag.StringVar(&certDirFlag, "cert-dir", "", "Override directory for /etc/edgelink/certs certificate files (env: CERT_DIR)")
 	flag.StringVar(&unboundBinFlag, "unbound-bin", "", "Path to unbound executable (env: UNBOUND_BIN, default: unbound)")
 	flag.StringVar(&unboundConfFlag, "unbound-conf", "", "Path to host unbound.conf (env: UNBOUND_CONF, default: /etc/unbound/unbound.conf)")
 	flag.StringVar(&unboundManagedConfFlag, "unbound-managed-conf", "", "Path to EdgeLink-managed Unbound config file (env: UNBOUND_MANAGED_CONF, default: /etc/unbound/unbound.conf.d/zz-edgelink.conf)")
@@ -102,6 +104,7 @@ func main() {
 	nginxBin := firstNonEmpty(nginxBinFlag, os.Getenv("NGINX_BIN"), "nginx")
 	nginxConf := firstNonEmpty(nginxConfFlag, os.Getenv("NGINX_CONF"), "/etc/nginx/nginx.conf")
 	nginxDir := firstNonEmpty(nginxDirFlag, os.Getenv("NGINX_DIR"), "/etc/edgelink/nginx")
+	certDir := firstNonEmpty(certDirFlag, os.Getenv("CERT_DIR"))
 	unboundBin := firstNonEmpty(unboundBinFlag, os.Getenv("UNBOUND_BIN"), "unbound")
 	unboundConf := firstNonEmpty(unboundConfFlag, os.Getenv("UNBOUND_CONF"), "/etc/unbound/unbound.conf")
 	unboundManagedConf := firstNonEmpty(unboundManagedConfFlag, os.Getenv("UNBOUND_MANAGED_CONF"), "/etc/unbound/unbound.conf.d/zz-edgelink.conf")
@@ -186,6 +189,7 @@ func main() {
 		TrafficInterval:   trInterval,
 		Firewall:          firewall.NewLinuxPortHopManager(),
 		Nginx:             nginxMgr,
+		CertDir:           certDir,
 		DNS:               dnsMgr,
 		Tunnel:            tunnelMgr,
 		Ops:               opsExec,

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -84,6 +85,7 @@ type Config struct {
 	Firewall           firewall.PortHopManager
 	Nginx              nginx.Manager
 	NginxLogDirs       []string
+	CertDir            string
 	DNS                dnsmgr.Manager
 	Tunnel             tunnel.Manager
 	Ops                OpsExecutor
@@ -107,6 +109,7 @@ type Client struct {
 	firewall      firewall.PortHopManager
 	nginx         nginx.Manager
 	nginxLogDirs  []string
+	certDir       string
 	dnsMgr        dnsmgr.Manager
 	tunnelMgr     tunnel.Manager
 	ops           OpsExecutor
@@ -271,6 +274,7 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 		firewall:     cfg.Firewall,
 		nginx:        cfg.Nginx,
 		nginxLogDirs: append([]string(nil), cfg.NginxLogDirs...),
+		certDir:      strings.TrimSpace(cfg.CertDir),
 		dnsMgr:       cfg.DNS,
 		tunnelMgr:  cfg.Tunnel,
 		ops:        cfg.Ops,
@@ -839,7 +843,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 
 	if len(payload.Certs) > 0 {
 		certStart := time.Now()
-		if err := deployCerts(payload.Certs); err != nil {
+		if err := c.deployCerts(payload.Certs); err != nil {
 			steps["certs"] = protocol.ApplyStepResult{
 				Status:     "failed",
 				DurationMS: time.Since(certStart).Milliseconds(),
@@ -1528,20 +1532,39 @@ func hashDesiredCerts(certs []protocol.DesiredCert) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func deployCerts(certs []protocol.DesiredCert) error {
+func (c *Client) deployCerts(certs []protocol.DesiredCert) error {
 	for _, cert := range certs {
-		if cert.PathCert != "" && cert.CertPEM != "" {
-			if err := writeAtomicFile(cert.PathCert, []byte(cert.CertPEM), 0o644, 0o755); err != nil {
-				return fmt.Errorf("write cert %s: %w", cert.PathCert, err)
+		certPath := resolveCertTargetPath(cert.PathCert, c.certDir)
+		keyPath := resolveCertTargetPath(cert.PathKey, c.certDir)
+		if certPath != "" && cert.CertPEM != "" {
+			if err := writeAtomicFile(certPath, []byte(cert.CertPEM), 0o644, 0o755); err != nil {
+				return fmt.Errorf("write cert %s: %w", certPath, err)
 			}
 		}
-		if cert.PathKey != "" && cert.KeyPEM != "" {
-			if err := writeAtomicFile(cert.PathKey, []byte(cert.KeyPEM), 0o600, 0o700); err != nil {
-				return fmt.Errorf("write key %s: %w", cert.PathKey, err)
+		if keyPath != "" && cert.KeyPEM != "" {
+			if err := writeAtomicFile(keyPath, []byte(cert.KeyPEM), 0o600, 0o700); err != nil {
+				return fmt.Errorf("write key %s: %w", keyPath, err)
 			}
 		}
 	}
 	return nil
+}
+
+func resolveCertTargetPath(rawPath, certDir string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	baseDir := strings.TrimSpace(certDir)
+	if trimmed == "" || baseDir == "" {
+		return trimmed
+	}
+	slashed := path.Clean(filepath.ToSlash(trimmed))
+	const defaultPrefix = "/etc/edgelink/certs/"
+	if strings.HasPrefix(slashed, defaultPrefix) {
+		rel := strings.TrimPrefix(slashed, defaultPrefix)
+		if rel != "" && rel != "." && !strings.HasPrefix(rel, "../") {
+			return filepath.Join(baseDir, filepath.FromSlash(rel))
+		}
+	}
+	return trimmed
 }
 
 func writeAtomicFile(targetPath string, data []byte, filePerm, dirPerm os.FileMode) error {

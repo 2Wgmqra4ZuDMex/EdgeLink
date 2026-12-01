@@ -3172,3 +3172,39 @@ func TestClient_ClearsCertsSHA256AndRollsBackTunnelsOnSingboxFailure(t *testing.
 		<-done
 	})
 }
+
+func TestClient_CertDirRemappingAndTraversalSafety(t *testing.T) {
+	customDir := t.TempDir()
+	if got := resolveCertTargetPath("/etc/edgelink/certs/c1/fullchain.pem", ""); got != "/etc/edgelink/certs/c1/fullchain.pem" {
+		t.Fatalf("expected empty certDir to preserve original path, got %q", got)
+	}
+	want := filepath.Join(customDir, "c1", "fullchain.pem")
+	if got := resolveCertTargetPath("/etc/edgelink/certs/c1/fullchain.pem", customDir); got != want {
+		t.Fatalf("resolveCertTargetPath = %q, want %q", got, want)
+	}
+	if got := resolveCertTargetPath("/etc/edgelink/certs/../../etc/passwd", customDir); got != "/etc/edgelink/certs/../../etc/passwd" {
+		t.Fatalf("expected traversal path not to remap into certDir, got %q", got)
+	}
+	if got := resolveCertTargetPath("/custom/ssl/cert.pem", customDir); got != "/custom/ssl/cert.pem" {
+		t.Fatalf("expected non-default path preserved, got %q", got)
+	}
+
+	cl := &Client{certDir: customDir}
+	if err := cl.deployCerts([]protocol.DesiredCert{{
+		ID:       "c1",
+		CertPEM:  "CERT-DATA",
+		KeyPEM:   "KEY-DATA",
+		PathCert: "/etc/edgelink/certs/c1/fullchain.pem",
+		PathKey:  "/etc/edgelink/certs/c1/privkey.pem",
+	}}); err != nil {
+		t.Fatalf("deployCerts: %v", err)
+	}
+	gotCert, err := os.ReadFile(filepath.Join(customDir, "c1", "fullchain.pem"))
+	if err != nil || string(gotCert) != "CERT-DATA" {
+		t.Fatalf("remapped cert mismatch: %q (err=%v)", string(gotCert), err)
+	}
+	gotKey, err := os.ReadFile(filepath.Join(customDir, "c1", "privkey.pem"))
+	if err != nil || string(gotKey) != "KEY-DATA" {
+		t.Fatalf("remapped key mismatch: %q (err=%v)", string(gotKey), err)
+	}
+}

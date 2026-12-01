@@ -975,6 +975,7 @@ func opaqueStartInProcessAgentWithProbe(
 		ReconnectMin:      50 * time.Millisecond,
 		ReconnectMax:      200 * time.Millisecond,
 		Nginx:             nginxMgr,
+		CertDir:           filepath.Join(dir, "certs"),
 		DNS:               dnsMgr,
 		Tunnel:            tunMgr,
 	}, drv)
@@ -1056,6 +1057,7 @@ func (a *opaqueAgent) launch(serverURL string) {
 		"-nginx-conf", a.nginxConf,
 		"-nginx-dir", a.nginxManaged,
 		"-nginx-auto-install=false",
+		"-cert-dir", filepath.Join(a.dir, "certs"),
 		"-unbound-bin", unboundBin,
 		"-unbound-conf", a.unboundConf,
 		"-unbound-managed-conf", a.unboundManaged,
@@ -1724,6 +1726,8 @@ func opaqueNewLinuxAptShim(t *testing.T, bins opaqueBinaries, withHelper bool) (
 		helperFlag = "1"
 	}
 	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+PATH="/bin:/usr/bin:${PATH:-}"
 echo "DEBIAN_FRONTEND=${DEBIAN_FRONTEND} ARGS=$*" >> %q
 if [ "$1" = "install" ]; then
   ln -sf %q %q

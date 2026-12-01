@@ -168,6 +168,24 @@ func (s ResetStrategy) Valid() bool {
 	return s == ResetStrategyNone || s == ResetStrategyMonthly || s == ResetStrategyFixedDay
 }
 
+const (
+	// PendingPlanGroupID is the isolated system group assigned to self-registered
+	// users before an administrator assigns a concrete plan.
+	PendingPlanGroupID   = "system-pending-plan"
+	PendingPlanGroupName = "待分配套餐 (系统默认)"
+)
+
+type PlanAssignMode string
+
+const (
+	PlanAssignModeReplace PlanAssignMode = "replace"
+	PlanAssignModeRenew   PlanAssignMode = "renew"
+)
+
+func (m PlanAssignMode) Valid() bool {
+	return m == PlanAssignModeReplace || m == PlanAssignModeRenew
+}
+
 type GrantSourceType string
 
 const (
@@ -461,26 +479,37 @@ type UserGroup struct {
 
 // User represents a proxy consumer identity with quota, expiry, and subscription credential.
 type User struct {
-	ID                string     `json:"id"`
-	Username          string     `json:"username"`
-	Email             string     `json:"email"`
-	PasswordHash      string     `json:"-"`
-	Role              UserRole   `json:"role"`
-	GroupID           string     `json:"group_id"`
-	UUID              string     `json:"uuid"`
-	SubToken          string     `json:"sub_token"`
-	TrafficUsedUp     int64      `json:"traffic_used_up"`
-	TrafficUsedDown   int64      `json:"traffic_used_down"`
-	TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
-	ExpiredAt         *time.Time `json:"expired_at,omitempty"`
-	Banned            bool       `json:"banned"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	ID                 string        `json:"id"`
+	Username           string        `json:"username"`
+	Email              string        `json:"email"`
+	PasswordHash       string        `json:"-"`
+	Role               UserRole      `json:"role"`
+	GroupID            string        `json:"group_id"`
+	PlanID             *string       `json:"plan_id,omitempty"`
+	UUID               string        `json:"uuid"`
+	SubToken           string        `json:"sub_token"`
+	TrafficUsedUp      int64         `json:"traffic_used_up"`
+	TrafficUsedDown    int64         `json:"traffic_used_down"`
+	TrafficLimitBytes  int64         `json:"traffic_limit_bytes"`
+	ResetStrategy      ResetStrategy `json:"reset_strategy"`
+	ResetDay           int           `json:"reset_day"`
+	NextTrafficResetAt *time.Time    `json:"next_traffic_reset_at,omitempty"`
+	LastTrafficResetAt *time.Time    `json:"last_traffic_reset_at,omitempty"`
+	ExpiredAt          *time.Time    `json:"expired_at,omitempty"`
+	ExpirySyncedAt     *time.Time    `json:"expiry_synced_at,omitempty"`
+	Banned             bool          `json:"banned"`
+	CreatedAt          time.Time     `json:"created_at"`
+	UpdatedAt          time.Time     `json:"updated_at"`
+}
+
+// IsPendingPlan reports whether the user is still awaiting admin plan assignment.
+func (u User) IsPendingPlan() bool {
+	return u.GroupID == PendingPlanGroupID
 }
 
 // IsActive reports whether the user is permitted proxy and subscription access at time now.
 func (u User) IsActive(now time.Time) bool {
-	if u.Banned {
+	if u.Banned || u.IsPendingPlan() {
 		return false
 	}
 	if u.ExpiredAt != nil && !u.ExpiredAt.After(now) {
@@ -500,6 +529,67 @@ func (u User) IsActive(now time.Time) bool {
 		}
 	}
 	return true
+}
+
+// Plan defines a reusable commercial/acquaintance subscription package bound to a UserGroup.
+type Plan struct {
+	ID                string        `json:"id"`
+	Name              string        `json:"name"`
+	Description       string        `json:"description"`
+	GroupID           string        `json:"group_id"`
+	TrafficLimitBytes int64         `json:"traffic_limit_bytes"`
+	ResetStrategy     ResetStrategy `json:"reset_strategy"`
+	ResetDay          int           `json:"reset_day"`
+	DurationDays      int           `json:"duration_days"`
+	PriceCents        int64         `json:"price_cents"`
+	Currency          string        `json:"currency"`
+	SortOrder         int           `json:"sort_order"`
+	Visible           bool          `json:"visible"`
+	CreatedAt         time.Time     `json:"created_at"`
+	UpdatedAt         time.Time     `json:"updated_at"`
+}
+
+// PortalSettings stores singleton configuration for the self-service user portal.
+type PortalSettings struct {
+	ID                  int64     `json:"id"`
+	Enabled             bool      `json:"enabled"`
+	PortalPath          string    `json:"portal_path"`
+	SiteTitle           string    `json:"site_title"`
+	Announcement        string    `json:"announcement"`
+	RegistrationEnabled bool      `json:"registration_enabled"`
+	InviteCodeEnc       string    `json:"-"`
+	Timezone            string    `json:"timezone"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// TrafficResetLog records a scheduled, manual, or plan-assignment traffic counter reset.
+type TrafficResetLog struct {
+	ID              string        `json:"id"`
+	UserID          string        `json:"user_id"`
+	PlanID          *string       `json:"plan_id,omitempty"`
+	ResetStrategy   ResetStrategy `json:"reset_strategy"`
+	Reason          string        `json:"reason"`
+	PrevTrafficUp   int64         `json:"prev_traffic_up"`
+	PrevTrafficDown int64         `json:"prev_traffic_down"`
+	ResetAt         time.Time     `json:"reset_at"`
+	CreatedAt       time.Time     `json:"created_at"`
+}
+
+// AssignPlanRequest specifies an atomic plan assignment or renewal transaction for a user.
+type AssignPlanRequest struct {
+	UserID             string
+	PlanID             string
+	Mode               PlanAssignMode
+	DurationDays       *int
+	ExpiredAt          *time.Time
+	NeverExpire        bool
+	ResetTraffic       bool
+	ResetStrategy      *ResetStrategy
+	ResetDay           *int
+	NextTrafficResetAt *time.Time
+	NextResetFn        func(strategy ResetStrategy, resetDay int, now time.Time, loc *time.Location) *time.Time
+	Now                time.Time
 }
 
 // SubscriptionToken is an independently revocable bearer token for fetching subscriptions.

@@ -7,6 +7,7 @@ import type {
   AlertEvent,
   AlertRule,
   AlertRulePayload,
+  AssignPlanPayload,
   AuthLoginResponse,
   AuthSetupResponse,
   AuthStatusResponse,
@@ -39,6 +40,10 @@ import type {
   OpsSessionInfo,
   Outbound,
   OutboundPayload,
+  PlanPayload,
+  PlanWithStats,
+  PortalSettingsUpdatePayload,
+  PortalSettingsView,
   RealityKeypairResponse,
   ReleaseInfo,
   ResetStrategy,
@@ -50,6 +55,7 @@ import type {
   TrafficBucket,
   TrafficLog,
   TrafficRange,
+  TrafficResetLog,
   TrafficSummary,
   UpgradeMachineRequest,
   UserGroup,
@@ -232,6 +238,9 @@ export interface UserUpdatePayload {
   password?: string;
   role?: UserRole;
   group_id?: string;
+  plan_id?: string | null;
+  reset_strategy?: ResetStrategy;
+  reset_day?: number;
   traffic_limit_bytes?: number;
   expired_at?: number;
   banned?: boolean;
@@ -535,6 +544,46 @@ export const api = {
     resetSubToken: (id: string) =>
       request<UserResponse>(`/users/${encodeURIComponent(id)}/reset-sub-token`, {
         method: "POST",
+      }),
+    assignPlan: (id: string, payload: AssignPlanPayload) =>
+      request<UserResponse>(`/users/${encodeURIComponent(id)}/assign-plan`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    resetTraffic: (id: string, reason?: string) =>
+      request<UserResponse>(`/users/${encodeURIComponent(id)}/reset-traffic`, {
+        method: "POST",
+        body: reason ? JSON.stringify({ reason }) : undefined,
+      }),
+    resetLogs: (id: string, limit = 50) =>
+      request<TrafficResetLog[]>(
+        `/users/${encodeURIComponent(id)}/reset-logs?limit=${encodeURIComponent(String(limit))}`,
+      ),
+  },
+  plans: {
+    list: () => request<PlanWithStats[]>("/plans"),
+    get: (id: string) => request<PlanWithStats>(`/plans/${encodeURIComponent(id)}`),
+    create: (payload: PlanPayload) =>
+      request<PlanWithStats>("/plans", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    update: (id: string, payload: Partial<PlanPayload>) =>
+      request<PlanWithStats>(`/plans/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+    delete: (id: string) =>
+      request<{ deleted: boolean }>(`/plans/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  },
+  portal: {
+    getSettings: () => request<PortalSettingsView>("/portal/settings"),
+    updateSettings: (payload: PortalSettingsUpdatePayload) =>
+      request<PortalSettingsView>("/portal/settings", {
+        method: "PUT",
+        body: JSON.stringify(payload),
       }),
   },
   traffic: {

@@ -20,6 +20,7 @@ import (
 	"edgelink/internal/server/cluster"
 	"edgelink/internal/server/compiler"
 	"edgelink/internal/server/entitlement"
+	"edgelink/internal/server/lifecycle"
 	"edgelink/internal/server/store/sqlite"
 	"edgelink/web"
 )
@@ -155,6 +156,8 @@ func main() {
 	defer stop()
 
 	go certSvc.StartRenewLoop(sigCtx, 12*time.Hour)
+	lifecycleSvc := lifecycle.NewScheduler(st, hub, lifecycle.WithLogger(logger))
+	go lifecycleSvc.Start(sigCtx, time.Minute)
 
 	errCh := make(chan error, 1)
 	go func() {

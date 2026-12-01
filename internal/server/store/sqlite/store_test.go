@@ -69,14 +69,14 @@ func TestOpenPRAGMAsAndIdempotentMigrations(t *testing.T) {
 		}
 	}
 
-	// Verify all 22 domain tables + schema_migrations exist.
+	// Verify all 24 domain tables + schema_migrations exist.
 	expectedTables := []string{
 		"schema_migrations", "admin_config", "machines", "access_credentials",
 		"certificates", "cert_deployments", "nginx_configs", "inbounds",
 		"outbounds", "route_rules", "reverse_tunnels", "nodes", "user_groups",
 		"users", "group_nodes", "subscription_tokens", "traffic_logs",
 		"traffic_reports", "plans", "payment_gateways", "orders", "entitlement_grants",
-		"ops_audit_logs",
+		"ops_audit_logs", "portal_settings", "traffic_reset_logs",
 	}
 	for _, tbl := range expectedTables {
 		var found string
@@ -106,8 +106,8 @@ func TestOpenPRAGMAsAndIdempotentMigrations(t *testing.T) {
 	if err := st2.readDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations failed: %v", err)
 	}
-	if migCount != 5 {
-		t.Fatalf("expected 5 applied migrations, got %d", migCount)
+	if migCount != 6 {
+		t.Fatalf("expected 6 applied migrations, got %d", migCount)
 	}
 }
 

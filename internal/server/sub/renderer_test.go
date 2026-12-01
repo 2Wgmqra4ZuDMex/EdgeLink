@@ -119,6 +119,14 @@ func TestRenderEligibilityForbidden(t *testing.T) {
 			}(),
 		},
 		{
+			name: "pending plan user",
+			user: func() domain.User {
+				u := activeUser(now)
+				u.GroupID = domain.PendingPlanGroupID
+				return u
+			}(),
+		},
+		{
 			name: "expired user",
 			user: func() domain.User {
 				u := activeUser(now)

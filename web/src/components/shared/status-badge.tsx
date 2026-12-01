@@ -31,6 +31,8 @@ export function UserStatusBadge({ status }: { status: DerivedUserStatus }) {
   switch (status) {
     case "active":
       return <Badge variant="default">正常</Badge>;
+    case "pending_plan":
+      return <Badge variant="secondary">待分配套餐</Badge>;
     case "banned":
       return <Badge variant="destructive">已封禁</Badge>;
     case "expired":

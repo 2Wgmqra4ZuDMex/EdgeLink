@@ -8,6 +8,7 @@ import {
   LayersIcon,
   LayoutDashboardIcon,
   LogOutIcon,
+  PackageIcon,
   RadioIcon,
   ServerIcon,
   ShieldCheckIcon,
@@ -79,6 +80,7 @@ const NAV_SECTIONS: NavSection[] = [
   {
     label: "用户与观测",
     items: [
+      { path: "/plans", label: "套餐与前台", icon: PackageIcon },
       { path: "/users", label: "用户管理", icon: UsersIcon },
       { path: "/groups", label: "用户组", icon: UsersRoundIcon },
       { path: "/traffic", label: "流量审计", icon: ActivityIcon },

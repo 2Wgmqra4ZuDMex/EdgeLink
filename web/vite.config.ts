@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 const devAdminPath = process.env.VITE_ADMIN_PATH || "/admin";
+const devPortalPath = process.env.VITE_PORTAL_PATH || "/portal";
 
 export default defineConfig({
   base: "./",
@@ -23,6 +24,10 @@ export default defineConfig({
         target: "http://127.0.0.1:8080",
         changeOrigin: true,
         ws: true,
+      },
+      [`${devPortalPath}/api`]: {
+        target: "http://127.0.0.1:8080",
+        changeOrigin: true,
       },
     },
   },

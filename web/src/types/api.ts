@@ -142,13 +142,19 @@ export interface UserResponse {
   email: string;
   role: UserRole;
   group_id: string;
+  plan_id?: string | null;
   uuid: string;
   sub_token: string;
   traffic_used_up: number;
   traffic_used_down: number;
   traffic_limit_bytes: number;
+  reset_strategy: ResetStrategy;
+  reset_day: number;
+  next_traffic_reset_at?: string | null;
+  last_traffic_reset_at?: string | null;
   expired_at: number; // Unix seconds; 0 = never expires
   banned: boolean;
+  pending_plan: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -1070,4 +1076,179 @@ export interface AccessLogSummary {
   top_user_agents: LogCountEntry[];
   recent_suspicious: SuspiciousLogEntry[];
   files_scanned: string[];
+}
+
+export interface Plan {
+  id: string;
+  name: string;
+  description: string;
+  group_id: string;
+  traffic_limit_bytes: number;
+  reset_strategy: ResetStrategy;
+  reset_day: number;
+  duration_days: number;
+  price_cents: number;
+  currency: string;
+  sort_order: number;
+  visible: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlanWithStats extends Plan {
+  user_count: number;
+}
+
+export interface PlanPayload {
+  name: string;
+  description?: string;
+  group_id: string;
+  traffic_limit_bytes: number;
+  reset_strategy: ResetStrategy;
+  reset_day: number;
+  duration_days: number;
+  price_cents: number;
+  currency?: string;
+  sort_order?: number;
+  visible?: boolean;
+}
+
+export type PlanAssignMode = "replace" | "renew";
+
+export interface AssignPlanPayload {
+  plan_id: string;
+  mode?: PlanAssignMode;
+  duration_days?: number;
+  expired_at?: number | string;
+  never_expire?: boolean;
+  reset_traffic?: boolean;
+  reset_strategy?: ResetStrategy;
+  reset_day?: number;
+}
+
+export interface TrafficResetLog {
+  id: string;
+  user_id: string;
+  plan_id?: string | null;
+  reset_strategy: ResetStrategy | string;
+  reason: string;
+  prev_traffic_up: number;
+  prev_traffic_down: number;
+  reset_at: string;
+  created_at: string;
+}
+
+export interface PortalSettingsView {
+  id: number;
+  enabled: boolean;
+  portal_path: string;
+  site_title: string;
+  announcement: string;
+  registration_enabled: boolean;
+  invite_code_set: boolean;
+  invite_code_required: boolean;
+  timezone: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PortalSettingsUpdatePayload {
+  enabled?: boolean;
+  portal_path?: string;
+  site_title?: string;
+  announcement?: string;
+  registration_enabled?: boolean;
+  invite_code?: string;
+  clear_invite_code?: boolean;
+  timezone?: string;
+}
+
+export interface PortalPublicStatus {
+  enabled: boolean;
+  site_title: string;
+  announcement: string;
+  registration_enabled: boolean;
+  invite_code_required: boolean;
+}
+
+export interface PortalPlanSummary {
+  id: string;
+  name: string;
+  description: string;
+  traffic_limit_bytes: number;
+  reset_strategy: ResetStrategy;
+  reset_day: number;
+  duration_days: number;
+  price_cents: number;
+  currency: string;
+}
+
+export interface PortalGroupSummary {
+  id: string;
+  name: string;
+  speed_limit_mbps: number;
+  device_limit: number;
+}
+
+export type PortalUserStatus =
+  | "banned"
+  | "pending_plan"
+  | "expired"
+  | "quota_exceeded"
+  | "active";
+
+export interface PortalMeResponse {
+  id: string;
+  username: string;
+  email: string;
+  role: UserRole;
+  group_id: string;
+  plan_id?: string | null;
+  sub_token?: string;
+  traffic_used_up: number;
+  traffic_used_down: number;
+  traffic_limit_bytes: number;
+  reset_strategy: ResetStrategy;
+  reset_day: number;
+  next_traffic_reset_at?: string | null;
+  last_traffic_reset_at?: string | null;
+  expired_at: number; // Unix seconds; 0 = never expires
+  banned: boolean;
+  pending_plan: boolean;
+  status: PortalUserStatus;
+  plan?: PortalPlanSummary | null;
+  group?: PortalGroupSummary | null;
+  site_title: string;
+  announcement: string;
+  timezone: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PortalNodeStatus {
+  id: string;
+  name: string;
+  region: string;
+  protocol: string;
+  rate: number;
+  tags: string[];
+  online: boolean;
+  status: "online" | "offline" | string;
+  last_seen_at?: string | null;
+}
+
+export interface PortalAuthResponse {
+  token: string;
+  access_token: string;
+  user: PortalMeResponse;
+}
+
+export interface PortalResetSubTokenResponse {
+  sub_token: string;
+  user: PortalMeResponse;
+}
+
+export interface PortalChangePasswordResponse {
+  token: string;
+  access_token: string;
 }

@@ -32,6 +32,7 @@ import { GroupNodesMatrixDialog } from "@/components/groups/group-nodes-matrix-d
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { api } from "@/lib/api-client";
 import { formatBytes } from "@/lib/format";
+import { PENDING_PLAN_GROUP_ID } from "@/lib/portal-helpers";
 import type { Node, UserGroup } from "@/types/api";
 
 export function GroupsPage() {
@@ -153,61 +154,76 @@ export function GroupsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {groups.map((group) => (
-                  <TableRow key={group.id}>
-                    <TableCell>
-                      <div className="flex flex-col gap-0.5">
-                        <span className="font-medium">{group.name}</span>
-                        {group.remark ? (
-                          <span className="text-xs text-muted-foreground">{group.remark}</span>
-                        ) : null}
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      {group.default_traffic_limit_bytes > 0
-                        ? formatBytes(group.default_traffic_limit_bytes)
-                        : "不限制"}
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant="outline">{group.reset_strategy}</Badge>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {group.speed_limit_mbps > 0 ? `${group.speed_limit_mbps} Mbps` : "不限速"} /{" "}
-                      {group.device_limit > 0 ? `${group.device_limit} 台` : "不限设备"}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() => setMatrixGroup(group)}
-                        >
-                          <GridIcon data-icon="inline-start" />
-                          授权线路
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`编辑 ${group.name}`}
-                          onClick={() => {
-                            setEditing(group);
-                            setFormOpen(true);
-                          }}
-                        >
-                          <PencilIcon />
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="icon-xs"
-                          aria-label={`删除 ${group.name}`}
-                          onClick={() => setDeleting(group)}
-                        >
-                          <Trash2Icon />
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {groups.map((group) => {
+                  const isPendingGroup = group.id === PENDING_PLAN_GROUP_ID;
+                  const protectedReason = "系统隔离组受保护，不可绑定线路、修改或删除";
+                  return (
+                    <TableRow key={group.id}>
+                      <TableCell>
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium">{group.name}</span>
+                            {isPendingGroup ? (
+                              <Badge variant="secondary">系统隔离组</Badge>
+                            ) : null}
+                          </div>
+                          {group.remark ? (
+                            <span className="text-xs text-muted-foreground">{group.remark}</span>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        {group.default_traffic_limit_bytes > 0
+                          ? formatBytes(group.default_traffic_limit_bytes)
+                          : "不限制"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline">{group.reset_strategy}</Badge>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {group.speed_limit_mbps > 0 ? `${group.speed_limit_mbps} Mbps` : "不限速"} /{" "}
+                        {group.device_limit > 0 ? `${group.device_limit} 台` : "不限设备"}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={isPendingGroup}
+                            title={isPendingGroup ? protectedReason : undefined}
+                            onClick={() => setMatrixGroup(group)}
+                          >
+                            <GridIcon data-icon="inline-start" />
+                            授权线路
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`编辑 ${group.name}`}
+                            disabled={isPendingGroup}
+                            title={isPendingGroup ? protectedReason : undefined}
+                            onClick={() => {
+                              setEditing(group);
+                              setFormOpen(true);
+                            }}
+                          >
+                            <PencilIcon />
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            size="icon-xs"
+                            aria-label={`删除 ${group.name}`}
+                            disabled={isPendingGroup}
+                            title={isPendingGroup ? protectedReason : undefined}
+                            onClick={() => setDeleting(group)}
+                          >
+                            <Trash2Icon />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}

@@ -30,6 +30,7 @@ import (
 	"edgelink/internal/server/cluster"
 	"edgelink/internal/server/compiler"
 	"edgelink/internal/server/entitlement"
+	"edgelink/internal/server/lifecycle"
 	"edgelink/internal/server/sub"
 )
 
@@ -40,9 +41,12 @@ const (
 	sessionCookieName       = "edgelink_session"
 	minAdminPasswordLen     = 6
 	maxAdminPasswordLen     = 72
-	defaultMaxLoginFailures = 5
-	defaultLoginLockout     = 60 * time.Second
-	defaultLoginAttemptWin  = 5 * time.Minute
+	defaultMaxLoginFailures   = 5
+	defaultLoginLockout       = 60 * time.Second
+	defaultLoginAttemptWin    = 5 * time.Minute
+	rateLimiterSweepThreshold = 4096
+	rateLimiterSweepInterval  = 5 * time.Second
+	maxTrackedIPs             = 16384
 )
 
 // Config configures the single-port EdgeLink HTTP/WS Server.
@@ -84,8 +88,9 @@ type Server struct {
 	revokedMu   sync.Mutex
 	revokedJTIs map[string]int64
 
-	loginMu       sync.Mutex
-	loginAttempts map[string]*loginAttemptState
+	loginMu        sync.Mutex
+	loginAttempts  map[string]*loginAttemptState
+	loginLastSweep time.Time
 
 	chainMu    sync.Mutex
 	chainLocks map[string]*sync.Mutex
@@ -104,6 +109,14 @@ type Server struct {
 
 	artifactMu     sync.Mutex
 	artifactTokens map[string]*artifactProxyEntry
+
+	portalMu           sync.RWMutex
+	portalCache        *domain.PortalSettings
+	portalCacheGen     uint64
+	portalRegMu        sync.Mutex
+	portalRegRateMu    sync.Mutex
+	portalRegAttempts  map[string][]time.Time
+	portalRegLastSweep time.Time
 }
 
 // NormalizeAdminPath ensures a leading "/" and strips any trailing "/" (unless root).
@@ -177,9 +190,10 @@ func NewServer(store domain.Store, hub *cluster.Hub, cfg Config) (*Server, error
 		comp:          compiler.NewCompiler(compiler.WithDecryptKey(cfg.MasterKey)),
 		cfg:           cfg,
 		adminPath:     adminPath,
-		revokedJTIs:   make(map[string]int64),
-		loginAttempts: make(map[string]*loginAttemptState),
-		chainLocks:    make(map[string]*sync.Mutex),
+		revokedJTIs:       make(map[string]int64),
+		loginAttempts:     make(map[string]*loginAttemptState),
+		chainLocks:        make(map[string]*sync.Mutex),
+		portalRegAttempts: make(map[string][]time.Time),
 	}
 	srv.initUpgradeState(cfg.ReleaseConfig)
 	return srv, nil
@@ -265,6 +279,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if portalCfg, err := s.getPortalSettings(r.Context()); err == nil && portalCfg != nil && portalCfg.Enabled {
+		portalPath := NormalizePortalPath(portalCfg.PortalPath)
+		if p == portalPath || strings.HasPrefix(p, portalPath+"/") {
+			subPath := strings.TrimPrefix(p, portalPath)
+			if subPath == "/api" || strings.HasPrefix(subPath, "/api/") {
+				s.handlePortalAPI(w, r, subPath, portalCfg)
+				return
+			}
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				s.handlePortalSPA(w, r, subPath, portalCfg)
+				return
+			}
+			writeStealth404(w)
+			return
+		}
+	}
+
 	writeStealth404(w)
 }
 
@@ -295,6 +326,39 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) serveSPAStaticAsset(w http.ResponseWriter, r *http.Request, subPath string) bool {
+	if s.cfg.WebFS == nil {
+		return false
+	}
+	rel := strings.TrimPrefix(subPath, "/")
+	if rel == "" || rel == "index.html" {
+		return false
+	}
+	cleanRel := strings.TrimPrefix(path.Clean("/"+rel), "/")
+	if cleanRel == "" || cleanRel == "." {
+		return false
+	}
+	info, err := fs.Stat(s.cfg.WebFS, cleanRel)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	data, readErr := fs.ReadFile(s.cfg.WebFS, cleanRel)
+	if readErr != nil {
+		return false
+	}
+	if ct := spaContentType(cleanRel, data); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if cleanRel == "assets" || strings.HasPrefix(cleanRel, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+	return true
+}
+
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request, subPath string) {
 	if s.cfg.WebFS == nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -307,27 +371,8 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request, subPath strin
 		return
 	}
 
-	rel := strings.TrimPrefix(subPath, "/")
-	if rel != "" && rel != "index.html" {
-		cleanRel := strings.TrimPrefix(path.Clean("/"+rel), "/")
-		if cleanRel != "" && cleanRel != "." {
-			if info, err := fs.Stat(s.cfg.WebFS, cleanRel); err == nil && !info.IsDir() {
-				data, readErr := fs.ReadFile(s.cfg.WebFS, cleanRel)
-				if readErr == nil {
-					if ct := spaContentType(cleanRel, data); ct != "" {
-						w.Header().Set("Content-Type", ct)
-					}
-					if cleanRel == "assets" || strings.HasPrefix(cleanRel, "assets/") {
-						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-					}
-					w.WriteHeader(http.StatusOK)
-					if r.Method != http.MethodHead {
-						_, _ = w.Write(data)
-					}
-					return
-				}
-			}
-		}
+	if s.serveSPAStaticAsset(w, r, subPath) {
+		return
 	}
 
 	indexBytes, err := fs.ReadFile(s.cfg.WebFS, "index.html")
@@ -557,6 +602,10 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 		s.routeGroups(w, r, segs[1:])
 	case "users":
 		s.routeUsers(w, r, segs[1:])
+	case "plans":
+		s.routePlans(w, r, segs[1:])
+	case "portal":
+		s.routePortalAdmin(w, r, segs[1:])
 	case "credentials":
 		s.routeCredentials(w, r, segs[1:])
 	case "certificates":
@@ -945,17 +994,52 @@ func (s *Server) recordLoginFailure(clientIP string, now time.Time) {
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
 
-	if len(s.loginAttempts) > 4096 {
+	if s.loginAttempts == nil {
+		s.loginAttempts = make(map[string]*loginAttemptState)
+	}
+
+	if len(s.loginAttempts) > rateLimiterSweepThreshold &&
+		(s.loginLastSweep.IsZero() || now.Sub(s.loginLastSweep) >= rateLimiterSweepInterval || now.Before(s.loginLastSweep)) {
 		for ip, st := range s.loginAttempts {
 			if (!st.lockedUntil.IsZero() && !now.Before(st.lockedUntil)) ||
 				(st.lockedUntil.IsZero() && now.Sub(st.firstFailAt) > defaultLoginAttemptWin) {
 				delete(s.loginAttempts, ip)
 			}
 		}
+		s.loginLastSweep = now
 	}
 
 	st, ok := s.loginAttempts[clientIP]
-	if !ok || now.Sub(st.firstFailAt) > defaultLoginAttemptWin || (!st.lockedUntil.IsZero() && !now.Before(st.lockedUntil)) {
+	if !ok {
+		if len(s.loginAttempts) >= maxTrackedIPs {
+			var fallback string
+			checked := 0
+			evicted := false
+			for ip, existing := range s.loginAttempts {
+				if fallback == "" {
+					fallback = ip
+				}
+				if (!existing.lockedUntil.IsZero() && !now.Before(existing.lockedUntil)) ||
+					(existing.lockedUntil.IsZero() && now.Sub(existing.firstFailAt) > defaultLoginAttemptWin) {
+					delete(s.loginAttempts, ip)
+					evicted = true
+					break
+				}
+				checked++
+				if checked >= 16 {
+					break
+				}
+			}
+			if !evicted && fallback != "" {
+				delete(s.loginAttempts, fallback)
+			}
+		}
+		st = &loginAttemptState{
+			failures:    0,
+			firstFailAt: now,
+		}
+		s.loginAttempts[clientIP] = st
+	} else if now.Sub(st.firstFailAt) > defaultLoginAttemptWin || (!st.lockedUntil.IsZero() && !now.Before(st.lockedUntil)) {
 		st = &loginAttemptState{
 			failures:    0,
 			firstFailAt: now,
@@ -2515,20 +2599,26 @@ func (s *Server) handleBindGroupNodes(w http.ResponseWriter, r *http.Request, gr
 // ============================================================================
 
 type userResponse struct {
-	ID                string          `json:"id"`
-	Username          string          `json:"username"`
-	Email             string          `json:"email"`
-	Role              domain.UserRole `json:"role"`
-	GroupID           string          `json:"group_id"`
-	UUID              string          `json:"uuid"`
-	SubToken          string          `json:"sub_token"`
-	TrafficUsedUp     int64           `json:"traffic_used_up"`
-	TrafficUsedDown   int64           `json:"traffic_used_down"`
-	TrafficLimitBytes int64           `json:"traffic_limit_bytes"`
-	ExpiredAt         int64           `json:"expired_at"`
-	Banned            bool            `json:"banned"`
-	CreatedAt         time.Time       `json:"created_at"`
-	UpdatedAt         time.Time       `json:"updated_at"`
+	ID                 string               `json:"id"`
+	Username           string               `json:"username"`
+	Email              string               `json:"email"`
+	Role               domain.UserRole      `json:"role"`
+	GroupID            string               `json:"group_id"`
+	PlanID             *string              `json:"plan_id,omitempty"`
+	UUID               string               `json:"uuid"`
+	SubToken           string               `json:"sub_token"`
+	TrafficUsedUp      int64                `json:"traffic_used_up"`
+	TrafficUsedDown    int64                `json:"traffic_used_down"`
+	TrafficLimitBytes  int64                `json:"traffic_limit_bytes"`
+	ResetStrategy      domain.ResetStrategy `json:"reset_strategy"`
+	ResetDay           int                  `json:"reset_day"`
+	NextTrafficResetAt *time.Time           `json:"next_traffic_reset_at,omitempty"`
+	LastTrafficResetAt *time.Time           `json:"last_traffic_reset_at,omitempty"`
+	ExpiredAt          int64                `json:"expired_at"`
+	Banned             bool                 `json:"banned"`
+	PendingPlan        bool                 `json:"pending_plan"`
+	CreatedAt          time.Time            `json:"created_at"`
+	UpdatedAt          time.Time            `json:"updated_at"`
 }
 
 func toUserResponse(u domain.User) userResponse {
@@ -2536,21 +2626,31 @@ func toUserResponse(u domain.User) userResponse {
 	if u.ExpiredAt != nil {
 		exp = u.ExpiredAt.Unix()
 	}
+	strategy := u.ResetStrategy
+	if strategy == "" {
+		strategy = domain.ResetStrategyNone
+	}
 	return userResponse{
-		ID:                u.ID,
-		Username:          u.Username,
-		Email:             u.Email,
-		Role:              u.Role,
-		GroupID:           u.GroupID,
-		UUID:              u.UUID,
-		SubToken:          u.SubToken,
-		TrafficUsedUp:     u.TrafficUsedUp,
-		TrafficUsedDown:   u.TrafficUsedDown,
-		TrafficLimitBytes: u.TrafficLimitBytes,
-		ExpiredAt:         exp,
-		Banned:            u.Banned,
-		CreatedAt:         u.CreatedAt,
-		UpdatedAt:         u.UpdatedAt,
+		ID:                 u.ID,
+		Username:           u.Username,
+		Email:              u.Email,
+		Role:               u.Role,
+		GroupID:            u.GroupID,
+		PlanID:             u.PlanID,
+		UUID:               u.UUID,
+		SubToken:           u.SubToken,
+		TrafficUsedUp:      u.TrafficUsedUp,
+		TrafficUsedDown:    u.TrafficUsedDown,
+		TrafficLimitBytes:  u.TrafficLimitBytes,
+		ResetStrategy:      strategy,
+		ResetDay:           u.ResetDay,
+		NextTrafficResetAt: u.NextTrafficResetAt,
+		LastTrafficResetAt: u.LastTrafficResetAt,
+		ExpiredAt:          exp,
+		Banned:             u.Banned,
+		PendingPlan:        u.IsPendingPlan(),
+		CreatedAt:          u.CreatedAt,
+		UpdatedAt:          u.UpdatedAt,
 	}
 }
 
@@ -2578,11 +2678,34 @@ func (s *Server) routeUsers(w http.ResponseWriter, r *http.Request, rest []strin
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
 	case 2:
-		if rest[1] == "reset-sub-token" && r.Method == http.MethodPost {
+		switch rest[1] {
+		case "reset-sub-token":
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
 			s.handleResetSubToken(w, r, rest[0])
-			return
+		case "assign-plan":
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleAssignUserPlan(w, r, rest[0])
+		case "reset-traffic":
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleResetUserTraffic(w, r, rest[0])
+		case "reset-logs":
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleListUserResetLogs(w, r, rest[0])
+		default:
+			writeJSONError(w, http.StatusNotFound, "not found")
 		}
-		writeJSONError(w, http.StatusNotFound, "not found")
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found")
 	}
@@ -2702,16 +2825,24 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	oldGroupID := cur.GroupID
+	prevStrategy := cur.ResetStrategy
+	if prevStrategy == "" {
+		prevStrategy = domain.ResetStrategyNone
+	}
+	prevResetDay := cur.ResetDay
 
 	var req struct {
-		Username          *string          `json:"username"`
-		Email             *string          `json:"email"`
-		Password          *string          `json:"password"`
-		Role              *domain.UserRole `json:"role"`
-		GroupID           *string          `json:"group_id"`
-		TrafficLimitBytes *int64           `json:"traffic_limit_bytes"`
-		ExpiredAt         *int64           `json:"expired_at"`
-		Banned            *bool            `json:"banned"`
+		Username          *string               `json:"username"`
+		Email             *string               `json:"email"`
+		Password          *string               `json:"password"`
+		Role              *domain.UserRole      `json:"role"`
+		GroupID           *string               `json:"group_id"`
+		PlanID            nullableString        `json:"plan_id"`
+		TrafficLimitBytes *int64                `json:"traffic_limit_bytes"`
+		ResetStrategy     *domain.ResetStrategy `json:"reset_strategy"`
+		ResetDay          *int                  `json:"reset_day"`
+		ExpiredAt         *int64                `json:"expired_at"`
+		Banned            *bool                 `json:"banned"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -2756,6 +2887,18 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, id str
 		}
 		cur.GroupID = gid
 	}
+	if req.PlanID.Set {
+		if req.PlanID.Value == nil || strings.TrimSpace(*req.PlanID.Value) == "" {
+			cur.PlanID = nil
+		} else {
+			pid := strings.TrimSpace(*req.PlanID.Value)
+			if _, err := s.store.GetPlan(ctx, pid); err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			cur.PlanID = &pid
+		}
+	}
 	if req.TrafficLimitBytes != nil {
 		if *req.TrafficLimitBytes < 0 {
 			writeJSONError(w, http.StatusBadRequest, "traffic_limit_bytes must be non-negative")
@@ -2763,12 +2906,57 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, id str
 		}
 		cur.TrafficLimitBytes = *req.TrafficLimitBytes
 	}
+	if req.ResetStrategy != nil {
+		strategy := *req.ResetStrategy
+		if strategy == "" {
+			strategy = domain.ResetStrategyNone
+		}
+		if !strategy.Valid() {
+			writeJSONError(w, http.StatusBadRequest, "invalid reset_strategy")
+			return
+		}
+		cur.ResetStrategy = strategy
+	}
+	if req.ResetDay != nil {
+		if *req.ResetDay < 0 || *req.ResetDay > 31 {
+			writeJSONError(w, http.StatusBadRequest, "reset_day must be between 0 and 31")
+			return
+		}
+		cur.ResetDay = *req.ResetDay
+	}
+
+	now := time.Now().UTC()
+	if cur.ResetStrategy == "" {
+		cur.ResetStrategy = domain.ResetStrategyNone
+	}
+	if cur.ResetStrategy == domain.ResetStrategyNone {
+		cur.ResetDay = 0
+		cur.NextTrafficResetAt = nil
+	} else {
+		loc := s.portalLocation(ctx)
+		if cur.ResetStrategy == domain.ResetStrategyFixedDay && (cur.ResetDay < 1 || cur.ResetDay > 31) {
+			writeJSONError(w, http.StatusBadRequest, "fixed_day reset_strategy requires reset_day between 1 and 31")
+			return
+		}
+		if cur.ResetStrategy == domain.ResetStrategyMonthly && cur.ResetDay == 0 {
+			cur.ResetDay = now.In(loc).Day()
+		}
+		if (req.ResetStrategy != nil || req.ResetDay != nil) &&
+			(cur.ResetStrategy != prevStrategy || cur.ResetDay != prevResetDay || cur.NextTrafficResetAt == nil) {
+			cur.NextTrafficResetAt = lifecycle.ComputeInitialNextResetAt(cur.ResetStrategy, cur.ResetDay, now, loc)
+		}
+	}
+
 	if req.ExpiredAt != nil {
 		if *req.ExpiredAt <= 0 {
 			cur.ExpiredAt = nil
+			cur.ExpirySyncedAt = nil
 		} else {
 			t := time.Unix(*req.ExpiredAt, 0).UTC()
 			cur.ExpiredAt = &t
+			if t.After(now) {
+				cur.ExpirySyncedAt = nil
+			}
 		}
 	}
 	if req.Banned != nil {

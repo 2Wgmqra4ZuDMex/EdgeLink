@@ -165,6 +165,24 @@ type Store interface {
 	CreateAlertEvent(ctx context.Context, ev *AlertEvent) error
 	ListAlertEvents(ctx context.Context, limit int) ([]AlertEvent, error)
 
+	// Plans, Portal & Lifecycle
+	CreatePlan(ctx context.Context, p *Plan) error
+	GetPlan(ctx context.Context, id string) (*Plan, error)
+	ListPlans(ctx context.Context) ([]Plan, error)
+	UpdatePlan(ctx context.Context, p *Plan) error
+	DeletePlan(ctx context.Context, id string) error
+	CountUsersByPlan(ctx context.Context) (map[string]int64, error)
+
+	GetPortalSettings(ctx context.Context) (*PortalSettings, error)
+	SavePortalSettings(ctx context.Context, cfg *PortalSettings) error
+
+	EnsurePendingPlanGroup(ctx context.Context) (*UserGroup, error)
+	AssignUserPlanTx(ctx context.Context, req AssignPlanRequest) (*User, error)
+	ResetUserTrafficTx(ctx context.Context, userID, reason string, now time.Time) (*User, error)
+	ListTrafficResetLogs(ctx context.Context, userID string, limit int) ([]TrafficResetLog, error)
+	ProcessDueTrafficResetsTx(ctx context.Context, now time.Time, nextFn func(u User, now time.Time) *time.Time) ([]User, error)
+	MarkNewlyExpiredUsersTx(ctx context.Context, now time.Time) ([]User, error)
+
 	Close() error
 }
 

@@ -42,6 +42,14 @@
 - Data-plane reverse tunnels (`wireguard` / `wss_yamux`) must connect peer-to-peer between Entry and NAT Target (never routing proxy traffic through Center) and restrict Target dialing strictly to its allowlisted local loopback `sing-box` inbound port.
 - Persist or re-sync long-lived edge runtime state (including `DesiredTunnels` alongside `SingboxConfig` / `PortHops`) across converged agent restarts so a local daemon restart never drops active tunnels.
 
+## Multi-Hop Relay, External Deployer, Alerting & Edge Security Invariant
+- `sing-box 1.14+` removes legacy top-level `geosite`/`geoip` route fields: always compile geo/AI route rules into `route.rule_set` entries (transparently migrating legacy inputs) and keep cross-machine `{"action": "sniff"}` domain preservation intact.
+- Dedicated machine-to-machine `settings_json.relay_users` on landing inbounds must authenticate relay hops without being added to `experimental.v2ray_api.stats.users` (preventing double traffic billing).
+- External `DeployProvider` SSH targets must require a pinned `host_key_fingerprint` unless `insecure_skip_host_key: true` is explicitly opted in, validate absolute cert/key paths strictly against shell metacharacters, and keep all provider/alert channel secrets AES-256-GCM encrypted and redacted from API views and error logs.
+- Agent self-update (`upgrade_agent`) must remain fail-closed: enforce HTTPS (or configured Center origin) with canonical SSRF host/IP validation (blocking trailing-dot/private bypasses), mandatory 64-hex SHA-256 verification, `<tmp> -version` smoke check, `.bak` rollback, `control.ack` flush before restart, and `Restart=always` in `scripts/edgelink-agent.service`.
+- Nginx `HTTPSecurityPolicy` must validate CIDRs via `netip`, preserve byte-exact output when unset, and bound access log analysis (`<= 4 MiB` tail read within allowlisted log directories).
+- Never hardcode root-only paths (`/etc/edgelink/...`, `/var/log/...`) in Agent tests or CLI defaults without an overridable flag/config (`-cert-dir`, `-nginx-dir`, etc.) so non-root Linux CI runners pass cleanly.
+
 ## Frontend (`web/`) Stack & UX Invariant
 - `web/` uses shadcn/ui v4 primitives backed by `@base-ui/react`: always use the `render={...}` prop (never Radix `asChild`).
 - Default admin workflows to graphical templates with dropdown pickers (machines, certificates, existing inbounds) and live preview; place raw config / manual directive editors inside a collapsible Advanced Mode so routine operations require no hand-written syntax.
@@ -50,6 +58,6 @@
 - Keep existing Phase 1 HTTP APIs (including `GET /api/traffic/logs`) and `internal/pkg/protocol` WebSocket frames backwards-compatible.
 - Before claiming backend or frontend work complete, run and confirm:
   - Backend: `CGO_ENABLED=0 go vet ./...` and `CGO_ENABLED=0 go test -count=1 ./...`
-  - Pre-release race check: `CGO_ENABLED=1 go test -race -count=1 ./internal/agent/ops ./internal/agent/dnsmgr ./internal/agent/tunnel ./internal/server/cluster ./internal/server`
+  - Pre-release race & opaque E2E check: `CGO_ENABLED=0 go vet -tags=e2e_phase3 ./...`, `CGO_ENABLED=1 go test -race -count=1 ./internal/agent/ops ./internal/agent/dnsmgr ./internal/agent/tunnel ./internal/agent/updater ./internal/server/cluster ./internal/server/alert ./internal/server/cert ./internal/server`, and `CGO_ENABLED=0 go test -tags=e2e_phase3 -count=1 -run TestOpaqueE2E ./internal/server`
   - Cross-platform test sockets: on Windows, never assume a single free ephemeral TCP port is bindable on UDP (Hyper-V/WinNAT excluded port ranges); retry/probe paired ports cleanly.
   - Frontend (`web/`): `npx tsc --noEmit`, `node --test src/lib/__tests__/*.test.ts`, and `npm run build`

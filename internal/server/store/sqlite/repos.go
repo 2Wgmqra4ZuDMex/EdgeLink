@@ -1734,6 +1734,9 @@ func (s *Store) DeleteUserGroup(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("%w: user group id is required", domain.ErrInvalidInput)
 	}
+	if id == domain.PendingPlanGroupID {
+		return fmt.Errorf("%w: cannot delete system pending-plan group", domain.ErrForbidden)
+	}
 	res, err := s.writeDB.ExecContext(ctx, `DELETE FROM user_groups WHERE id = ?`, id)
 	if err != nil {
 		return translateErr(err, true)
@@ -1744,6 +1747,9 @@ func (s *Store) DeleteUserGroup(ctx context.Context, id string) error {
 func (s *Store) SetGroupNodes(ctx context.Context, groupID string, nodeIDs []string) error {
 	if groupID == "" {
 		return fmt.Errorf("%w: group id is required", domain.ErrInvalidInput)
+	}
+	if groupID == domain.PendingPlanGroupID && len(nodeIDs) > 0 {
+		return fmt.Errorf("%w: cannot bind nodes to system pending-plan group", domain.ErrForbidden)
 	}
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -1820,18 +1826,30 @@ func (s *Store) ListNodesForUser(ctx context.Context, userID string) ([]domain.N
 // --- Users ---
 
 const userSelectCols = `
-	id, username, email, password_hash, role, group_id, uuid, sub_token,
-	traffic_used_up, traffic_used_down, traffic_limit_bytes, expired_at, banned,
-	created_at, updated_at`
+	id, username, email, password_hash, role, group_id, plan_id, uuid, sub_token,
+	traffic_used_up, traffic_used_down, traffic_limit_bytes,
+	reset_strategy, reset_day, next_traffic_reset_at, last_traffic_reset_at,
+	expired_at, expiry_synced_at, banned, created_at, updated_at`
+
+const userSelectColsAliased = `
+	u.id, u.username, u.email, u.password_hash, u.role, u.group_id, u.plan_id, u.uuid, u.sub_token,
+	u.traffic_used_up, u.traffic_used_down, u.traffic_limit_bytes,
+	u.reset_strategy, u.reset_day, u.next_traffic_reset_at, u.last_traffic_reset_at,
+	u.expired_at, u.expiry_synced_at, u.banned, u.created_at, u.updated_at`
 
 func scanUser(sc scanner) (*domain.User, error) {
 	var (
-		u         domain.User
-		role      string
-		expNs     sql.NullInt64
-		banned    int
-		createdNs int64
-		updatedNs int64
+		u             domain.User
+		role          string
+		planID        sql.NullString
+		resetStrategy string
+		nextResetNs   sql.NullInt64
+		lastResetNs   sql.NullInt64
+		expNs         sql.NullInt64
+		expSyncedNs   sql.NullInt64
+		banned        int
+		createdNs     int64
+		updatedNs     int64
 	)
 	err := sc.Scan(
 		&u.ID,
@@ -1840,12 +1858,18 @@ func scanUser(sc scanner) (*domain.User, error) {
 		&u.PasswordHash,
 		&role,
 		&u.GroupID,
+		&planID,
 		&u.UUID,
 		&u.SubToken,
 		&u.TrafficUsedUp,
 		&u.TrafficUsedDown,
 		&u.TrafficLimitBytes,
+		&resetStrategy,
+		&u.ResetDay,
+		&nextResetNs,
+		&lastResetNs,
 		&expNs,
+		&expSyncedNs,
 		&banned,
 		&createdNs,
 		&updatedNs,
@@ -1854,11 +1878,36 @@ func scanUser(sc scanner) (*domain.User, error) {
 		return nil, err
 	}
 	u.Role = domain.UserRole(role)
+	u.PlanID = strPtrFromNull(planID)
+	if resetStrategy == "" {
+		u.ResetStrategy = domain.ResetStrategyNone
+	} else {
+		u.ResetStrategy = domain.ResetStrategy(resetStrategy)
+	}
+	u.NextTrafficResetAt = nullInt64ToTimePtr(nextResetNs)
+	u.LastTrafficResetAt = nullInt64ToTimePtr(lastResetNs)
 	u.ExpiredAt = nullInt64ToTimePtr(expNs)
+	u.ExpirySyncedAt = nullInt64ToTimePtr(expSyncedNs)
 	u.Banned = intToBool(banned)
 	u.CreatedAt = int64ToTime(createdNs)
 	u.UpdatedAt = int64ToTime(updatedNs)
 	return &u, nil
+}
+
+func validateUserResetFields(u *domain.User) error {
+	if u.ResetStrategy == "" {
+		u.ResetStrategy = domain.ResetStrategyNone
+	}
+	if !u.ResetStrategy.Valid() {
+		return fmt.Errorf("%w: invalid reset_strategy %q", domain.ErrInvalidInput, u.ResetStrategy)
+	}
+	if u.ResetDay < 0 || u.ResetDay > 31 {
+		return fmt.Errorf("%w: reset_day must be between 0 and 31", domain.ErrInvalidInput)
+	}
+	if u.ResetStrategy == domain.ResetStrategyFixedDay && (u.ResetDay < 1 || u.ResetDay > 31) {
+		return fmt.Errorf("%w: fixed_day reset_strategy requires reset_day between 1 and 31", domain.ErrInvalidInput)
+	}
+	return nil
 }
 
 func (s *Store) CreateUser(ctx context.Context, u *domain.User) error {
@@ -1884,6 +1933,9 @@ func (s *Store) CreateUser(ctx context.Context, u *domain.User) error {
 	if !u.Role.Valid() {
 		return fmt.Errorf("%w: invalid user role %q", domain.ErrInvalidInput, u.Role)
 	}
+	if err := validateUserResetFields(u); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	if u.CreatedAt.IsZero() {
 		u.CreatedAt = now
@@ -1894,10 +1946,11 @@ func (s *Store) CreateUser(ctx context.Context, u *domain.User) error {
 
 	const q = `
 		INSERT INTO users (
-			id, username, email, password_hash, role, group_id, uuid, sub_token,
-			traffic_used_up, traffic_used_down, traffic_limit_bytes, expired_at, banned,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			id, username, email, password_hash, role, group_id, plan_id, uuid, sub_token,
+			traffic_used_up, traffic_used_down, traffic_limit_bytes,
+			reset_strategy, reset_day, next_traffic_reset_at, last_traffic_reset_at,
+			expired_at, expiry_synced_at, banned, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.writeDB.ExecContext(
 		ctx, q,
 		u.ID,
@@ -1906,12 +1959,18 @@ func (s *Store) CreateUser(ctx context.Context, u *domain.User) error {
 		u.PasswordHash,
 		string(u.Role),
 		u.GroupID,
+		nullStrFromPtr(u.PlanID),
 		u.UUID,
 		u.SubToken,
 		u.TrafficUsedUp,
 		u.TrafficUsedDown,
 		u.TrafficLimitBytes,
+		string(u.ResetStrategy),
+		u.ResetDay,
+		nullTimeToInt64(u.NextTrafficResetAt),
+		nullTimeToInt64(u.LastTrafficResetAt),
 		nullTimeToInt64(u.ExpiredAt),
+		nullTimeToInt64(u.ExpirySyncedAt),
 		boolToInt(u.Banned),
 		toUnixNano(u.CreatedAt),
 		toUnixNano(u.UpdatedAt),
@@ -1969,9 +2028,7 @@ func (s *Store) GetUserBySubToken(ctx context.Context, token string) (*domain.Us
 
 	tokenHash := crypto.HashToken(token)
 	const qTok = `
-		SELECT u.id, u.username, u.email, u.password_hash, u.role, u.group_id, u.uuid, u.sub_token,
-		       u.traffic_used_up, u.traffic_used_down, u.traffic_limit_bytes, u.expired_at, u.banned,
-		       u.created_at, u.updated_at
+		SELECT ` + userSelectColsAliased + `
 		FROM users u
 		INNER JOIN subscription_tokens st ON st.user_id = u.id
 		WHERE st.token_hash = ? AND st.revoked_at IS NULL`
@@ -2035,13 +2092,21 @@ func (s *Store) UpdateUser(ctx context.Context, u *domain.User) error {
 	if !u.Role.Valid() {
 		return fmt.Errorf("%w: invalid user role %q", domain.ErrInvalidInput, u.Role)
 	}
-	u.UpdatedAt = time.Now().UTC()
+	if err := validateUserResetFields(u); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if u.ExpiredAt == nil || u.ExpiredAt.After(now) {
+		u.ExpirySyncedAt = nil
+	}
+	u.UpdatedAt = now
 
 	const q = `
 		UPDATE users SET
-			username = ?, email = ?, password_hash = ?, role = ?, group_id = ?, uuid = ?,
+			username = ?, email = ?, password_hash = ?, role = ?, group_id = ?, plan_id = ?, uuid = ?,
 			sub_token = ?, traffic_used_up = ?, traffic_used_down = ?, traffic_limit_bytes = ?,
-			expired_at = ?, banned = ?, updated_at = ?
+			reset_strategy = ?, reset_day = ?, next_traffic_reset_at = ?, last_traffic_reset_at = ?,
+			expired_at = ?, expiry_synced_at = ?, banned = ?, updated_at = ?
 		WHERE id = ?`
 	res, err := s.writeDB.ExecContext(
 		ctx, q,
@@ -2050,12 +2115,18 @@ func (s *Store) UpdateUser(ctx context.Context, u *domain.User) error {
 		u.PasswordHash,
 		string(u.Role),
 		u.GroupID,
+		nullStrFromPtr(u.PlanID),
 		u.UUID,
 		u.SubToken,
 		u.TrafficUsedUp,
 		u.TrafficUsedDown,
 		u.TrafficLimitBytes,
+		string(u.ResetStrategy),
+		u.ResetDay,
+		nullTimeToInt64(u.NextTrafficResetAt),
+		nullTimeToInt64(u.LastTrafficResetAt),
 		nullTimeToInt64(u.ExpiredAt),
+		nullTimeToInt64(u.ExpirySyncedAt),
 		boolToInt(u.Banned),
 		toUnixNano(u.UpdatedAt),
 		u.ID,
@@ -2083,11 +2154,10 @@ func (s *Store) ListActiveUsersForInbound(ctx context.Context, inboundID string,
 	}
 	nowNs := clampUnixNanoTime(now).UnixNano()
 	const q = `
-		SELECT u.id, u.username, u.email, u.password_hash, u.role, u.group_id, u.uuid, u.sub_token,
-		       u.traffic_used_up, u.traffic_used_down, u.traffic_limit_bytes, u.expired_at, u.banned,
-		       u.created_at, u.updated_at
+		SELECT ` + userSelectColsAliased + `
 		FROM users u
 		WHERE u.banned = 0
+		  AND u.group_id != ?
 		  AND (u.expired_at IS NULL OR u.expired_at > ?)
 		  AND (u.traffic_limit_bytes <= 0 OR (
 		      MAX(0, u.traffic_used_up) < u.traffic_limit_bytes
@@ -2101,7 +2171,7 @@ func (s *Store) ListActiveUsersForInbound(ctx context.Context, inboundID string,
 		        AND n.inbound_id = ?
 		  )
 		ORDER BY u.created_at ASC, u.id ASC`
-	rows, err := s.readDB.QueryContext(ctx, q, nowNs, inboundID)
+	rows, err := s.readDB.QueryContext(ctx, q, domain.PendingPlanGroupID, nowNs, inboundID)
 	if err != nil {
 		return nil, translateErr(err, false)
 	}
@@ -2838,12 +2908,17 @@ func (s *Store) applyEntitlementGrantTx(ctx context.Context, req domain.GrantReq
 		user.ExpiredAt = &exp
 	}
 
+	if user.ExpiredAt == nil || user.ExpiredAt.After(now) {
+		user.ExpirySyncedAt = nil
+	}
+
 	if _, err := tx.ExecContext(
 		ctx,
-		`UPDATE users SET group_id = ?, traffic_limit_bytes = ?, expired_at = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE users SET group_id = ?, traffic_limit_bytes = ?, expired_at = ?, expiry_synced_at = ?, updated_at = ? WHERE id = ?`,
 		user.GroupID,
 		newLimit,
 		nullTimeToInt64(user.ExpiredAt),
+		nullTimeToInt64(user.ExpirySyncedAt),
 		toUnixNano(now),
 		user.ID,
 	); err != nil {

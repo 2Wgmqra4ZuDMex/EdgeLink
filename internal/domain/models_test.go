@@ -92,4 +92,39 @@ func TestEnumValidators(t *testing.T) {
 	if !IsValidNginxKind(NginxKindHTTPSite) || !IsValidNginxKind(NginxKindStreamSNI) || !IsValidNginxKind(NginxKindSnippet) || IsValidNginxKind("invalid") || IsValidNginxKind("") {
 		t.Fatal("unexpected IsValidNginxKind() result")
 	}
+	if !ResetStrategyNone.Valid() || !ResetStrategyMonthly.Valid() || !ResetStrategyFixedDay.Valid() || ResetStrategy("weekly").Valid() {
+		t.Fatal("unexpected ResetStrategy.Valid() result")
+	}
+	if !PlanAssignModeReplace.Valid() || !PlanAssignModeRenew.Valid() || PlanAssignMode("other").Valid() {
+		t.Fatal("unexpected PlanAssignMode.Valid() result")
+	}
+}
+
+func TestUserPendingPlan(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	future := now.Add(24 * time.Hour)
+
+	pending := User{
+		ID:        "u-pending",
+		GroupID:   PendingPlanGroupID,
+		ExpiredAt: &future,
+		Banned:    false,
+	}
+	if !pending.IsPendingPlan() {
+		t.Fatal("expected IsPendingPlan() == true for PendingPlanGroupID")
+	}
+	if pending.IsActive(now) {
+		t.Fatal("expected IsActive(now) == false for pending-plan user")
+	}
+
+	normal := User{
+		ID:      "u-normal",
+		GroupID: "group-standard",
+	}
+	if normal.IsPendingPlan() {
+		t.Fatal("expected IsPendingPlan() == false for non-pending group")
+	}
+	if !normal.IsActive(now) {
+		t.Fatal("expected IsActive(now) == true for normal user")
+	}
 }

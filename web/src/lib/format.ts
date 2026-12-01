@@ -97,11 +97,19 @@ export function safeJsonParse<T>(raw: string | undefined | null, fallback: T): T
   }
 }
 
-export type DerivedUserStatus = "active" | "banned" | "expired" | "quota_exceeded";
+export type DerivedUserStatus =
+  | "active"
+  | "pending_plan"
+  | "banned"
+  | "expired"
+  | "quota_exceeded";
 
 export function getUserStatus(user: UserResponse, nowMs = Date.now()): DerivedUserStatus {
   if (user.banned) {
     return "banned";
+  }
+  if (user.pending_plan || user.group_id === "system-pending-plan") {
+    return "pending_plan";
   }
   if (user.expired_at > 0 && user.expired_at * 1000 <= nowMs) {
     return "expired";

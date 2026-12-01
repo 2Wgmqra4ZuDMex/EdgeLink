@@ -254,6 +254,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			name:    "alerts_and_monitoring",
 			apply:   applyMigrationV5Alerts,
 		},
+		{
+			version: 6,
+			name:    "portal_and_plans_v6",
+			apply:   applyMigrationV6PortalAndPlans,
+		},
 	}
 
 	for _, m := range migrations {
@@ -433,6 +438,102 @@ func applyMigrationV5Alerts(ctx context.Context, tx *sql.Tx) error {
 	`); err != nil {
 		return fmt.Errorf("sqlite: create alerts tables: %w", err)
 	}
+	return nil
+}
+
+func applyMigrationV6PortalAndPlans(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS portal_settings (
+			id                   INTEGER PRIMARY KEY CHECK (id = 1),
+			enabled              INTEGER NOT NULL DEFAULT 0,
+			portal_path          TEXT NOT NULL DEFAULT '/portal',
+			site_title           TEXT NOT NULL DEFAULT 'EdgeLink',
+			announcement         TEXT NOT NULL DEFAULT '',
+			registration_enabled INTEGER NOT NULL DEFAULT 0,
+			invite_code_enc      TEXT NOT NULL DEFAULT '',
+			timezone             TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+			created_at           INTEGER NOT NULL,
+			updated_at           INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS traffic_reset_logs (
+			id                TEXT PRIMARY KEY,
+			user_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			plan_id           TEXT NULL REFERENCES plans(id) ON DELETE SET NULL,
+			reset_strategy    TEXT NOT NULL DEFAULT 'none',
+			reason            TEXT NOT NULL DEFAULT '',
+			prev_traffic_up   INTEGER NOT NULL DEFAULT 0,
+			prev_traffic_down INTEGER NOT NULL DEFAULT 0,
+			reset_at          INTEGER NOT NULL,
+			created_at        INTEGER NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_traffic_reset_logs_user_time ON traffic_reset_logs(user_id, reset_at DESC);
+	`); err != nil {
+		return fmt.Errorf("sqlite: create portal/reset tables: %w", err)
+	}
+
+	var hasPlans int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'plans'`).Scan(&hasPlans); err != nil {
+		return fmt.Errorf("sqlite: check plans existence: %w", err)
+	}
+	if hasPlans > 0 {
+		planCols, err := tableColumns(ctx, tx, "plans")
+		if err != nil {
+			return fmt.Errorf("sqlite: inspect plans columns: %w", err)
+		}
+		planAdds := []struct {
+			name string
+			ddl  string
+		}{
+			{"description", "ALTER TABLE plans ADD COLUMN description TEXT NOT NULL DEFAULT ''"},
+			{"reset_day", "ALTER TABLE plans ADD COLUMN reset_day INTEGER NOT NULL DEFAULT 0"},
+			{"sort_order", "ALTER TABLE plans ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"},
+		}
+		for _, col := range planAdds {
+			if planCols[col.name] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("sqlite: add plans.%s: %w", col.name, err)
+			}
+		}
+	}
+
+	var hasUsers int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'`).Scan(&hasUsers); err != nil {
+		return fmt.Errorf("sqlite: check users existence: %w", err)
+	}
+	if hasUsers > 0 {
+		userCols, err := tableColumns(ctx, tx, "users")
+		if err != nil {
+			return fmt.Errorf("sqlite: inspect users columns: %w", err)
+		}
+		userAdds := []struct {
+			name string
+			ddl  string
+		}{
+			{"plan_id", "ALTER TABLE users ADD COLUMN plan_id TEXT NULL REFERENCES plans(id) ON DELETE SET NULL"},
+			{"reset_strategy", "ALTER TABLE users ADD COLUMN reset_strategy TEXT NOT NULL DEFAULT 'none'"},
+			{"reset_day", "ALTER TABLE users ADD COLUMN reset_day INTEGER NOT NULL DEFAULT 0"},
+			{"next_traffic_reset_at", "ALTER TABLE users ADD COLUMN next_traffic_reset_at INTEGER NULL"},
+			{"last_traffic_reset_at", "ALTER TABLE users ADD COLUMN last_traffic_reset_at INTEGER NULL"},
+			{"expiry_synced_at", "ALTER TABLE users ADD COLUMN expiry_synced_at INTEGER NULL"},
+		}
+		for _, col := range userAdds {
+			if userCols[col.name] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("sqlite: add users.%s: %w", col.name, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			CREATE INDEX IF NOT EXISTS idx_users_next_reset ON users(next_traffic_reset_at);
+			CREATE INDEX IF NOT EXISTS idx_users_plan ON users(plan_id);
+		`); err != nil {
+			return fmt.Errorf("sqlite: create users v6 indexes: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -822,23 +923,31 @@ CREATE TABLE IF NOT EXISTS user_groups (
 
 -- 13. users
 CREATE TABLE IF NOT EXISTS users (
-	id                  TEXT PRIMARY KEY,
-	username            TEXT NOT NULL UNIQUE,
-	email               TEXT NOT NULL DEFAULT '',
-	password_hash       TEXT NOT NULL DEFAULT '',
-	role                TEXT NOT NULL DEFAULT 'member',
-	group_id            TEXT NOT NULL REFERENCES user_groups(id) ON DELETE RESTRICT,
-	uuid                TEXT NOT NULL UNIQUE,
-	sub_token           TEXT NOT NULL UNIQUE,
-	traffic_used_up     INTEGER NOT NULL DEFAULT 0,
-	traffic_used_down   INTEGER NOT NULL DEFAULT 0,
-	traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
-	expired_at          INTEGER NULL,
-	banned              INTEGER NOT NULL DEFAULT 0,
-	created_at          INTEGER NOT NULL,
-	updated_at          INTEGER NOT NULL
+	id                    TEXT PRIMARY KEY,
+	username              TEXT NOT NULL UNIQUE,
+	email                 TEXT NOT NULL DEFAULT '',
+	password_hash         TEXT NOT NULL DEFAULT '',
+	role                  TEXT NOT NULL DEFAULT 'member',
+	group_id              TEXT NOT NULL REFERENCES user_groups(id) ON DELETE RESTRICT,
+	plan_id               TEXT NULL REFERENCES plans(id) ON DELETE SET NULL,
+	uuid                  TEXT NOT NULL UNIQUE,
+	sub_token             TEXT NOT NULL UNIQUE,
+	traffic_used_up       INTEGER NOT NULL DEFAULT 0,
+	traffic_used_down     INTEGER NOT NULL DEFAULT 0,
+	traffic_limit_bytes   INTEGER NOT NULL DEFAULT 0,
+	reset_strategy        TEXT NOT NULL DEFAULT 'none',
+	reset_day             INTEGER NOT NULL DEFAULT 0,
+	next_traffic_reset_at INTEGER NULL,
+	last_traffic_reset_at INTEGER NULL,
+	expired_at            INTEGER NULL,
+	expiry_synced_at      INTEGER NULL,
+	banned                INTEGER NOT NULL DEFAULT 0,
+	created_at            INTEGER NOT NULL,
+	updated_at            INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_users_group_active ON users(group_id, banned, expired_at);
+CREATE INDEX IF NOT EXISTS idx_users_next_reset ON users(next_traffic_reset_at);
+CREATE INDEX IF NOT EXISTS idx_users_plan ON users(plan_id);
 
 -- 14. group_nodes
 CREATE TABLE IF NOT EXISTS group_nodes (
@@ -889,12 +998,15 @@ CREATE INDEX IF NOT EXISTS idx_traffic_reports_machine ON traffic_reports(machin
 CREATE TABLE IF NOT EXISTS plans (
 	id                  TEXT PRIMARY KEY,
 	name                TEXT NOT NULL,
+	description         TEXT NOT NULL DEFAULT '',
 	group_id            TEXT NOT NULL REFERENCES user_groups(id) ON DELETE RESTRICT,
 	traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
 	reset_strategy      TEXT NOT NULL DEFAULT 'none',
+	reset_day           INTEGER NOT NULL DEFAULT 0,
 	duration_days       INTEGER NOT NULL DEFAULT 0,
 	price_cents         INTEGER NOT NULL DEFAULT 0,
 	currency            TEXT NOT NULL DEFAULT 'USD',
+	sort_order          INTEGER NOT NULL DEFAULT 0,
 	visible             INTEGER NOT NULL DEFAULT 1,
 	created_at          INTEGER NOT NULL,
 	updated_at          INTEGER NOT NULL
@@ -938,4 +1050,32 @@ CREATE TABLE IF NOT EXISTS entitlement_grants (
 	UNIQUE(source_type, source_id)
 );
 CREATE INDEX IF NOT EXISTS idx_entitlement_grants_user ON entitlement_grants(user_id, applied_at DESC);
+
+-- 22. portal_settings
+CREATE TABLE IF NOT EXISTS portal_settings (
+	id                   INTEGER PRIMARY KEY CHECK (id = 1),
+	enabled              INTEGER NOT NULL DEFAULT 0,
+	portal_path          TEXT NOT NULL DEFAULT '/portal',
+	site_title           TEXT NOT NULL DEFAULT 'EdgeLink',
+	announcement         TEXT NOT NULL DEFAULT '',
+	registration_enabled INTEGER NOT NULL DEFAULT 0,
+	invite_code_enc      TEXT NOT NULL DEFAULT '',
+	timezone             TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+	created_at           INTEGER NOT NULL,
+	updated_at           INTEGER NOT NULL
+);
+
+-- 23. traffic_reset_logs
+CREATE TABLE IF NOT EXISTS traffic_reset_logs (
+	id                TEXT PRIMARY KEY,
+	user_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	plan_id           TEXT NULL REFERENCES plans(id) ON DELETE SET NULL,
+	reset_strategy    TEXT NOT NULL DEFAULT 'none',
+	reason            TEXT NOT NULL DEFAULT '',
+	prev_traffic_up   INTEGER NOT NULL DEFAULT 0,
+	prev_traffic_down INTEGER NOT NULL DEFAULT 0,
+	reset_at          INTEGER NOT NULL,
+	created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_reset_logs_user_time ON traffic_reset_logs(user_id, reset_at DESC);
 `

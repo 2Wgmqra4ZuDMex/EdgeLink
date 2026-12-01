@@ -148,6 +148,9 @@ func checkEligibility(user domain.User, tok *domain.SubscriptionToken, now time.
 	if user.Banned {
 		return fmt.Errorf("%w: user banned", domain.ErrForbidden)
 	}
+	if user.IsPendingPlan() {
+		return fmt.Errorf("%w: pending plan assignment", domain.ErrForbidden)
+	}
 	if user.ExpiredAt != nil && !user.ExpiredAt.After(now) {
 		return fmt.Errorf("%w: user expired", domain.ErrForbidden)
 	}

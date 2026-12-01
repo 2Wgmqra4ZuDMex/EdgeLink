@@ -2,7 +2,7 @@ import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "@/components/layout/app-shell";
 import { Spinner } from "@/components/ui/spinner";
-import { useAuth } from "@/context/auth-context";
+import { AuthProvider, useAuth } from "@/context/auth-context";
 
 const SetupPage = lazy(() =>
   import("@/pages/setup-page").then((m) => ({ default: m.SetupPage })),
@@ -31,6 +31,9 @@ const InboundsPage = lazy(() =>
 const TunnelsPage = lazy(() =>
   import("@/pages/tunnels-page").then((m) => ({ default: m.TunnelsPage })),
 );
+const PlansPage = lazy(() =>
+  import("@/pages/plans-page").then((m) => ({ default: m.PlansPage })),
+);
 const GroupsPage = lazy(() =>
   import("@/pages/groups-page").then((m) => ({ default: m.GroupsPage })),
 );
@@ -53,7 +56,7 @@ function PageFallback() {
   );
 }
 
-export function App() {
+function AdminRoutes() {
   const { state } = useAuth();
 
   if (state.status === "loading") {
@@ -99,6 +102,7 @@ export function App() {
           <Route path="/inbounds" element={<InboundsPage />} />
           <Route path="/tunnels" element={<TunnelsPage />} />
           <Route path="/nodes-groups" element={<Navigate to="/inbounds" replace />} />
+          <Route path="/plans" element={<PlansPage />} />
           <Route path="/users" element={<UsersPage />} />
           <Route path="/groups" element={<GroupsPage />} />
           <Route path="/traffic" element={<TrafficLogsPage />} />
@@ -107,6 +111,14 @@ export function App() {
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Suspense>
+  );
+}
+
+export function App() {
+  return (
+    <AuthProvider>
+      <AdminRoutes />
+    </AuthProvider>
   );
 }
 

@@ -25,6 +25,7 @@ import (
 	"edgelink/internal/agent/coredriver"
 	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/firewall"
+	"edgelink/internal/agent/nettune"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/agent/ops"
 	"edgelink/internal/agent/tunnel"
@@ -59,6 +60,8 @@ func main() {
 		unboundConfFlag        string
 		unboundManagedConfFlag string
 		unboundAutoInstallFlag bool
+		netTuneConfFlag        string
+		netTuneModulesConfFlag string
 		allowOpsSSHFlag        bool
 		allowSelfUpdateFlag    bool
 	)
@@ -86,6 +89,8 @@ func main() {
 	flag.StringVar(&unboundConfFlag, "unbound-conf", "", "Path to host unbound.conf (env: UNBOUND_CONF, default: /etc/unbound/unbound.conf)")
 	flag.StringVar(&unboundManagedConfFlag, "unbound-managed-conf", "", "Path to EdgeLink-managed Unbound config file (env: UNBOUND_MANAGED_CONF, default: /etc/unbound/unbound.conf.d/zz-edgelink.conf)")
 	flag.BoolVar(&unboundAutoInstallFlag, "unbound-auto-install", defaultUnboundAutoInstall, "Automatically install unbound on Linux when unbound_local DNS mode is pushed (env: UNBOUND_AUTO_INSTALL)")
+	flag.StringVar(&netTuneConfFlag, "nettune-conf", "", "Path to EdgeLink-managed sysctl drop-in file (env: NETTUNE_CONF, default: /etc/sysctl.d/99-edgelink-net-tune.conf)")
+	flag.StringVar(&netTuneModulesConfFlag, "nettune-modules-conf", "", "Path to EdgeLink-managed BBR modules-load file (env: NETTUNE_MODULES_CONF, default: /etc/modules-load.d/edgelink-bbr.conf)")
 	flag.BoolVar(&allowOpsSSHFlag, "allow-ops-ssh", defaultAllowOpsSSH, "Allow Center-initiated Web PTY and 127.0.0.1:22 reverse SSH ops sessions (env: ALLOW_OPS_SSH)")
 	flag.BoolVar(&allowSelfUpdateFlag, "allow-self-update", defaultAllowSelfUpdate, "Allow Center-initiated fail-closed agent self-update (env: ALLOW_SELF_UPDATE)")
 	flag.Parse()
@@ -108,6 +113,8 @@ func main() {
 	unboundBin := firstNonEmpty(unboundBinFlag, os.Getenv("UNBOUND_BIN"), "unbound")
 	unboundConf := firstNonEmpty(unboundConfFlag, os.Getenv("UNBOUND_CONF"), "/etc/unbound/unbound.conf")
 	unboundManagedConf := firstNonEmpty(unboundManagedConfFlag, os.Getenv("UNBOUND_MANAGED_CONF"), "/etc/unbound/unbound.conf.d/zz-edgelink.conf")
+	netTuneConf := firstNonEmpty(netTuneConfFlag, os.Getenv("NETTUNE_CONF"), "/etc/sysctl.d/99-edgelink-net-tune.conf")
+	netTuneModulesConf := firstNonEmpty(netTuneModulesConfFlag, os.Getenv("NETTUNE_MODULES_CONF"), "/etc/modules-load.d/edgelink-bbr.conf")
 
 	if serverURL == "" {
 		fmt.Fprintln(os.Stderr, "edgelink-agent: -server-url (or SERVER_URL/EDGELINK_SERVER) is required")
@@ -153,6 +160,12 @@ func main() {
 		AutoInstall:     &unboundAutoInstallFlag,
 	})
 
+	netTuneMgr := nettune.NewHostManager(nettune.Config{
+		ConfPath:        netTuneConf,
+		ModulesConfPath: netTuneModulesConf,
+		StateDir:        stateDir,
+	})
+
 	opsExec := ops.NewExecutor(ops.Config{
 		ServerURL:    serverURL,
 		MachineToken: machineToken,
@@ -194,6 +207,7 @@ func main() {
 		Nginx:             nginxMgr,
 		CertDir:           certDir,
 		DNS:               dnsMgr,
+		NetTune:           netTuneMgr,
 		Tunnel:            tunnelMgr,
 		Ops:               opsExec,
 		Updater:           agUpdater,

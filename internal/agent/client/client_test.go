@@ -25,6 +25,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"edgelink/internal/agent/dnsmgr"
+	"edgelink/internal/agent/nettune"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/agent/updater"
 	"edgelink/internal/domain"
@@ -3208,4 +3209,152 @@ func TestClient_CertDirRemappingAndTraversalSafety(t *testing.T) {
 	if err != nil || string(gotKey) != "KEY-DATA" {
 		t.Fatalf("remapped key mismatch: %q (err=%v)", string(gotKey), err)
 	}
+}
+
+type mockNetTuneManager struct {
+	mu       sync.Mutex
+	calls    int
+	last     *protocol.DesiredNetTune
+	applyErr error
+	outcome  nettune.ApplyOutcome
+	live     nettune.LiveStatus
+}
+
+func (m *mockNetTuneManager) Apply(_ context.Context, desired *protocol.DesiredNetTune) (nettune.ApplyOutcome, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if desired != nil {
+		cp := *desired
+		m.last = &cp
+	} else {
+		m.last = nil
+	}
+	if m.applyErr != nil {
+		return m.outcome, m.applyErr
+	}
+	out := m.outcome
+	if out.SHA256 == "" && desired != nil {
+		out.SHA256 = desired.SHA256
+	}
+	return out, nil
+}
+
+func (m *mockNetTuneManager) LiveStatus(_ context.Context) nettune.LiveStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.live
+}
+
+func TestClient_NetTuneNonFatalPersistenceAndTelemetry(t *testing.T) {
+	hub := newMockHub(t)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+
+	drv := &mockDriver{}
+	ntMock := &mockNetTuneManager{
+		applyErr: errors.New("sysctl failed in container"),
+		outcome:  nettune.ApplyOutcome{RolledBack: true},
+		live: nettune.LiveStatus{
+			Profile: "bbr_fq",
+			CC:      "bbr",
+			Qdisc:   "fq",
+			RmemMax: 16777216,
+			Note:    "fallback note",
+		},
+	}
+
+	cl, err := NewClient(Config{
+		ServerURL:         hub.url,
+		MachineToken:      "tok-nettune",
+		StatePath:         stateFile,
+		HeartbeatInterval: 80 * time.Millisecond,
+		TrafficInterval:   5 * time.Second,
+		ReconnectMin:      30 * time.Millisecond,
+		ReconnectMax:      100 * time.Millisecond,
+		Dialer:            hub.dialer(),
+		NetTune:           ntMock,
+	}, drv)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- cl.Run(ctx) }()
+
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
+	}, "auth.hello")
+
+	// 1. Even when NetTune fails, sing-box startup MUST NOT be blocked and apply.result must be "applied" with net_tune step warning.
+	cfg1 := []byte(`{"inbounds":[{"tag":"vless-1"}]}`)
+	sha1 := shaHex(cfg1)
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		NetTune:        &protocol.DesiredNetTune{Profile: "bbr_fq", SHA256: "nt-sha-1"},
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfg1, SHA256: sha1},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
+	}, "apply.result v1")
+
+	res1, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[0])
+	if res1.Status != "applied" || res1.AppliedVersion != 1 {
+		t.Fatalf("expected sing-box applied even if nettune warns, got %+v", res1)
+	}
+	if res1.Steps["net_tune"].Status != "warning" {
+		t.Fatalf("expected net_tune step status=warning, got %+v", res1.Steps["net_tune"])
+	}
+	_, running, _, _ := drv.snapshot()
+	if !running {
+		t.Fatal("expected sing-box running despite nettune failure")
+	}
+
+	// 2. Next sync succeeds and persists NetTuneSHA256 in state.json.
+	ntMock.mu.Lock()
+	ntMock.applyErr = nil
+	ntMock.outcome = nettune.ApplyOutcome{Changed: true, SHA256: "nt-sha-2"}
+	ntMock.mu.Unlock()
+
+	hub.sendToLatest(t, protocol.TypeSyncDesiredState, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 2,
+		NetTune:        &protocol.DesiredNetTune{Profile: "bbr_cake", SHA256: "nt-sha-2"},
+		Singbox:        &protocol.DesiredSingbox{ConfigJSON: cfg1, SHA256: sha1},
+	})
+	waitCond(t, 3*time.Second, func() bool {
+		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
+	}, "apply.result v2")
+
+	res2, _ := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[1])
+	if res2.Steps["net_tune"].Status != "ok" {
+		t.Fatalf("expected net_tune step status=ok, got %+v", res2.Steps["net_tune"])
+	}
+
+	rawState, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read state.json: %v", err)
+	}
+	var st LocalState
+	if err := json.Unmarshal(rawState, &st); err != nil {
+		t.Fatalf("unmarshal state.json: %v", err)
+	}
+	if st.NetTuneSHA256 != "nt-sha-2" {
+		t.Fatalf("expected NetTuneSHA256='nt-sha-2' persisted in state.json, got %q", st.NetTuneSHA256)
+	}
+
+	// 3. HeartbeatTelemetryPayload includes live NetTune* fields.
+	waitCond(t, 3*time.Second, func() bool {
+		for _, env := range hub.findEnvelopes(protocol.TypeHeartbeatTelemetry) {
+			hb, err := protocol.DecodePayload[protocol.HeartbeatTelemetryPayload](env)
+			if err == nil && hb.NetTuneProfile == "bbr_fq" && hb.NetTuneCC == "bbr" &&
+				hb.NetTuneQdisc == "fq" && hb.NetTuneRmemMax == 16777216 && hb.NetTuneNote == "fallback note" {
+				return true
+			}
+		}
+		return false
+	}, "heartbeat telemetry includes NetTune fields")
+
+	cancel()
+	_ = cl.Close()
+	<-done
 }

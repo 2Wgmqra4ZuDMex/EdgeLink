@@ -29,6 +29,7 @@ import (
 
 	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/agent/firewall"
+	"edgelink/internal/agent/nettune"
 	"edgelink/internal/agent/nginx"
 	"edgelink/internal/agent/tunnel"
 	"edgelink/internal/agent/updater"
@@ -53,6 +54,7 @@ type LocalState struct {
 	SingboxSHA256  string                          `json:"singbox_sha256"`
 	NginxSHA256    string                          `json:"nginx_sha256,omitempty"`
 	DNSSHA256      string                          `json:"dns_sha256,omitempty"`
+	NetTuneSHA256  string                          `json:"net_tune_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
 	Tunnels        []protocol.DesiredTunnel        `json:"tunnels,omitempty"`
@@ -87,6 +89,7 @@ type Config struct {
 	NginxLogDirs       []string
 	CertDir            string
 	DNS                dnsmgr.Manager
+	NetTune            nettune.Manager
 	Tunnel             tunnel.Manager
 	Ops                OpsExecutor
 	Updater            updater.Updater
@@ -111,6 +114,7 @@ type Client struct {
 	nginxLogDirs  []string
 	certDir       string
 	dnsMgr        dnsmgr.Manager
+	netTuneMgr    nettune.Manager
 	tunnelMgr     tunnel.Manager
 	ops           OpsExecutor
 	updater       updater.Updater
@@ -276,6 +280,7 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 		nginxLogDirs: append([]string(nil), cfg.NginxLogDirs...),
 		certDir:      strings.TrimSpace(cfg.CertDir),
 		dnsMgr:       cfg.DNS,
+		netTuneMgr:   cfg.NetTune,
 		tunnelMgr:  cfg.Tunnel,
 		ops:        cfg.Ops,
 		updater:    cfg.Updater,
@@ -705,6 +710,10 @@ func (c *Client) defaultTelemetry(ctx context.Context) protocol.HeartbeatTelemet
 	if c.tunnelMgr != nil {
 		tunnels = c.tunnelMgr.Telemetry()
 	}
+	var nt nettune.LiveStatus
+	if c.netTuneMgr != nil {
+		nt = c.netTuneMgr.LiveStatus(ctx)
+	}
 	return protocol.HeartbeatTelemetryPayload{
 		UptimeSec:      int64(time.Since(c.startedAt).Seconds()),
 		NginxAlive:     c.queryNginxAlive(ctx),
@@ -712,6 +721,11 @@ func (c *Client) defaultTelemetry(ctx context.Context) protocol.HeartbeatTelemet
 		DNSAlive:       c.queryDNSAlive(ctx),
 		AppliedVersion: c.getAppliedVersion(),
 		Tunnels:        tunnels,
+		NetTuneProfile: nt.Profile,
+		NetTuneCC:      nt.CC,
+		NetTuneQdisc:   nt.Qdisc,
+		NetTuneRmemMax: nt.RmemMax,
+		NetTuneNote:    nt.Note,
 	}
 }
 
@@ -1021,6 +1035,47 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
+	var nextNetTuneSHA string
+	if c.netTuneMgr != nil {
+		desiredNetTuneSHA := nettune.HashDesiredNetTune(payload.NetTune)
+		c.stateMu.Lock()
+		curNetTuneSHA := c.state.NetTuneSHA256
+		c.stateMu.Unlock()
+		nextNetTuneSHA = curNetTuneSHA
+
+		if desiredNetTuneSHA == curNetTuneSHA {
+			steps["net_tune"] = protocol.ApplyStepResult{
+				Status:     "skipped",
+				DurationMS: 0,
+			}
+		} else {
+			ntStart := time.Now()
+			outcome, err := c.netTuneMgr.Apply(ctx, payload.NetTune)
+			dur := time.Since(ntStart).Milliseconds()
+			if err != nil {
+				steps["net_tune"] = protocol.ApplyStepResult{
+					Status:     "warning",
+					DurationMS: dur,
+					Error:      err.Error(),
+				}
+				c.logf("client: net_tune apply warning: %v", err)
+			} else {
+				nextNetTuneSHA = outcome.SHA256
+				if nextNetTuneSHA == "" && outcome.Skipped && desiredNetTuneSHA != "" {
+					nextNetTuneSHA = desiredNetTuneSHA
+				}
+				stepStatus := "ok"
+				if outcome.Skipped {
+					stepStatus = "skipped"
+				}
+				steps["net_tune"] = protocol.ApplyStepResult{
+					Status:     stepStatus,
+					DurationMS: dur,
+				}
+			}
+		}
+	}
+
 	rollbackPreSingbox := func() {
 		if tunnelsReconciled && c.tunnelMgr != nil {
 			if rbErr := c.tunnelMgr.Reconcile(ctx, prevTunnels); rbErr != nil {
@@ -1042,6 +1097,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
+		}
+		if c.netTuneMgr != nil {
+			c.state.NetTuneSHA256 = nextNetTuneSHA
 		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
@@ -1111,6 +1169,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
 		}
+		if c.netTuneMgr != nil {
+			c.state.NetTuneSHA256 = nextNetTuneSHA
+		}
 		if certsSHA != "" {
 			c.state.CertsSHA256 = certsSHA
 		} else if len(payload.Certs) == 0 {
@@ -1159,6 +1220,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	}
 	if c.dnsMgr != nil {
 		c.state.DNSSHA256 = nextDNSSHA
+	}
+	if c.netTuneMgr != nil {
+		c.state.NetTuneSHA256 = nextNetTuneSHA
 	}
 	if certsSHA != "" {
 		c.state.CertsSHA256 = certsSHA
@@ -1450,6 +1514,7 @@ type localStateEnvelope struct {
 	SingboxSHA256  string                          `json:"singbox_sha256"`
 	NginxSHA256    string                          `json:"nginx_sha256,omitempty"`
 	DNSSHA256      string                          `json:"dns_sha256,omitempty"`
+	NetTuneSHA256  string                          `json:"net_tune_sha256,omitempty"`
 	CertsSHA256    string                          `json:"certs_sha256,omitempty"`
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
 	Tunnels        []protocol.DesiredTunnel        `json:"tunnels,omitempty"`
@@ -1463,6 +1528,7 @@ func (c *Client) persistStateLocked() error {
 		SingboxSHA256:  c.state.SingboxSHA256,
 		NginxSHA256:    c.state.NginxSHA256,
 		DNSSHA256:      c.state.DNSSHA256,
+		NetTuneSHA256:  c.state.NetTuneSHA256,
 		CertsSHA256:    c.state.CertsSHA256,
 		PortHops:       c.state.PortHops,
 		Tunnels:        c.state.Tunnels,

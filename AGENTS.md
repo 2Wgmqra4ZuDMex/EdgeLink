@@ -1,12 +1,13 @@
 # EdgeLink Workspace Rules
 
-## Terminology & Communication
+## Workflow, Terminology & Communication
 - Follow [GLOSSARY.md](./GLOSSARY.md) domain terms consistently.
 - When communicating in Chinese, refer to `edgelink-server` as **中心节点 / 中心服务器** and `edgelink-agent` as **边缘节点 / 边缘服务器** (avoid Master/Slave).
-- When presenting plans, task prompts, or architecture trade-offs to the user in Chinese, summarize user-visible capabilities, affected servers, and safety guardrails in plain everyday Chinese instead of raw English or code jargon.
+- For any multi-file feature or non-trivial change, always present a clear plan first and wait for explicit user approval (including execution mode preference, e.g. inline vs `/teamwork`) before editing code—never jump straight into coding immediately after clarifying questions.
+- When presenting plans, task prompts, workflow/execution choices, or architecture trade-offs to the user in Chinese, translate everything into concrete everyday Chinese (**管理员怎么操作 / 用户看到什么 / 影响哪台服务器 / 安全护栏**)—never leave untranslated workflow or code jargon (such as `Native`, `Subagent-driven`, `Task 1-7`, SQL columns, or internal file names) in user-facing summaries or choices.
 
 ## Public Repository & Secret Hygiene
-- This Git repository is public. Never commit `.env`, private SSH keys, `MASTER_SECRET`, DNS provider API tokens, or local `.agents/` files.
+- This Git repository is public. Never commit `.env`, private SSH keys, `MASTER_SECRET`, DNS provider API tokens, local `.agents/` files, or local planning drafts under `docs/superpowers/`.
 - Never print `MASTER_SECRET`, private keys, or provider tokens into chat responses, commit messages, logs, or documentation.
 
 ## Proxy Core (`sing-box`) Build Invariant
@@ -50,6 +51,11 @@
 - Nginx `HTTPSecurityPolicy` must validate CIDRs via `netip`, preserve byte-exact output when unset, and bound access log analysis (`<= 4 MiB` tail read within allowlisted log directories).
 - Never hardcode root-only paths (`/etc/edgelink/...`, `/var/log/...`) in Agent tests or CLI defaults without an overridable flag/config (`-cert-dir`, `-nginx-dir`, etc.) so non-root Linux CI runners pass cleanly.
 
+## User Self-Service Portal (`/portal`), Plans & Monthly Reset Invariant
+- Keep `/portal` disabled by default (`portal_settings.enabled = 0`) so `/` and disabled `/portal` return stealth `404`. When enabled, `/portal` HTML/JS/API must **never** expose `ADMIN_PATH`, `window.__EDGELINK_ADMIN_PATH__`, or plaintext `invite_code`, and must strictly isolate member sessions (`edgelink_portal_session`, domain-separated HMAC key, `aud: "edgelink_portal"`, `pwd_fp` password-change invalidation) from admin sessions (`401` across boundaries).
+- Create the `system-pending-plan` group lazily via `EnsurePendingPlanGroup` (never pre-seeded in migrations so existing group-count tests stay valid), forbid deleting it or binding nodes to it, exclude pending-plan users from `ListActiveUsersForInbound` and `/sub/{token}` (`403`), and keep `/portal/api/nodes` strictly redacted (never exposing `public_ip`, `server_addr`, `server_port`, `machine_id`, or `telemetry_json`).
+- Monthly traffic reset scheduling (`internal/server/lifecycle`) must embed `_ "time/tzdata"` with Windows-safe timezone fallback (`Asia/Shanghai`), preserve the user's anchor `reset_day` across short/leap months (`Jan 31 -> Feb 28/29 -> Mar 31`), jump cleanly past multi-month downtime in a single reset, and sync newly expired users exactly once per expiry cycle (`expiry_synced_at`, cleared on renewal).
+
 ## Frontend (`web/`) Stack & UX Invariant
 - `web/` uses shadcn/ui v4 primitives backed by `@base-ui/react`: always use the `render={...}` prop (never Radix `asChild`).
 - Default admin workflows to graphical templates with dropdown pickers (machines, certificates, existing inbounds) and live preview; place raw config / manual directive editors inside a collapsible Advanced Mode so routine operations require no hand-written syntax.
@@ -58,6 +64,6 @@
 - Keep existing Phase 1 HTTP APIs (including `GET /api/traffic/logs`) and `internal/pkg/protocol` WebSocket frames backwards-compatible.
 - Before claiming backend or frontend work complete, run and confirm:
   - Backend: `CGO_ENABLED=0 go vet ./...` and `CGO_ENABLED=0 go test -count=1 ./...`
-  - Pre-release race & opaque E2E check: `CGO_ENABLED=0 go vet -tags=e2e_phase3 ./...`, `CGO_ENABLED=1 go test -race -count=1 ./internal/agent/ops ./internal/agent/dnsmgr ./internal/agent/tunnel ./internal/agent/updater ./internal/server/cluster ./internal/server/alert ./internal/server/cert ./internal/server`, and `CGO_ENABLED=0 go test -tags=e2e_phase3 -count=1 -run TestOpaqueE2E ./internal/server`
+  - Pre-release race & opaque E2E check: `CGO_ENABLED=0 go vet -tags=e2e_phase3 ./...`, `CGO_ENABLED=0 go vet -tags=e2e_portal ./...`, `CGO_ENABLED=1 go test -race -count=1 ./internal/agent/ops ./internal/agent/dnsmgr ./internal/agent/tunnel ./internal/agent/updater ./internal/server/lifecycle ./internal/server/api ./internal/server/store/sqlite ./internal/server/cluster ./internal/server/alert ./internal/server/cert ./internal/server/sub ./internal/server`, `CGO_ENABLED=0 go test -tags=e2e_phase3 -count=1 -run TestOpaqueE2E ./internal/server`, and `CGO_ENABLED=0 go test -tags=e2e_portal -count=1 -run TestOpaquePortalE2E ./internal/server`
   - Cross-platform test sockets: on Windows, never assume a single free ephemeral TCP port is bindable on UDP (Hyper-V/WinNAT excluded port ranges); retry/probe paired ports cleanly.
   - Frontend (`web/`): `npx tsc --noEmit`, `node --test src/lib/__tests__/*.test.ts`, and `npm run build`

@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "@/components/layout/app-shell";
 import { Spinner } from "@/components/ui/spinner";
 import { AuthProvider, useAuth } from "@/context/auth-context";
@@ -28,8 +28,11 @@ const NginxPage = lazy(() =>
 const InboundsPage = lazy(() =>
   import("@/pages/inbounds-page").then((m) => ({ default: m.InboundsPage })),
 );
-const TunnelsPage = lazy(() =>
-  import("@/pages/tunnels-page").then((m) => ({ default: m.TunnelsPage })),
+const RoutesPage = lazy(() =>
+  import("@/pages/routes-page").then((m) => ({ default: m.RoutesPage })),
+);
+const OutboundsPage = lazy(() =>
+  import("@/pages/outbounds-page").then((m) => ({ default: m.OutboundsPage })),
 );
 const PlansPage = lazy(() =>
   import("@/pages/plans-page").then((m) => ({ default: m.PlansPage })),
@@ -54,6 +57,19 @@ function PageFallback() {
       <span>正在加载页面...</span>
     </div>
   );
+}
+
+function TunnelsRedirect() {
+  const location = useLocation();
+  const params = new URLSearchParams(location.search);
+  const tab = params.get("tab");
+  if (tab === "routes") {
+    params.delete("tab");
+    const qs = params.toString();
+    return <Navigate to={`/routes${qs ? `?${qs}` : ""}`} replace />;
+  }
+  const qs = params.toString();
+  return <Navigate to={`/outbounds${qs ? `?${qs}` : ""}`} replace />;
 }
 
 function AdminRoutes() {
@@ -100,7 +116,9 @@ function AdminRoutes() {
           <Route path="/certificates" element={<CertificatesPage />} />
           <Route path="/nginx" element={<NginxPage />} />
           <Route path="/inbounds" element={<InboundsPage />} />
-          <Route path="/tunnels" element={<TunnelsPage />} />
+          <Route path="/routes" element={<RoutesPage />} />
+          <Route path="/outbounds" element={<OutboundsPage />} />
+          <Route path="/tunnels" element={<TunnelsRedirect />} />
           <Route path="/nodes-groups" element={<Navigate to="/inbounds" replace />} />
           <Route path="/plans" element={<PlansPage />} />
           <Route path="/users" element={<UsersPage />} />

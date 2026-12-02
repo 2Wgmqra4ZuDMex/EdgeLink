@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ActivityIcon,
@@ -86,10 +86,40 @@ import type {
   MachineTelemetry,
   OpsAuditLog,
   ReleaseInfo,
+  ReverseTunnel,
+  TunnelTelemetry,
 } from "@/types/api";
+
+function formatTunnelStateText(
+  tun: ReverseTunnel,
+  live?: TunnelTelemetry,
+): string {
+  const effectiveStatus = live?.status || tun.status;
+  let statusText: string;
+  switch (effectiveStatus) {
+    case "connected":
+      statusText = "已连接";
+      break;
+    case "connecting":
+    case "reconnecting":
+      statusText = "连接中";
+      break;
+    case "error":
+    case "failed":
+      statusText = "异常";
+      break;
+    default:
+      statusText = effectiveStatus || "待连接";
+      break;
+  }
+  const effectiveLatency =
+    live && live.latency_ms > 0 ? live.latency_ms : tun.latency_ms;
+  return effectiveLatency > 0 ? `${statusText} ${effectiveLatency}ms` : statusText;
+}
 
 export function MachinesPage() {
   const [machines, setMachines] = useState<Machine[]>([]);
+  const [reverseTunnels, setReverseTunnels] = useState<ReverseTunnel[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [reloadingNginxId, setReloadingNginxId] = useState<string | null>(null);
@@ -111,11 +141,13 @@ export function MachinesPage() {
   const loadMachines = useCallback(async () => {
     setLoading(true);
     try {
-      const [list, release] = await Promise.all([
+      const [list, release, tunnelList] = await Promise.all([
         api.machines.list(),
         api.releases.latest().catch(() => null),
+        api.reverseTunnels.list().catch(() => [] as ReverseTunnel[]),
       ]);
       setMachines(list);
+      setReverseTunnels(tunnelList);
       if (release) {
         setLatestRelease(release);
       }
@@ -212,6 +244,37 @@ export function MachinesPage() {
     }
   };
 
+  const machineMap = useMemo(
+    () => new Map(machines.map((m) => [m.id, m])),
+    [machines],
+  );
+
+  const liveTunnelTelemetryMap = useMemo(() => {
+    const map = new Map<string, TunnelTelemetry>();
+    for (const m of machines) {
+      const tel = safeJsonParse<MachineTelemetry>(m.telemetry_json, {});
+      for (const t of tel.tunnels ?? []) {
+        if (!map.has(t.id) || t.status === "connected") {
+          map.set(t.id, t);
+        }
+      }
+    }
+    return map;
+  }, [machines]);
+
+  const tunnelsByTarget = useMemo(() => {
+    const map = new Map<string, ReverseTunnel[]>();
+    for (const tun of reverseTunnels) {
+      const list = map.get(tun.target_machine_id) ?? [];
+      list.push(tun);
+      map.set(tun.target_machine_id, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => Number(b.enabled) - Number(a.enabled));
+    }
+    return map;
+  }, [reverseTunnels]);
+
   const inspecting = inspectingId
     ? machines.find((m) => m.id === inspectingId) ?? null
     : null;
@@ -227,9 +290,9 @@ export function MachinesPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">边缘服务器 (Machines)</h1>
+          <h1 className="text-xl font-semibold tracking-tight">边缘服务器</h1>
           <p className="text-sm text-muted-foreground">
-            管理接入中心节点的裸机/容器边缘服务器、443 共存策略、出口 DNS、受控远程运维与配置同步。
+            管理接入中心节点的边缘服务器、443 共存策略、DNS 与配置同步。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -278,7 +341,7 @@ export function MachinesPage() {
                 </EmptyMedia>
                 <EmptyTitle>暂无边缘节点</EmptyTitle>
                 <EmptyDescription>
-                  新增边缘节点以获取一次性 Token 和裸机 systemd 安装命令。
+                  新增边缘节点以获取安装命令与一次性接入密钥。
                 </EmptyDescription>
               </EmptyHeader>
               <EmptyContent className="flex flex-wrap justify-center gap-2">
@@ -328,6 +391,10 @@ export function MachinesPage() {
                     rowCaps.agent_version,
                     latestRelease?.tag_name,
                   );
+                  const tunnelsForTarget =
+                    m.network_mode === "nat_reverse"
+                      ? tunnelsByTarget.get(m.id) ?? []
+                      : [];
                   return (
                     <TableRow key={m.id}>
                       <TableCell>
@@ -347,23 +414,80 @@ export function MachinesPage() {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <div className="flex flex-wrap gap-1">
-                          <Badge variant="outline">
-                            {formatNetworkModeLabel(m.network_mode)}
-                          </Badge>
-                          <Badge variant="outline">
-                            {formatEdge443ModeLabel(m.edge_443_mode)}
-                          </Badge>
-                          <Badge variant="secondary">
-                            {formatDNSModeLabel(m.dns_mode)}
-                          </Badge>
-                          {m.net_tune_profile && m.net_tune_profile !== "off" ? (
-                            <Badge variant="secondary">
-                              {formatNetTuneLabel(m.net_tune_profile)}
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex flex-wrap gap-1">
+                            <Badge variant="outline">
+                              {formatNetworkModeLabel(m.network_mode)}
                             </Badge>
-                          ) : null}
-                          {m.ops_ssh_enabled ? (
-                            <Badge variant="secondary">远程运维</Badge>
+                            <Badge variant="outline">
+                              {formatEdge443ModeLabel(m.edge_443_mode)}
+                            </Badge>
+                            <Badge variant="secondary">
+                              {formatDNSModeLabel(m.dns_mode)}
+                            </Badge>
+                            {m.net_tune_profile && m.net_tune_profile !== "off" ? (
+                              <Badge variant="secondary">
+                                {formatNetTuneLabel(m.net_tune_profile)}
+                              </Badge>
+                            ) : null}
+                            {m.ops_ssh_enabled ? (
+                              <Badge variant="secondary">远程运维</Badge>
+                            ) : null}
+                          </div>
+                          {m.network_mode === "nat_reverse" ? (
+                            tunnelsForTarget.length === 0 ? (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge
+                                  variant="outline"
+                                  className="border-amber-500/50 text-amber-600 dark:text-amber-400"
+                                >
+                                  未绑定公网隧道
+                                </Badge>
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  nativeButton={false}
+                                  render={
+                                    <Link
+                                      to={`/outbounds?action=create&target=${encodeURIComponent(m.id)}`}
+                                    />
+                                  }
+                                >
+                                  绑定公网入口
+                                </Button>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {tunnelsForTarget.map((tun) => {
+                                  const entryName =
+                                    machineMap.get(tun.entry_machine_id)?.name ||
+                                    tun.entry_machine_id;
+                                  const live = liveTunnelTelemetryMap.get(tun.id);
+                                  const stateText = tun.enabled
+                                    ? formatTunnelStateText(tun, live)
+                                    : "已停用";
+                                  const prefix = tun.enabled
+                                    ? "已回连"
+                                    : "隧道已停用";
+                                  const isConnected =
+                                    tun.enabled &&
+                                    (live?.status || tun.status) === "connected";
+                                  return (
+                                    <Badge
+                                      key={tun.id}
+                                      variant={isConnected ? "default" : "secondary"}
+                                      render={
+                                        <Link
+                                          to={`/outbounds?machine=${encodeURIComponent(m.id)}`}
+                                        />
+                                      }
+                                    >
+                                      {`${prefix} → ${entryName} · ${stateText}`}
+                                    </Badge>
+                                  );
+                                })}
+                              </div>
+                            )
                           ) : null}
                         </div>
                       </TableCell>

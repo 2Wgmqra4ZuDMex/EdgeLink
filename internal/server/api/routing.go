@@ -907,18 +907,28 @@ func isTrueDirectOutbound(out domain.Outbound) bool {
 // ============================================================================
 
 type reverseTunnelCreateRequest struct {
-	Name                string                    `json:"name"`
-	EntryMachineID      string                    `json:"entry_machine_id"`
-	TargetMachineID     string                    `json:"target_machine_id"`
-	Transport           domain.TunnelTransport    `json:"transport"`
-	EntryListenEndpoint string                    `json:"entry_listen_endpoint"`
-	EntryBindAddr       string                    `json:"entry_bind_addr"`
-	EntryLocalPort      int                       `json:"entry_local_port"`
-	TargetInboundID     string                    `json:"target_inbound_id"`
-	CertificateID       *string                   `json:"certificate_id"`
-	Protocols           domain.TunnelProtocolMode `json:"protocols"`
-	TLSFingerprint      string                    `json:"tls_fingerprint"`
-	Enabled             *bool                     `json:"enabled"`
+	Name                    string                    `json:"name"`
+	EntryMachineID          string                    `json:"entry_machine_id"`
+	TargetMachineID         string                    `json:"target_machine_id"`
+	Transport               domain.TunnelTransport    `json:"transport"`
+	EntryListenEndpoint     string                    `json:"entry_listen_endpoint"`
+	EntryBindAddr           string                    `json:"entry_bind_addr"`
+	EntryLocalPort          int                       `json:"entry_local_port"`
+	TargetInboundID         string                    `json:"target_inbound_id"`
+	CertificateID           *string                   `json:"certificate_id"`
+	Protocols               domain.TunnelProtocolMode `json:"protocols"`
+	TLSFingerprint          string                    `json:"tls_fingerprint"`
+	Enabled                 *bool                     `json:"enabled"`
+	AutoCreateTargetInbound bool                      `json:"auto_create_target_inbound"`
+	InnerProtocol           domain.InboundProtocol    `json:"inner_protocol"`
+	AutoCreateEntryOutbound bool                      `json:"auto_create_entry_outbound"`
+	EntryOutboundTag        string                    `json:"entry_outbound_tag"`
+}
+
+type reverseTunnelCreateResponse struct {
+	domain.ReverseTunnel
+	TargetInbound *domain.Inbound  `json:"target_inbound,omitempty"`
+	EntryOutbound *domain.Outbound `json:"entry_outbound,omitempty"`
 }
 
 type reverseTunnelUpdateRequest struct {
@@ -1003,6 +1013,35 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	entryID := strings.TrimSpace(req.EntryMachineID)
+	targetID := strings.TrimSpace(req.TargetMachineID)
+	targetInbID := strings.TrimSpace(req.TargetInboundID)
+	if entryID == "" || targetID == "" {
+		writeDomainError(w, fmt.Errorf("%w: entry_machine_id and target_machine_id are required", domain.ErrInvalidInput))
+		return
+	}
+	if entryID == targetID {
+		writeDomainError(w, fmt.Errorf("%w: entry_machine_id and target_machine_id must differ", domain.ErrInvalidInput))
+		return
+	}
+	if req.AutoCreateTargetInbound && targetInbID != "" {
+		writeDomainError(w, fmt.Errorf("%w: target_inbound_id must be empty when auto_create_target_inbound is true", domain.ErrInvalidInput))
+		return
+	}
+
+	innerProto := domain.InboundProtocol(strings.ToLower(strings.TrimSpace(string(req.InnerProtocol))))
+	if req.AutoCreateTargetInbound && innerProto == "" {
+		innerProto = domain.ProtocolVLESS
+	}
+	if req.AutoCreateTargetInbound || innerProto != "" {
+		switch innerProto {
+		case domain.ProtocolVLESS, domain.ProtocolHysteria2, domain.ProtocolTrojan:
+		default:
+			writeDomainError(w, fmt.Errorf("%w: unsupported inner_protocol %q (expected vless, hysteria2, or trojan)", domain.ErrInvalidInput, innerProto))
+			return
+		}
+	}
+
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -1016,16 +1055,22 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		protocols = domain.TunnelProtocolAuto
 	}
 
+	autoCreateMode := req.AutoCreateTargetInbound || req.AutoCreateEntryOutbound
+	if autoCreateMode {
+		unlock := s.lockChainKeys("machine:"+entryID, "machine:"+targetID)
+		defer unlock()
+	}
+
 	tun := &domain.ReverseTunnel{
 		ID:                  uuid.NewString(),
 		Name:                strings.TrimSpace(req.Name),
-		EntryMachineID:      strings.TrimSpace(req.EntryMachineID),
-		TargetMachineID:     strings.TrimSpace(req.TargetMachineID),
+		EntryMachineID:      entryID,
+		TargetMachineID:     targetID,
 		Transport:           domain.TunnelTransport(strings.TrimSpace(string(req.Transport))),
 		EntryListenEndpoint: strings.TrimSpace(req.EntryListenEndpoint),
 		EntryBindAddr:       strings.TrimSpace(req.EntryBindAddr),
 		EntryLocalPort:      req.EntryLocalPort,
-		TargetInboundID:     strings.TrimSpace(req.TargetInboundID),
+		TargetInboundID:     targetInbID,
 		CertificateID:       certID,
 		Protocols:           protocols,
 		TLSFingerprint:      strings.ToLower(strings.TrimSpace(req.TLSFingerprint)),
@@ -1033,10 +1078,183 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		Enabled:             enabled,
 	}
 
-	targetInb, err := s.validateReverseTunnelCandidate(ctx, tun, "")
+	var (
+		targetMachine          *domain.Machine
+		existingEntryInbounds  []domain.Inbound
+		existingEntryTunnels   []domain.ReverseTunnel
+		existingEntryOutbounds []domain.Outbound
+		targetInbounds         []domain.Inbound
+		targetTunnels          []domain.ReverseTunnel
+		plannedTargetInb       *domain.Inbound
+		entryOutbound          *domain.Outbound
+		relayCred              string
+		err                    error
+	)
+
+	if autoCreateMode {
+		if _, err = s.store.GetMachine(ctx, entryID); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		targetMachine, err = s.store.GetMachine(ctx, targetID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		existingEntryInbounds, err = s.store.ListInboundsByMachine(ctx, entryID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		existingEntryTunnels, err = s.store.ListReverseTunnelsByMachine(ctx, entryID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		targetInbounds, err = s.store.ListInboundsByMachine(ctx, targetID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		targetTunnels, err = s.store.ListReverseTunnelsByMachine(ctx, targetID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+
+		if tun.EntryLocalPort == 0 {
+			usedEntryPorts := map[int]struct{}{
+				10085: {},
+			}
+			for _, in := range existingEntryInbounds {
+				usedEntryPorts[in.ListenPort] = struct{}{}
+			}
+			for _, t := range existingEntryTunnels {
+				if t.EntryMachineID != entryID {
+					continue
+				}
+				usedEntryPorts[t.EntryLocalPort] = struct{}{}
+				if p, hasPort := extractBindAddrPort(t.EntryBindAddr); hasPort {
+					usedEntryPorts[p] = struct{}{}
+				}
+			}
+			if p, hasPort := extractBindAddrPort(tun.EntryBindAddr); hasPort {
+				usedEntryPorts[p] = struct{}{}
+			}
+			freePort := allocateFreeMachinePort(18443, usedEntryPorts)
+			if freePort == 0 {
+				writeDomainError(w, fmt.Errorf("%w: no free entry_local_port available on machine %s", domain.ErrConflict, entryID))
+				return
+			}
+			tun.EntryLocalPort = freePort
+		}
+
+		if req.AutoCreateTargetInbound {
+			usedTargetPorts := map[int]struct{}{
+				10085: {},
+			}
+			usedTargetTags := make(map[string]struct{}, len(targetInbounds))
+			for _, in := range targetInbounds {
+				usedTargetPorts[in.ListenPort] = struct{}{}
+				usedTargetTags[in.Tag] = struct{}{}
+			}
+			for _, t := range targetTunnels {
+				if t.EntryLocalPort > 0 {
+					usedTargetPorts[t.EntryLocalPort] = struct{}{}
+				}
+				if t.EntryMachineID == targetID {
+					if p, hasPort := extractBindAddrPort(t.EntryBindAddr); hasPort {
+						usedTargetPorts[p] = struct{}{}
+					}
+				}
+			}
+			targetPort := allocateFreeMachinePort(10443, usedTargetPorts)
+			if targetPort == 0 {
+				writeDomainError(w, fmt.Errorf("%w: no free loopback port available on target machine %s", domain.ErrConflict, targetID))
+				return
+			}
+
+			baseTargetTag := fmt.Sprintf("tun-rx-%s-%s", innerProto, tun.ID[:8])
+			targetTag := baseTargetTag
+			if _, dup := usedTargetTags[targetTag]; dup {
+				for i := 2; ; i++ {
+					cand := fmt.Sprintf("%s-%d", baseTargetTag, i)
+					if _, exists := usedTargetTags[cand]; !exists {
+						targetTag = cand
+						break
+					}
+				}
+			}
+
+			tlsMode := domain.TLSModeNone
+			if innerProto == domain.ProtocolHysteria2 {
+				tlsMode = domain.TLSModeACMECert
+			}
+			plannedTargetInb = &domain.Inbound{
+				ID:            uuid.NewString(),
+				MachineID:     targetID,
+				Tag:           targetTag,
+				Protocol:      innerProto,
+				Listen:        "127.0.0.1",
+				ListenPort:    targetPort,
+				TLSMode:       tlsMode,
+				CertificateID: nil,
+				TransportJSON: "{}",
+				SettingsJSON:  "{}",
+				Enabled:       true,
+			}
+			tun.TargetInboundID = plannedTargetInb.ID
+		}
+	}
+
+	targetInb, err := s.validateReverseTunnelCandidate(ctx, tun, "", plannedTargetInb)
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	if req.AutoCreateEntryOutbound && !targetInb.Enabled {
+		writeDomainError(w, fmt.Errorf("%w: target inbound %q must be enabled when auto_create_entry_outbound is true", domain.ErrInvalidInput, targetInb.Tag))
+		return
+	}
+
+	if req.AutoCreateEntryOutbound {
+		existingEntryOutbounds, err = s.store.ListOutboundsByMachine(ctx, entryID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		usedTags := make(map[string]struct{}, len(existingEntryOutbounds))
+		for _, ob := range existingEntryOutbounds {
+			usedTags[ob.Tag] = struct{}{}
+		}
+		entryOutTag, err := resolveAutoTunnelOutboundTag(req.EntryOutboundTag, *targetMachine, targetInb.Protocol, usedTags, entryID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+
+		outType, outSettings, updatedInb, cred, _, err := s.buildRelayTargetAndClientOutbound(
+			ctx, *targetMachine, *targetInb, "", tun.ID, "127.0.0.1", tun.EntryLocalPort,
+		)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		outBytes, err := json.Marshal(outSettings)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		*targetInb = updatedInb
+		relayCred = cred
+		entryOutbound = &domain.Outbound{
+			ID:           uuid.NewString(),
+			MachineID:    entryID,
+			Tag:          entryOutTag,
+			Type:         outType,
+			SettingsJSON: string(outBytes),
+			Enabled:      true,
+		}
 	}
 
 	secretEnc, err := s.generateEncryptedTunnelSecretBundle(ctx, tun.ID)
@@ -1046,17 +1264,144 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 	}
 	tun.SecretEnc = secretEnc
 
-	if err := s.dryRunCompileTunnelPair(ctx, tun, targetInb, "", ""); err != nil {
-		writeDomainError(w, err)
-		return
+	if !autoCreateMode {
+		if err := s.dryRunCompileTunnelPair(ctx, tun, targetInb, "", ""); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	} else {
+		var mergedTargetInbounds []domain.Inbound
+		if req.AutoCreateTargetInbound {
+			mergedTargetInbounds = make([]domain.Inbound, 0, len(targetInbounds)+1)
+			mergedTargetInbounds = append(mergedTargetInbounds, targetInbounds...)
+			mergedTargetInbounds = append(mergedTargetInbounds, *targetInb)
+		} else if req.AutoCreateEntryOutbound {
+			mergedTargetInbounds = make([]domain.Inbound, 0, len(targetInbounds))
+			replaced := false
+			for _, in := range targetInbounds {
+				if in.ID == targetInb.ID {
+					mergedTargetInbounds = append(mergedTargetInbounds, *targetInb)
+					replaced = true
+					continue
+				}
+				mergedTargetInbounds = append(mergedTargetInbounds, in)
+			}
+			if !replaced {
+				mergedTargetInbounds = append(mergedTargetInbounds, *targetInb)
+			}
+		} else {
+			mergedTargetInbounds = targetInbounds
+		}
+
+		mergedTargetTunnels := make([]domain.ReverseTunnel, 0, len(targetTunnels)+1)
+		mergedTargetTunnels = append(mergedTargetTunnels, targetTunnels...)
+		mergedTargetTunnels = append(mergedTargetTunnels, *tun)
+
+		extraInbounds := map[string]domain.Inbound{
+			targetInb.ID: *targetInb,
+		}
+
+		if err := s.dryRunCompileMachine(ctx, targetID, machineCompileOverrides{
+			inbounds:       mergedTargetInbounds,
+			reverseTunnels: mergedTargetTunnels,
+			extraInbounds:  extraInbounds,
+		}); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+
+		var mergedEntryOutbounds []domain.Outbound
+		if entryOutbound != nil {
+			mergedEntryOutbounds = make([]domain.Outbound, 0, len(existingEntryOutbounds)+1)
+			mergedEntryOutbounds = append(mergedEntryOutbounds, existingEntryOutbounds...)
+			mergedEntryOutbounds = append(mergedEntryOutbounds, *entryOutbound)
+		}
+		mergedEntryTunnels := make([]domain.ReverseTunnel, 0, len(existingEntryTunnels)+1)
+		mergedEntryTunnels = append(mergedEntryTunnels, existingEntryTunnels...)
+		mergedEntryTunnels = append(mergedEntryTunnels, *tun)
+
+		if err := s.dryRunCompileMachine(ctx, entryID, machineCompileOverrides{
+			outbounds:      mergedEntryOutbounds,
+			reverseTunnels: mergedEntryTunnels,
+			extraInbounds:  extraInbounds,
+		}); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+
+	var rollbacks []func()
+	runRollback := func() {
+		for i := len(rollbacks) - 1; i >= 0; i-- {
+			rollbacks[i]()
+		}
+	}
+
+	if req.AutoCreateTargetInbound {
+		if err := s.store.CreateInbound(ctx, targetInb); err != nil {
+			runRollback()
+			writeDomainError(w, err)
+			return
+		}
+		inbID := targetInb.ID
+		rollbacks = append(rollbacks, func() {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.store.DeleteInbound(rbCtx, inbID)
+		})
+	} else if req.AutoCreateEntryOutbound {
+		if err := s.store.UpdateInbound(ctx, targetInb); err != nil {
+			runRollback()
+			writeDomainError(w, err)
+			return
+		}
+		inbID := targetInb.ID
+		cred := relayCred
+		rollbacks = append(rollbacks, func() {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			curInb, gErr := s.store.GetInbound(rbCtx, inbID)
+			if gErr != nil || curInb == nil {
+				return
+			}
+			reverted, changed, rErr := removeRelayUserFromInbound(*curInb, cred)
+			if rErr == nil && changed {
+				_ = s.store.UpdateInbound(rbCtx, &reverted)
+			}
+		})
 	}
 
 	if err := s.store.CreateReverseTunnel(ctx, tun); err != nil {
+		runRollback()
 		writeDomainError(w, err)
 		return
 	}
+	tunID := tun.ID
+	rollbacks = append(rollbacks, func() {
+		rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.store.DeleteReverseTunnel(rbCtx, tunID)
+	})
+
+	if entryOutbound != nil {
+		if err := s.store.CreateOutbound(ctx, entryOutbound); err != nil {
+			runRollback()
+			writeDomainError(w, err)
+			return
+		}
+	}
+
 	s.bumpAndNotifyMachines(ctx, tun.EntryMachineID, tun.TargetMachineID)
-	writeJSON(w, http.StatusCreated, tun)
+	if !autoCreateMode {
+		writeJSON(w, http.StatusCreated, tun)
+		return
+	}
+	redactedTarget := redactInbound(*targetInb)
+	writeJSON(w, http.StatusCreated, reverseTunnelCreateResponse{
+		ReverseTunnel: *tun,
+		TargetInbound: &redactedTarget,
+		EntryOutbound: entryOutbound,
+	})
 }
 
 func (s *Server) handleUpdateReverseTunnel(w http.ResponseWriter, r *http.Request, id string) {
@@ -1116,7 +1461,7 @@ func (s *Server) handleUpdateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		cur.Enabled = *req.Enabled
 	}
 
-	targetInb, err := s.validateReverseTunnelCandidate(ctx, cur, cur.ID)
+	targetInb, err := s.validateReverseTunnelCandidate(ctx, cur, cur.ID, nil)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1159,7 +1504,7 @@ func (s *Server) handleDeleteReverseTunnel(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
-func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain.ReverseTunnel, excludeID string) (*domain.Inbound, error) {
+func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain.ReverseTunnel, excludeID string, plannedTargetInb *domain.Inbound) (*domain.Inbound, error) {
 	if tun.Name == "" {
 		return nil, fmt.Errorf("%w: name is required", domain.ErrInvalidInput)
 	}
@@ -1205,12 +1550,21 @@ func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain
 		return nil, fmt.Errorf("%w: target_inbound_id is required", domain.ErrInvalidInput)
 	}
 
-	targetInb, err := s.store.GetInbound(ctx, tun.TargetInboundID)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			return nil, fmt.Errorf("%w: target_inbound_id %q not found", domain.ErrInvalidInput, tun.TargetInboundID)
+	var (
+		targetInb *domain.Inbound
+		err       error
+	)
+	if plannedTargetInb != nil {
+		copied := *plannedTargetInb
+		targetInb = &copied
+	} else {
+		targetInb, err = s.store.GetInbound(ctx, tun.TargetInboundID)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return nil, fmt.Errorf("%w: target_inbound_id %q not found", domain.ErrInvalidInput, tun.TargetInboundID)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	if targetInb.MachineID != tun.TargetMachineID {
 		return nil, fmt.Errorf("%w: target_inbound_id %q belongs to machine %q, not target_machine_id %q",
@@ -1235,6 +1589,93 @@ func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain
 	}
 
 	return targetInb, nil
+}
+
+func extractBindAddrPort(bindAddr string) (int, bool) {
+	raw := strings.TrimSpace(bindAddr)
+	if raw == "" {
+		return 0, false
+	}
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		scheme := strings.ToLower(raw[:idx])
+		if scheme != "http" && scheme != "ws" {
+			return 0, false
+		}
+		raw = raw[idx+3:]
+	}
+	if strings.ContainsAny(raw, "/?#") {
+		return 0, false
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
+func allocateFreeMachinePort(start int, used map[int]struct{}) int {
+	for p := start; p <= 65535; p++ {
+		if _, busy := used[p]; !busy {
+			return p
+		}
+	}
+	for p := 1024; p < start; p++ {
+		if _, busy := used[p]; !busy {
+			return p
+		}
+	}
+	return 0
+}
+
+func resolveAutoTunnelOutboundTag(explicit string, targetMachine domain.Machine, proto domain.InboundProtocol, usedTags map[string]struct{}, entryID string) (string, error) {
+	trimmed := strings.TrimSpace(explicit)
+	if trimmed != "" {
+		if err := validateChainOutboundTag(trimmed, usedTags, entryID); err != nil {
+			return "", err
+		}
+		return trimmed, nil
+	}
+
+	shortProto := string(proto)
+	switch proto {
+	case domain.ProtocolHysteria2:
+		shortProto = "hy2"
+	case domain.ProtocolTrojan:
+		shortProto = "trojan"
+	case domain.ProtocolVLESS:
+		shortProto = "vless"
+	}
+	baseName := strings.TrimSpace(targetMachine.Name)
+	if baseName == "" {
+		baseName = "nat"
+	}
+	baseTag := baseName + "-" + shortProto
+	isReserved := func(tag string) bool {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "direct", "block", "reject":
+			return true
+		default:
+			return false
+		}
+	}
+	if !isReserved(baseTag) {
+		if _, dup := usedTags[baseTag]; !dup {
+			return baseTag, nil
+		}
+	}
+	for i := 2; ; i++ {
+		cand := fmt.Sprintf("%s-%d", baseTag, i)
+		if isReserved(cand) {
+			continue
+		}
+		if _, dup := usedTags[cand]; !dup {
+			return cand, nil
+		}
+	}
 }
 
 func validateReverseTunnelEndpoint(transport domain.TunnelTransport, endpoint string) error {
@@ -1475,6 +1916,7 @@ func (s *Server) dryRunCompileTunnelPair(ctx context.Context, tun *domain.Revers
 // ============================================================================
 
 type machineCompileOverrides struct {
+	inbounds       []domain.Inbound
 	outbounds      []domain.Outbound
 	routeRules     []domain.RouteRule
 	reverseTunnels []domain.ReverseTunnel
@@ -1493,9 +1935,12 @@ func (s *Server) dryRunCompileMachine(ctx context.Context, machineID string, ov 
 	if err != nil {
 		return err
 	}
-	inbounds, err := s.store.ListInboundsByMachine(ctx, machineID)
-	if err != nil {
-		return err
+	inbounds := ov.inbounds
+	if inbounds == nil {
+		inbounds, err = s.store.ListInboundsByMachine(ctx, machineID)
+		if err != nil {
+			return err
+		}
 	}
 
 	outbounds := ov.outbounds

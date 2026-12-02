@@ -10,8 +10,10 @@ import type {
   NetTuneProfile,
   NetworkMode,
   NginxConfig,
+  Outbound,
   ReverseTunnel,
   ReverseTunnelPayload,
+  RouteRule,
   TLSMode,
   TunnelProtocolMode,
   TunnelTransport,
@@ -334,6 +336,11 @@ export function listEntryNginxHttpsDomains(
   return out;
 }
 
+export type BuiltReverseTunnelDefaults = ReverseTunnelPayload & {
+  entry_local_port: number;
+  target_inbound_id: string;
+};
+
 export function buildReverseTunnelDefaults(params: {
   entryMachine?: Pick<Machine, "id" | "name" | "public_ip"> | null;
   targetMachine?: Pick<Machine, "id" | "name"> | null;
@@ -354,7 +361,7 @@ export function buildReverseTunnelDefaults(params: {
         "transport" | "entry_listen_endpoint" | "entry_bind_addr"
       >
     >)[];
-}): ReverseTunnelPayload {
+}): BuiltReverseTunnelDefaults {
   const entryMachineId = params.entryMachine?.id ?? "";
   const targetMachineId = params.targetMachine?.id ?? "";
   const transport: TunnelTransport = params.transport ?? "wss_yamux";
@@ -497,6 +504,9 @@ function validateTunnelBindAddr(
   return null;
 }
 
+const RESERVED_OUTBOUND_TAGS = new Set(["direct", "block", "reject"]);
+const V2RAY_API_RESERVED_PORT = 10085;
+
 export function validateReverseTunnelDraft(
   draft: Partial<ReverseTunnelPayload>,
 ): string | null {
@@ -512,18 +522,49 @@ export function validateReverseTunnelDraft(
   if (draft.entry_machine_id === draft.target_machine_id) {
     return "入口边缘服务器与 NAT 目标边缘服务器不能为同一台节点";
   }
-  if (!draft.target_inbound_id?.trim()) {
-    return "请选择目标节点上的入站配置";
+
+  const autoCreateTarget = draft.auto_create_target_inbound === true;
+  if (autoCreateTarget) {
+    if (draft.inner_protocol !== undefined) {
+      if (
+        draft.inner_protocol !== "vless" &&
+        draft.inner_protocol !== "hysteria2" &&
+        draft.inner_protocol !== "trojan"
+      ) {
+        return "内层落地协议仅支持 vless、hysteria2 或 trojan";
+      }
+    }
+    if (draft.entry_local_port !== undefined) {
+      const port = draft.entry_local_port;
+      if (
+        typeof port !== "number" ||
+        !Number.isInteger(port) ||
+        port < 0 ||
+        port > 65535
+      ) {
+        return "入口本地转发端口必须在 0–65535 之间（0 表示自动分配）";
+      }
+    }
+  } else {
+    if (!draft.target_inbound_id?.trim()) {
+      return "请选择目标节点上的入站配置";
+    }
+
+    const port = draft.entry_local_port;
+    if (
+      typeof port !== "number" ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      return "入口本地转发端口必须在 1–65535 之间";
+    }
   }
 
-  const port = draft.entry_local_port;
-  if (
-    typeof port !== "number" ||
-    !Number.isInteger(port) ||
-    port < 1 ||
-    port > 65535
-  ) {
-    return "入口本地转发端口必须在 1–65535 之间";
+  if (draft.auto_create_entry_outbound === true && draft.entry_outbound_tag?.trim()) {
+    if (RESERVED_OUTBOUND_TAGS.has(draft.entry_outbound_tag.trim().toLowerCase())) {
+      return "入口出站 Tag 不能使用保留名称 direct、block 或 reject";
+    }
   }
 
   const transport = draft.transport;
@@ -1648,4 +1689,624 @@ export function buildWizardRequestPayload(
   }
 
   return payload;
+}
+
+function parseJsonObjectSafe(
+  raw?: string | null,
+): Record<string, unknown> | null {
+  if (!raw || !raw.trim()) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function parsePositivePortValue(val: unknown): number | null {
+  if (typeof val === "number") {
+    return Number.isInteger(val) && val >= 1 && val <= 65535 ? val : null;
+  }
+  if (typeof val === "string" && /^\d+$/.test(val.trim())) {
+    const port = Number(val.trim());
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+  }
+  return null;
+}
+
+function formatShortProtocolLabel(protocol: InboundProtocol | string): string {
+  const normalized = String(protocol || "").trim().toLowerCase();
+  switch (normalized) {
+    case "hysteria2":
+      return "HY2";
+    case "vless":
+      return "VLESS";
+    case "trojan":
+      return "Trojan";
+    default:
+      return normalized ? normalized.toUpperCase() : "NODE";
+  }
+}
+
+export function formatTLSModeLabel(mode?: TLSMode | string): string {
+  switch (mode) {
+    case "reality":
+      return "Reality 伪装";
+    case "acme_cert":
+      return "TLS 证书";
+    case "none":
+      return "无加密";
+    default:
+      return mode || "—";
+  }
+}
+
+export function suggestFreeInboundPort(
+  machineId: string,
+  protocol: InboundProtocol | string,
+  existingInbounds: readonly Pick<Inbound, "machine_id" | "listen_port">[],
+): number {
+  const usedPorts = new Set<number>([V2RAY_API_RESERVED_PORT]);
+  for (const inb of existingInbounds) {
+    if (machineId && inb.machine_id !== machineId) {
+      continue;
+    }
+    if (Number.isInteger(inb.listen_port) && inb.listen_port > 0) {
+      usedPorts.add(inb.listen_port);
+    }
+  }
+
+  const normalizedProto = String(protocol || "").trim().toLowerCase();
+  if (normalizedProto !== "hysteria2" && !usedPorts.has(443)) {
+    return 443;
+  }
+
+  let port = 8443;
+  while (usedPorts.has(port) && port < 65535) {
+    port += 1;
+  }
+  return port;
+}
+
+export function suggestTunnelOutboundTag(
+  targetMachineName: string,
+  innerProtocol: InboundProtocol | string,
+  existingOutbounds: readonly Pick<Outbound, "machine_id" | "tag">[],
+  entryMachineId?: string,
+): string {
+  const normalizedProto = String(innerProtocol || "").trim().toLowerCase();
+  const shortProto =
+    normalizedProto === "hysteria2"
+      ? "hy2"
+      : normalizedProto === "trojan"
+        ? "trojan"
+        : "vless";
+  const cleanName =
+    targetMachineName
+      .trim()
+      .replace(/\s+/g, "-")
+      .replace(/^-+|-+$/g, "") || "nat";
+  const base = `${cleanName}-${shortProto}`;
+
+  const usedTags = new Set<string>();
+  for (const outbound of existingOutbounds) {
+    if (entryMachineId && outbound.machine_id !== entryMachineId) {
+      continue;
+    }
+    const cleanTag = outbound.tag.trim();
+    if (cleanTag) {
+      usedTags.add(cleanTag);
+    }
+  }
+
+  const isAvailable = (candidate: string) =>
+    !RESERVED_OUTBOUND_TAGS.has(candidate.toLowerCase()) &&
+    !usedTags.has(candidate);
+
+  if (isAvailable(base)) {
+    return base;
+  }
+
+  let suffix = 2;
+  while (!isAvailable(`${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
+}
+
+export function findReverseTunnelForOutbound<
+  T extends Pick<ReverseTunnel, "entry_machine_id" | "entry_local_port"> &
+    Partial<Pick<ReverseTunnel, "enabled">>,
+>(
+  outbound:
+    | Pick<Outbound, "machine_id" | "type" | "settings_json">
+    | null
+    | undefined,
+  tunnels: readonly T[],
+): T | null {
+  if (!outbound || !outbound.machine_id) {
+    return null;
+  }
+  if (
+    outbound.type === "block" ||
+    outbound.type === "selector" ||
+    outbound.type === "urltest"
+  ) {
+    return null;
+  }
+
+  const settings = parseJsonObjectSafe(outbound.settings_json);
+  if (!settings) {
+    return null;
+  }
+
+  let server = "";
+  let port: number | null = null;
+  if (outbound.type === "direct") {
+    server =
+      typeof settings.override_address === "string"
+        ? settings.override_address.trim().toLowerCase()
+        : "";
+    port = parsePositivePortValue(settings.override_port);
+  } else {
+    server =
+      typeof settings.server === "string"
+        ? settings.server.trim().toLowerCase()
+        : "";
+    port = parsePositivePortValue(settings.server_port);
+  }
+
+  if (server !== "127.0.0.1" || port === null) {
+    return null;
+  }
+
+  return (
+    tunnels.find(
+      (t) =>
+        t.entry_machine_id === outbound.machine_id &&
+        t.entry_local_port === port &&
+        t.enabled !== false,
+    ) ??
+    tunnels.find(
+      (t) =>
+        t.entry_machine_id === outbound.machine_id &&
+        t.entry_local_port === port,
+    ) ??
+    null
+  );
+}
+
+export interface NATBoundOutboundItem<
+  TTunnel = ReverseTunnel,
+  TOutbound = Outbound,
+  TMachine = Machine,
+> {
+  tunnel: TTunnel;
+  outbound: TOutbound;
+  entryMachine: TMachine | null;
+}
+
+export function listNATBoundOutbounds<
+  TTunnel extends Pick<
+    ReverseTunnel,
+    "entry_machine_id" | "target_machine_id" | "entry_local_port"
+  > &
+    Partial<Pick<ReverseTunnel, "enabled">> = ReverseTunnel,
+  TOutbound extends Pick<
+    Outbound,
+    "id" | "machine_id" | "type" | "settings_json"
+  > &
+    Partial<Pick<Outbound, "enabled">> = Outbound,
+  TMachine extends Pick<Machine, "id"> = Machine,
+>(
+  natMachineId: string,
+  tunnels: readonly TTunnel[],
+  outbounds: readonly TOutbound[],
+  machines: readonly TMachine[],
+): NATBoundOutboundItem<TTunnel, TOutbound, TMachine>[] {
+  if (!natMachineId.trim()) {
+    return [];
+  }
+
+  const natTunnels = tunnels.filter(
+    (t) => t.target_machine_id === natMachineId && t.enabled !== false,
+  );
+  if (natTunnels.length === 0) {
+    return [];
+  }
+
+  const machineById = new Map<string, TMachine>();
+  for (const m of machines) {
+    machineById.set(m.id, m);
+  }
+
+  const result: NATBoundOutboundItem<TTunnel, TOutbound, TMachine>[] = [];
+  const seenOutboundIds = new Set<string>();
+
+  for (const outbound of outbounds) {
+    if (outbound.enabled === false) {
+      continue;
+    }
+    const tunnel = findReverseTunnelForOutbound(outbound, natTunnels);
+    if (!tunnel || seenOutboundIds.has(outbound.id)) {
+      continue;
+    }
+    seenOutboundIds.add(outbound.id);
+    result.push({
+      tunnel,
+      outbound,
+      entryMachine: machineById.get(tunnel.entry_machine_id) ?? null,
+    });
+  }
+
+  return result;
+}
+
+export function filterOutboundsByMachine<
+  TOutbound extends Pick<Outbound, "machine_id" | "type" | "settings_json">,
+  TTunnel extends Pick<
+    ReverseTunnel,
+    "entry_machine_id" | "target_machine_id" | "entry_local_port"
+  > &
+    Partial<Pick<ReverseTunnel, "enabled">>,
+>(
+  outbounds: readonly TOutbound[],
+  tunnels: readonly TTunnel[],
+  machineFilter: string,
+): TOutbound[] {
+  const filterId = (machineFilter ?? "").trim();
+  if (!filterId || filterId === "all") {
+    return [...outbounds];
+  }
+  return outbounds.filter(
+    (o) =>
+      o.machine_id === filterId ||
+      findReverseTunnelForOutbound(o, tunnels)?.target_machine_id === filterId,
+  );
+}
+
+export type InboundRouteSummaryKind =
+  | "tunnel_receiver"
+  | "nat_tunnel"
+  | "direct"
+  | "block"
+  | "outbound";
+
+export interface InboundRouteSummary<
+  TRule = RouteRule,
+  TOutbound = Outbound,
+  TTunnel = ReverseTunnel,
+  TMachine = Machine,
+> {
+  kind: InboundRouteSummaryKind;
+  label: string;
+  outboundTag: string | null;
+  isTunnelReceiver: boolean;
+  isDefaultDirect: boolean;
+  rule: TRule | null;
+  outbound: TOutbound | null;
+  tunnel: TTunnel | null;
+  targetMachine: TMachine | null;
+  entryMachine: TMachine | null;
+}
+
+function ruleTargetsInboundTag(
+  matchObj: Record<string, unknown>,
+  inboundTag: string,
+): boolean {
+  const raw = matchObj.inbound;
+  if (Array.isArray(raw)) {
+    return raw.some(
+      (item) => typeof item === "string" && item.trim() === inboundTag,
+    );
+  }
+  if (typeof raw === "string") {
+    return raw.trim() === inboundTag;
+  }
+  return false;
+}
+
+function compareRouteRules<
+  TRule extends Pick<RouteRule, "priority"> &
+    Partial<Pick<RouteRule, "created_at" | "id">>,
+>(a: TRule, b: TRule): number {
+  const prioDiff = (a.priority ?? 0) - (b.priority ?? 0);
+  if (prioDiff !== 0) {
+    return prioDiff;
+  }
+  const createdA = a.created_at ?? "";
+  const createdB = b.created_at ?? "";
+  if (createdA !== createdB) {
+    return createdA < createdB ? -1 : 1;
+  }
+  const idA = a.id ?? "";
+  const idB = b.id ?? "";
+  if (idA !== idB) {
+    return idA < idB ? -1 : 1;
+  }
+  return 0;
+}
+
+function isOutboundDirectNoOverride(
+  outbound: Pick<Outbound, "type" | "settings_json"> &
+    Partial<Pick<Outbound, "detour_outbound_id">>,
+): boolean {
+  if (outbound.type !== "direct" || outbound.detour_outbound_id) {
+    return false;
+  }
+  const settings = parseJsonObjectSafe(outbound.settings_json || "{}");
+  if (!settings) {
+    return false;
+  }
+  if (
+    typeof settings.override_address === "string" &&
+    settings.override_address.trim() !== ""
+  ) {
+    return false;
+  }
+  if (parsePositivePortValue(settings.override_port) !== null) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveInboundRouteSummary<
+  TRule extends Pick<
+    RouteRule,
+    "machine_id" | "priority" | "match_json" | "outbound_tag"
+  > &
+    Partial<Pick<RouteRule, "id" | "enabled" | "created_at">> = RouteRule,
+  TOutbound extends Pick<
+    Outbound,
+    "machine_id" | "tag" | "type" | "settings_json"
+  > &
+    Partial<Pick<Outbound, "enabled" | "detour_outbound_id">> = Outbound,
+  TTunnel extends Pick<
+    ReverseTunnel,
+    | "entry_machine_id"
+    | "target_machine_id"
+    | "entry_local_port"
+    | "target_inbound_id"
+  > &
+    Partial<Pick<ReverseTunnel, "enabled">> = ReverseTunnel,
+  TMachine extends Pick<Machine, "id" | "name"> = Machine,
+>(
+  inbound: Pick<Inbound, "id" | "machine_id" | "tag">,
+  routeRules: readonly TRule[],
+  outbounds: readonly TOutbound[],
+  tunnels: readonly TTunnel[],
+  machines: readonly TMachine[],
+): InboundRouteSummary<TRule, TOutbound, TTunnel, TMachine> {
+  const receiverTunnel =
+    tunnels.find(
+      (t) => t.target_inbound_id === inbound.id && t.enabled !== false,
+    ) ??
+    tunnels.find((t) => t.target_inbound_id === inbound.id) ??
+    null;
+
+  if (receiverTunnel) {
+    const entryMachine =
+      machines.find((m) => m.id === receiverTunnel.entry_machine_id) ?? null;
+    return {
+      kind: "tunnel_receiver",
+      label: "隧道内部接应",
+      outboundTag: null,
+      isTunnelReceiver: true,
+      isDefaultDirect: false,
+      rule: null,
+      outbound: null,
+      tunnel: receiverTunnel,
+      targetMachine: null,
+      entryMachine,
+    };
+  }
+
+  const sortedRules = routeRules
+    .filter((r) => r.machine_id === inbound.machine_id && r.enabled !== false)
+    .slice()
+    .sort(compareRouteRules);
+
+  let pureInboundRule: TRule | null = null;
+  let partialInboundRule: TRule | null = null;
+  let catchAllRule: TRule | null = null;
+
+  const cleanTag = inbound.tag.trim();
+  for (const rule of sortedRules) {
+    const matchObj = parseJsonObjectSafe(rule.match_json || "{}");
+    if (!matchObj) {
+      continue;
+    }
+    const keys = Object.keys(matchObj);
+    if (cleanTag && ruleTargetsInboundTag(matchObj, cleanTag)) {
+      if (keys.length === 1) {
+        if (!pureInboundRule) {
+          pureInboundRule = rule;
+        }
+      } else if (!partialInboundRule) {
+        partialInboundRule = rule;
+      }
+    } else if (keys.length === 0 && !catchAllRule) {
+      catchAllRule = rule;
+    }
+  }
+
+  const matchedRule = pureInboundRule ?? partialInboundRule ?? catchAllRule;
+  if (!matchedRule) {
+    return {
+      kind: "direct",
+      label: "出口：本机直出",
+      outboundTag: "direct",
+      isTunnelReceiver: false,
+      isDefaultDirect: true,
+      rule: null,
+      outbound: null,
+      tunnel: null,
+      targetMachine: null,
+      entryMachine: null,
+    };
+  }
+
+  const outboundTag = matchedRule.outbound_tag.trim() || "direct";
+  const lowerTag = outboundTag.toLowerCase();
+
+  if (lowerTag === "direct") {
+    return {
+      kind: "direct",
+      label: "出口：本机直出",
+      outboundTag: "direct",
+      isTunnelReceiver: false,
+      isDefaultDirect: false,
+      rule: matchedRule,
+      outbound: null,
+      tunnel: null,
+      targetMachine: null,
+      entryMachine: null,
+    };
+  }
+
+  const matchedOutbound =
+    outbounds.find(
+      (o) =>
+        o.machine_id === inbound.machine_id &&
+        o.tag === outboundTag &&
+        o.enabled !== false,
+    ) ??
+    outbounds.find(
+      (o) => o.machine_id === inbound.machine_id && o.tag === outboundTag,
+    ) ??
+    null;
+
+  if (
+    lowerTag === "block" ||
+    lowerTag === "reject" ||
+    matchedOutbound?.type === "block"
+  ) {
+    return {
+      kind: "block",
+      label: "出口：阻断",
+      outboundTag,
+      isTunnelReceiver: false,
+      isDefaultDirect: false,
+      rule: matchedRule,
+      outbound: matchedOutbound,
+      tunnel: null,
+      targetMachine: null,
+      entryMachine: null,
+    };
+  }
+
+  if (matchedOutbound) {
+    const tunnel = findReverseTunnelForOutbound(matchedOutbound, tunnels);
+    if (tunnel) {
+      const targetMachine =
+        machines.find((m) => m.id === tunnel.target_machine_id) ?? null;
+      const targetName =
+        targetMachine?.name?.trim() || tunnel.target_machine_id;
+      const protoBadge =
+        matchedOutbound.type === "direct"
+          ? "隧道"
+          : formatShortProtocolLabel(matchedOutbound.type);
+      return {
+        kind: "nat_tunnel",
+        label: `出口 → 落地：${targetName} (${protoBadge})`,
+        outboundTag,
+        isTunnelReceiver: false,
+        isDefaultDirect: false,
+        rule: matchedRule,
+        outbound: matchedOutbound,
+        tunnel,
+        targetMachine,
+        entryMachine: null,
+      };
+    }
+
+    if (isOutboundDirectNoOverride(matchedOutbound)) {
+      return {
+        kind: "direct",
+        label: "出口：本机直出",
+        outboundTag,
+        isTunnelReceiver: false,
+        isDefaultDirect: false,
+        rule: matchedRule,
+        outbound: matchedOutbound,
+        tunnel: null,
+        targetMachine: null,
+        entryMachine: null,
+      };
+    }
+  }
+
+  return {
+    kind: "outbound",
+    label: `出口：${outboundTag}`,
+    outboundTag,
+    isTunnelReceiver: false,
+    isDefaultDirect: false,
+    rule: matchedRule,
+    outbound: matchedOutbound,
+    tunnel: null,
+    targetMachine: null,
+    entryMachine: null,
+  };
+}
+
+export function resolveSuggestedNodeName(
+  entryMachine: Pick<Machine, "id" | "name"> | null | undefined,
+  protocol: InboundProtocol | string,
+  outboundTag: string | undefined,
+  tunnels: readonly (Pick<
+    ReverseTunnel,
+    "entry_machine_id" | "target_machine_id" | "entry_local_port"
+  > &
+    Partial<Pick<ReverseTunnel, "enabled">>)[],
+  outbounds: readonly (Pick<
+    Outbound,
+    "machine_id" | "tag" | "type" | "settings_json"
+  > &
+    Partial<Pick<Outbound, "enabled">>)[],
+  machines: readonly Pick<Machine, "id" | "name">[],
+): string {
+  const protoShort = formatShortProtocolLabel(protocol);
+  const cleanTag = (outboundTag ?? "").trim();
+
+  if (
+    entryMachine &&
+    cleanTag &&
+    !RESERVED_OUTBOUND_TAGS.has(cleanTag.toLowerCase())
+  ) {
+    const matchedOutbound =
+      outbounds.find(
+        (o) =>
+          o.machine_id === entryMachine.id &&
+          o.tag === cleanTag &&
+          o.enabled !== false,
+      ) ??
+      outbounds.find(
+        (o) => o.machine_id === entryMachine.id && o.tag === cleanTag,
+      );
+
+    if (matchedOutbound) {
+      const tunnel = findReverseTunnelForOutbound(matchedOutbound, tunnels);
+      if (tunnel) {
+        const targetMachine = machines.find(
+          (m) => m.id === tunnel.target_machine_id,
+        );
+        const targetName = targetMachine?.name?.trim();
+        if (targetName) {
+          return `${targetName}-${protoShort}`;
+        }
+      }
+    }
+  }
+
+  const entryName = entryMachine?.name?.trim() || "";
+  if (entryName) {
+    return `${entryName}-${protoShort}`;
+  }
+  return protoShort;
 }

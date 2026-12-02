@@ -3,16 +3,17 @@ import { Link, Outlet, useLocation } from "react-router-dom";
 import {
   ActivityIcon,
   BellRingIcon,
-  GitForkIcon,
   GlobeIcon,
   LayersIcon,
   LayoutDashboardIcon,
   LogOutIcon,
   PackageIcon,
   RadioIcon,
+  RouteIcon,
   ServerIcon,
   ShieldCheckIcon,
   ShieldIcon,
+  SplitIcon,
   UsersIcon,
   UsersRoundIcon,
   WandSparklesIcon,
@@ -73,8 +74,9 @@ const NAV_SECTIONS: NavSection[] = [
   {
     label: "代理与订阅",
     items: [
-      { path: "/inbounds", label: "协议与线路", icon: RadioIcon },
-      { path: "/tunnels", label: "反向隧道与路由", icon: GitForkIcon },
+      { path: "/inbounds", label: "入站", icon: RadioIcon },
+      { path: "/routes", label: "路由列表", icon: RouteIcon },
+      { path: "/outbounds", label: "出站", icon: SplitIcon },
     ],
   },
   {

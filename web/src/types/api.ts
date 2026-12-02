@@ -105,6 +105,25 @@ export interface Inbound {
   updated_at: string;
 }
 
+export interface InboundPayload {
+  machine_id: string;
+  tag: string;
+  protocol: InboundProtocol | string;
+  listen?: string;
+  listen_port: number;
+  tls_mode?: TLSMode;
+  certificate_id?: string | null;
+  transport_json?: string;
+  settings_json?: string;
+  enabled?: boolean;
+  route_outbound_tag?: string;
+  route_priority?: number;
+}
+
+export interface InboundCreateResponse extends Inbound {
+  route_rule?: RouteRule;
+}
+
 export interface RealityKeypairResponse {
   private_key: string;
   public_key: string;
@@ -579,12 +598,21 @@ export interface ReverseTunnelPayload {
   transport: TunnelTransport;
   entry_listen_endpoint: string;
   entry_bind_addr?: string;
-  entry_local_port: number;
-  target_inbound_id: string;
+  entry_local_port?: number;
+  target_inbound_id?: string;
   certificate_id?: string | null;
   protocols?: TunnelProtocolMode;
   tls_fingerprint?: string;
   enabled?: boolean;
+  auto_create_target_inbound?: boolean;
+  inner_protocol?: InboundProtocol;
+  auto_create_entry_outbound?: boolean;
+  entry_outbound_tag?: string;
+}
+
+export interface ReverseTunnelCreateResponse extends ReverseTunnel {
+  target_inbound?: Inbound;
+  entry_outbound?: Outbound;
 }
 
 export type WizardTemplate =

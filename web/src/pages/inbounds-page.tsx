@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   NetworkIcon,
   PencilIcon,
@@ -50,7 +50,21 @@ import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { ProtocolBadge } from "@/components/shared/status-badge";
 import { api } from "@/lib/api-client";
 import { safeJsonParse } from "@/lib/format";
-import type { CertificateView, Inbound, Machine, Node, UserGroup } from "@/types/api";
+import {
+  formatTLSModeLabel,
+  resolveInboundRouteSummary,
+} from "@/lib/phase2-helpers";
+import type {
+  CertificateView,
+  Inbound,
+  Machine,
+  NginxConfig,
+  Node,
+  Outbound,
+  ReverseTunnel,
+  RouteRule,
+  UserGroup,
+} from "@/types/api";
 
 function extractPortHopping(settingsJSON: string): string {
   const s = safeJsonParse<Record<string, unknown>>(settingsJSON, {});
@@ -63,16 +77,29 @@ function extractPortHopping(settingsJSON: string): string {
 }
 
 export function InboundsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [inbounds, setInbounds] = useState<Inbound[]>([]);
   const [nodes, setNodes] = useState<Node[]>([]);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [groups, setGroups] = useState<UserGroup[]>([]);
   const [certificates, setCertificates] = useState<CertificateView[]>([]);
-  const [machineFilter, setMachineFilter] = useState("all");
+  const [outbounds, setOutbounds] = useState<Outbound[]>([]);
+  const [routeRules, setRouteRules] = useState<RouteRule[]>([]);
+  const [reverseTunnels, setReverseTunnels] = useState<ReverseTunnel[]>([]);
+  const [nginxConfigs, setNginxConfigs] = useState<NginxConfig[]>([]);
+  const [machineFilter, setMachineFilter] = useState(
+    () => searchParams.get("machine") || "all",
+  );
   const [loading, setLoading] = useState(true);
 
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Inbound | null>(null);
+  const [formDefaultMachineId, setFormDefaultMachineId] = useState<
+    string | undefined
+  >(undefined);
+  const [formDefaultOutboundTag, setFormDefaultOutboundTag] = useState<
+    string | undefined
+  >(undefined);
   const [deleting, setDeleting] = useState<Inbound | null>(null);
   const [deletePending, setDeletePending] = useState(false);
 
@@ -82,35 +109,93 @@ export function InboundsPage() {
   const [deletingNode, setDeletingNode] = useState<Node | null>(null);
   const [deleteNodePending, setDeleteNodePending] = useState(false);
 
-  const loadData = useCallback(
-    async (filterId?: string) => {
-      setLoading(true);
-      try {
-        const effectiveFilter = filterId ?? machineFilter;
-        const [machineList, inboundList, nodeList, groupList, certList] = await Promise.all([
-          api.machines.list(),
-          api.inbounds.list(effectiveFilter === "all" ? undefined : effectiveFilter),
-          api.nodes.list(),
-          api.groups.list(),
-          api.certificates.list(),
-        ]);
-        setMachines(machineList);
-        setInbounds(inboundList);
-        setNodes(nodeList);
-        setGroups(groupList);
-        setCertificates(certList);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "加载协议与线路数据失败");
-      } finally {
-        setLoading(false);
-      }
-    },
-    [machineFilter],
-  );
+  useEffect(() => {
+    const paramMachine = searchParams.get("machine") || "all";
+    setMachineFilter(paramMachine);
+  }, [searchParams]);
+
+  useEffect(() => {
+    if (searchParams.get("action") !== "create") {
+      return;
+    }
+    const paramMachine = searchParams.get("machine") || undefined;
+    const paramOutbound = searchParams.get("outbound") || undefined;
+    if (paramMachine) {
+      setMachineFilter(paramMachine);
+    }
+    setEditing(null);
+    setFormDefaultMachineId(paramMachine);
+    setFormDefaultOutboundTag(paramOutbound);
+    setFormOpen(true);
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("action");
+    nextParams.delete("outbound");
+    setSearchParams(nextParams, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [
+        machineList,
+        inboundList,
+        nodeList,
+        groupList,
+        certList,
+        ruleList,
+        outboundList,
+        tunnelList,
+        nginxList,
+      ] = await Promise.all([
+        api.machines.list(),
+        api.inbounds.list(),
+        api.nodes.list(),
+        api.groups.list(),
+        api.certificates.list(),
+        api.routeRules.list(),
+        api.outbounds.list(),
+        api.reverseTunnels.list(),
+        api.nginxConfigs.list().catch(() => [] as NginxConfig[]),
+      ]);
+      setMachines(machineList);
+      setInbounds(inboundList);
+      setNodes(nodeList);
+      setGroups(groupList);
+      setCertificates(certList);
+      setRouteRules(ruleList);
+      setOutbounds(outboundList);
+      setReverseTunnels(tunnelList);
+      setNginxConfigs(nginxList);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "加载入站数据失败");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const handleMachineFilterChange = (nextVal: string | null) => {
+    const next = nextVal || "all";
+    setMachineFilter(next);
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "all") {
+      nextParams.delete("machine");
+    } else {
+      nextParams.set("machine", next);
+    }
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  const filteredInbounds = useMemo(() => {
+    if (machineFilter === "all") {
+      return inbounds;
+    }
+    return inbounds.filter((i) => i.machine_id === machineFilter);
+  }, [inbounds, machineFilter]);
 
   const filterItems = useMemo(
     () => [
@@ -181,16 +266,16 @@ export function InboundsPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">协议与线路</h1>
+          <h1 className="text-xl font-semibold tracking-tight">入站</h1>
           <p className="text-sm text-muted-foreground">
-            管理边缘服务器上的代理协议入站及对外发布的订阅线路（支持一键发布直连线路或追加中转/CDN 衍生线路）。
+            管理边缘服务器上的代理协议入站，绑定路由出口与客户端订阅线路。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Select
             items={filterItems}
             value={machineFilter}
-            onValueChange={(v) => setMachineFilter(v ?? "all")}
+            onValueChange={handleMachineFilterChange}
           >
             <SelectTrigger className="w-48">
               <SelectValue />
@@ -218,11 +303,15 @@ export function InboundsPage() {
             disabled={machines.length === 0}
             onClick={() => {
               setEditing(null);
+              setFormDefaultMachineId(
+                machineFilter === "all" ? undefined : machineFilter,
+              );
+              setFormDefaultOutboundTag(undefined);
               setFormOpen(true);
             }}
           >
             <PlusIcon data-icon="inline-start" />
-            新增协议入站
+            新增入站
           </Button>
         </div>
       </div>
@@ -232,7 +321,7 @@ export function InboundsPage() {
           <Skeleton className="h-32 w-full" />
           <Skeleton className="h-32 w-full" />
         </div>
-      ) : inbounds.length === 0 ? (
+      ) : filteredInbounds.length === 0 ? (
         <Card>
           <CardContent className="pt-6">
             <Empty>
@@ -240,11 +329,11 @@ export function InboundsPage() {
                 <EmptyMedia variant="icon">
                   <RadioIcon />
                 </EmptyMedia>
-                <EmptyTitle>暂无协议入站</EmptyTitle>
+                <EmptyTitle>暂无入站</EmptyTitle>
                 <EmptyDescription>
                   {machines.length === 0
-                    ? "请先前往「边缘服务器」新增至少一台服务器，再回来创建协议与订阅线路。"
-                    : "点击「新增协议入站」创建 VLESS-Reality、Hysteria2 或 Trojan，默认将自动发布为直连订阅线路。"}
+                    ? "请先前往「边缘服务器」新增至少一台服务器，再回来创建入站。"
+                    : "点击「新增入站」创建 VLESS、Hysteria2 或 Trojan 入站，可同步配置出口与订阅线路。"}
                 </EmptyDescription>
               </EmptyHeader>
               {machines.length > 0 ? (
@@ -253,11 +342,15 @@ export function InboundsPage() {
                     size="sm"
                     onClick={() => {
                       setEditing(null);
+                      setFormDefaultMachineId(
+                        machineFilter === "all" ? undefined : machineFilter,
+                      );
+                      setFormDefaultOutboundTag(undefined);
                       setFormOpen(true);
                     }}
                   >
                     <PlusIcon data-icon="inline-start" />
-                    新增协议入站
+                    新增入站
                   </Button>
                 </EmptyContent>
               ) : null}
@@ -266,11 +359,22 @@ export function InboundsPage() {
         </Card>
       ) : (
         <div className="flex flex-col gap-4">
-          {inbounds.map((inb) => {
+          {filteredInbounds.map((inb) => {
             const mach = machineMap.get(inb.machine_id);
             const cert = inb.certificate_id ? certMap.get(inb.certificate_id) : undefined;
             const hopping = inb.protocol === "hysteria2" ? extractPortHopping(inb.settings_json) : "";
             const routes = nodesByInbound.get(inb.id) ?? [];
+            const routeSummary = resolveInboundRouteSummary(
+              inb,
+              routeRules,
+              outbounds,
+              reverseTunnels,
+              machines,
+            );
+            const isLoopbackReceiver =
+              routeSummary.isTunnelReceiver ||
+              (inb.listen === "127.0.0.1" &&
+                reverseTunnels.some((t) => t.target_inbound_id === inb.id));
 
             return (
               <Card key={inb.id}>
@@ -288,10 +392,41 @@ export function InboundsPage() {
                       {cert ? (
                         <Badge variant="outline">
                           <ShieldCheckIcon data-icon="inline-start" />
-                          {cert.domains[0] ?? cert.id}
+                          {formatTLSModeLabel(inb.tls_mode)} · {cert.domains[0] ?? cert.id}
                         </Badge>
                       ) : (
-                        <Badge variant="outline">{inb.tls_mode}</Badge>
+                        <Badge variant="outline">
+                          {formatTLSModeLabel(inb.tls_mode)}
+                        </Badge>
+                      )}
+                      {isLoopbackReceiver ? (
+                        <Badge
+                          variant="secondary"
+                          render={
+                            <Link
+                              to={`/outbounds?tab=tunnels&machine=${encodeURIComponent(inb.machine_id)}`}
+                            />
+                          }
+                        >
+                          隧道内部接应
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant={
+                            routeSummary.kind === "nat_tunnel"
+                              ? "default"
+                              : routeSummary.kind === "block"
+                                ? "destructive"
+                                : "outline"
+                          }
+                          render={
+                            <Link
+                              to={`/routes?machine=${encodeURIComponent(inb.machine_id)}`}
+                            />
+                          }
+                        >
+                          {routeSummary.label}
+                        </Badge>
                       )}
                     </div>
                     <CardDescription>
@@ -304,24 +439,28 @@ export function InboundsPage() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      onClick={() => {
-                        setEditingNode(null);
-                        setDefaultNodeInboundId(inb.id);
-                        setNodeFormOpen(true);
-                      }}
-                    >
-                      <PlusIcon data-icon="inline-start" />
-                      添加衍生/中转线路
-                    </Button>
+                    {!(isLoopbackReceiver && routes.length === 0) ? (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          setEditingNode(null);
+                          setDefaultNodeInboundId(inb.id);
+                          setNodeFormOpen(true);
+                        }}
+                      >
+                        <PlusIcon data-icon="inline-start" />
+                        发布订阅线路
+                      </Button>
+                    ) : null}
                     <Button
                       variant="ghost"
                       size="icon-xs"
                       aria-label={`编辑入站 ${inb.tag}`}
                       onClick={() => {
                         setEditing(inb);
+                        setFormDefaultMachineId(undefined);
+                        setFormDefaultOutboundTag(undefined);
                         setFormOpen(true);
                       }}
                     >
@@ -340,23 +479,47 @@ export function InboundsPage() {
 
                 <CardContent>
                   {routes.length === 0 ? (
-                    <div className="flex items-center justify-between rounded-md border border-dashed px-4 py-3 text-xs text-muted-foreground">
-                      <span className="flex items-center gap-2">
-                        <NetworkIcon className="size-4" />
-                        该入站暂未发布客户端订阅线路（如为 NAT 节点可点击右上角添加经公网中转后的入口线路）。
-                      </span>
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        onClick={() => {
-                          setEditingNode(null);
-                          setDefaultNodeInboundId(inb.id);
-                          setNodeFormOpen(true);
-                        }}
-                      >
-                        发布线路
-                      </Button>
-                    </div>
+                    isLoopbackReceiver ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed bg-muted/20 px-4 py-3 text-xs text-muted-foreground">
+                        <span className="flex items-center gap-2">
+                          <NetworkIcon className="size-4 shrink-0" />
+                          隧道内部接应
+                          {routeSummary.tunnel
+                            ? `：仅供反向隧道「${routeSummary.tunnel.name}」从入口服务器（${routeSummary.entryMachine?.name ?? routeSummary.tunnel.entry_machine_id}）回连转发，无需单独发布订阅线路。`
+                            : "：该回环入站仅供反向隧道内部接应转发，无需单独发布订阅线路。"}
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          nativeButton={false}
+                          render={
+                            <Link
+                              to={`/outbounds?tab=tunnels&machine=${encodeURIComponent(inb.machine_id)}`}
+                            />
+                          }
+                        >
+                          查看回连隧道
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between rounded-md border border-dashed px-4 py-3 text-xs text-muted-foreground">
+                        <span className="flex items-center gap-2">
+                          <NetworkIcon className="size-4" />
+                          该入站暂未发布客户端订阅线路。
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => {
+                            setEditingNode(null);
+                            setDefaultNodeInboundId(inb.id);
+                            setNodeFormOpen(true);
+                          }}
+                        >
+                          发布订阅线路
+                        </Button>
+                      </div>
+                    )
                   ) : (
                     <Table>
                       <TableHeader>
@@ -438,9 +601,15 @@ export function InboundsPage() {
         onOpenChange={setFormOpen}
         inbound={editing}
         machines={machines}
+        inbounds={inbounds}
+        outbounds={outbounds}
+        reverseTunnels={reverseTunnels}
+        nginxConfigs={nginxConfigs}
         certificates={certificates}
         groups={groups}
-        defaultMachineId={machineFilter === "all" ? undefined : machineFilter}
+        defaultMachineId={formDefaultMachineId}
+        defaultOutboundTag={formDefaultOutboundTag}
+        onRefreshData={loadData}
         onSaved={() => void loadData()}
       />
 
@@ -461,7 +630,7 @@ export function InboundsPage() {
             setDeleting(null);
           }
         }}
-        title="删除入站配置"
+        title="删除入站"
         description={`确认删除入站「${deleting?.tag ?? ""}」吗？其名下所有订阅线路也将一并删除。`}
         confirmLabel="确认删除"
         pending={deletePending}

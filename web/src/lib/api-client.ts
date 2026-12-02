@@ -27,6 +27,8 @@ import type {
   DeployerType,
   Edge443Mode,
   Inbound,
+  InboundCreateResponse,
+  InboundPayload,
   Machine,
   MachineControlAction,
   NetTuneProfile,
@@ -49,10 +51,10 @@ import type {
   ReleaseInfo,
   ResetStrategy,
   ReverseTunnel,
+  ReverseTunnelCreateResponse,
   ReverseTunnelPayload,
   RouteRule,
   RouteRulePayload,
-  TLSMode,
   TrafficBucket,
   TrafficLog,
   TrafficRange,
@@ -185,18 +187,11 @@ export interface MachinePayload {
   ops_ssh_enabled?: boolean;
 }
 
-export interface InboundPayload {
-  machine_id: string;
-  tag: string;
-  protocol: string;
-  listen?: string;
-  listen_port: number;
-  tls_mode?: TLSMode;
-  certificate_id?: string | null;
-  transport_json?: string;
-  settings_json?: string;
-  enabled?: boolean;
-}
+export type {
+  InboundCreateResponse,
+  InboundPayload,
+  ReverseTunnelCreateResponse,
+} from "@/types/api";
 
 export interface NodePayload {
   name: string;
@@ -449,7 +444,7 @@ export const api = {
       return request<ReverseTunnel[]>(`/reverse-tunnels${qs}`);
     },
     create: (payload: ReverseTunnelPayload) =>
-      request<ReverseTunnel>("/reverse-tunnels", {
+      request<ReverseTunnelCreateResponse>("/reverse-tunnels", {
         method: "POST",
         body: JSON.stringify(payload),
       }),
@@ -469,7 +464,7 @@ export const api = {
       return request<Inbound[]>(`/inbounds${qs}`);
     },
     create: (payload: InboundPayload) =>
-      request<Inbound>("/inbounds", {
+      request<InboundCreateResponse>("/inbounds", {
         method: "POST",
         body: JSON.stringify(payload),
       }),

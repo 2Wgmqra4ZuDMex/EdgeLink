@@ -1,0 +1,1341 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { ArrowRightIcon, ChevronDownIcon, Settings2Icon } from "lucide-react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
+import { api } from "@/lib/api-client";
+import {
+  buildReverseTunnelDefaults,
+  generateTunnelWsPath,
+  isLoopbackTunnelBindAddr,
+  listEntryNginxHttpsDomains,
+  normalizeReverseTunnelSubmitBindAddr,
+  suggestTunnelOutboundTag,
+  validateReverseTunnelDraft,
+} from "@/lib/phase2-helpers";
+import type {
+  CertificateView,
+  Inbound,
+  InboundProtocol,
+  Machine,
+  NginxConfig,
+  Outbound,
+  ReverseTunnel,
+  ReverseTunnelCreateResponse,
+  ReverseTunnelPayload,
+  TunnelProtocolMode,
+  TunnelTransport,
+} from "@/types/api";
+
+export const TUNNEL_TRANSPORT_CARDS: {
+  value: TunnelTransport;
+  title: string;
+  description: string;
+}[] = [
+  {
+    value: "wss_yamux",
+    title: "HTTPS/WSS 伪装隧道（推荐跨境）",
+    description:
+      "伪装成标准 HTTPS 长连接，可藏在入口机 Nginx 443 站点后，同时承载 TCP 与 UDP。",
+  },
+  {
+    value: "quic_mux",
+    title: "QUIC 原生双协议隧道（低延迟跨境）",
+    description:
+      "基于 TLS 1.3 QUIC 多路复用与原生 UDP 数据报，无队头阻塞，适合 Hysteria2 场景。",
+  },
+  {
+    value: "wireguard",
+    title: "WireGuard（仅限海外互连）",
+    description:
+      "传统 UDP 三层隧道，握手特征明显，仅建议用于同地区或海外机房之间互连。",
+  },
+];
+
+export const NO_CERT_VALUE = "__none__";
+
+export const TUNNEL_PROTOCOL_ITEMS: { label: string; value: TunnelProtocolMode }[] = [
+  { label: "自动按目标入站匹配（推荐）", value: "auto" },
+  { label: "仅 TCP", value: "tcp" },
+  { label: "仅 UDP", value: "udp" },
+  { label: "TCP + UDP 双栈", value: "tcp_udp" },
+];
+
+export type TunnelInnerProtocol = Extract<
+  InboundProtocol,
+  "vless" | "hysteria2" | "trojan"
+>;
+
+export const INNER_PROTOCOL_CARDS: {
+  value: TunnelInnerProtocol;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    value: "vless",
+    label: "VLESS",
+    hint: "通用轻量 TCP/UDP 回环落地，免额外 TLS 开销",
+  },
+  {
+    value: "hysteria2",
+    label: "Hysteria2",
+    hint: "自动启用回环自签 TLS 与 UDP 承载，适合高丢包链路",
+  },
+  {
+    value: "trojan",
+    label: "Trojan",
+    hint: "回环纯明文免密握手开销，兼容标准 Trojan 客户端",
+  },
+];
+
+export function extractEndpointHost(rawEndpoint: string): string {
+  try {
+    const parsed = new URL(rawEndpoint.trim());
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function extractEndpointPath(rawEndpoint: string): string {
+  try {
+    const parsed = new URL(rawEndpoint.trim());
+    return parsed.pathname || "/";
+  } catch {
+    return "";
+  }
+}
+
+export interface ReverseTunnelDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  machines: Machine[];
+  inbounds: Inbound[];
+  existingTunnels?: ReverseTunnel[];
+  outbounds?: Outbound[];
+  nginxConfigs?: NginxConfig[];
+  certificates?: CertificateView[];
+  editing?: ReverseTunnel | null;
+  defaultEntryMachineId?: string;
+  defaultTargetMachineId?: string;
+  onSaved: (created?: ReverseTunnelCreateResponse) => void | Promise<void>;
+}
+
+export interface NatTunnelOrchestrationFormProps {
+  open: boolean;
+  editing?: ReverseTunnel | null;
+  machines: Machine[];
+  inbounds: Inbound[];
+  existingTunnels: ReverseTunnel[];
+  outbounds: Outbound[];
+  nginxConfigs: NginxConfig[];
+  certificates: CertificateView[];
+  defaultEntryMachineId?: string;
+  defaultTargetMachineId?: string;
+  /** When true (used inside OutboundDialog nat_reverse mode), locks auto-create ON. */
+  lockAutoCreate?: boolean;
+  submitLabel?: string;
+  onCancel: () => void;
+  onSaved: (created?: ReverseTunnelCreateResponse) => void | Promise<void>;
+}
+
+export function NatTunnelOrchestrationForm({
+  open,
+  editing = null,
+  machines,
+  inbounds,
+  existingTunnels,
+  outbounds,
+  nginxConfigs,
+  certificates,
+  defaultEntryMachineId,
+  defaultTargetMachineId,
+  lockAutoCreate = false,
+  submitLabel,
+  onCancel,
+  onSaved,
+}: NatTunnelOrchestrationFormProps) {
+  const isEdit = editing !== null;
+
+  const [name, setName] = useState("");
+  const [entryMachineId, setEntryMachineId] = useState("");
+  const [targetMachineId, setTargetMachineId] = useState("");
+  const [transport, setTransport] = useState<TunnelTransport>("wss_yamux");
+  const [innerProtocol, setInnerProtocol] = useState<TunnelInnerProtocol>("vless");
+  const [autoCreateTargetInbound, setAutoCreateTargetInbound] = useState(true);
+  const [autoCreateEntryOutbound, setAutoCreateEntryOutbound] = useState(true);
+  const [entryOutboundTag, setEntryOutboundTag] = useState("");
+  const [outboundTagDirty, setOutboundTagDirty] = useState(false);
+
+  const [endpoint, setEndpoint] = useState("");
+  const [wssPath, setWssPath] = useState("");
+  const [entryBindAddr, setEntryBindAddr] = useState("");
+  const [behindNginx443, setBehindNginx443] = useState(false);
+  const [selectedNginxDomain, setSelectedNginxDomain] = useState("");
+  const [localPort, setLocalPort] = useState("0");
+  const [targetInboundId, setTargetInboundId] = useState("");
+  const [certificateId, setCertificateId] = useState("");
+  const [protocols, setProtocols] = useState<TunnelProtocolMode>("auto");
+  const [tlsFingerprint, setTlsFingerprint] = useState("chrome");
+  const [preservedFingerprint, setPreservedFingerprint] = useState("chrome");
+  const [enabled, setEnabled] = useState(true);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    if (editing) {
+      const loopbackBehindNginx =
+        editing.transport === "wss_yamux" &&
+        isLoopbackTunnelBindAddr(editing.entry_bind_addr);
+      const entryDomains = listEntryNginxHttpsDomains(
+        editing.entry_machine_id,
+        nginxConfigs,
+      );
+      const endpointHost = extractEndpointHost(editing.entry_listen_endpoint);
+      const matchedDomain = entryDomains.includes(endpointHost)
+        ? endpointHost
+        : entryDomains[0] ?? "";
+
+      setName(editing.name);
+      setEntryMachineId(editing.entry_machine_id);
+      setTargetMachineId(editing.target_machine_id);
+      setTransport(editing.transport);
+      setInnerProtocol("vless");
+      setAutoCreateTargetInbound(false);
+      setAutoCreateEntryOutbound(false);
+      setEntryOutboundTag("");
+      setOutboundTagDirty(false);
+      setEndpoint(editing.entry_listen_endpoint);
+      setWssPath(
+        editing.transport === "wss_yamux"
+          ? extractEndpointPath(editing.entry_listen_endpoint)
+          : "",
+      );
+      setEntryBindAddr(editing.entry_bind_addr ?? "");
+      setBehindNginx443(loopbackBehindNginx);
+      setSelectedNginxDomain(matchedDomain);
+      setLocalPort(String(editing.entry_local_port));
+      setTargetInboundId(editing.target_inbound_id);
+      setCertificateId(editing.certificate_id ?? "");
+      setProtocols(editing.protocols || "auto");
+      const initialFp = (editing.tls_fingerprint ?? "").trim();
+      setTlsFingerprint(editing.transport === "wss_yamux" ? initialFp : "");
+      setPreservedFingerprint(initialFp || "chrome");
+      setEnabled(editing.enabled);
+      setAdvancedOpen(false);
+      return;
+    }
+
+    const explicitTarget = defaultTargetMachineId
+      ? machines.find((m) => m.id === defaultTargetMachineId)
+      : undefined;
+    const defaultEntryObj = defaultEntryMachineId
+      ? machines.find((m) => m.id === defaultEntryMachineId)
+      : undefined;
+
+    const targetCandidate =
+      explicitTarget ??
+      (defaultEntryObj?.network_mode === "nat_reverse"
+        ? defaultEntryObj
+        : undefined) ??
+      machines.find(
+        (m) => m.network_mode === "nat_reverse" && m.id !== defaultEntryMachineId,
+      ) ??
+      machines.find((m) => m.id !== defaultEntryMachineId) ??
+      machines[0];
+
+    const entryCandidate =
+      (defaultEntryObj &&
+      defaultEntryObj.id !== targetCandidate?.id &&
+      defaultEntryObj.network_mode !== "nat_reverse"
+        ? defaultEntryObj
+        : undefined) ??
+      machines.find(
+        (m) => m.network_mode === "public" && m.id !== targetCandidate?.id,
+      ) ??
+      machines.find(
+        (m) => m.network_mode !== "nat_reverse" && m.id !== targetCandidate?.id,
+      ) ??
+      (defaultEntryObj && defaultEntryObj.id !== targetCandidate?.id
+        ? defaultEntryObj
+        : undefined) ??
+      machines.find((m) => m.id !== targetCandidate?.id);
+
+    const draft = buildReverseTunnelDefaults({
+      entryMachine: entryCandidate,
+      targetMachine: targetCandidate,
+      targetInbound: undefined,
+      transport: "wss_yamux",
+      entryNginxSites: nginxConfigs,
+      existingTunnels,
+    });
+    const entryDomains = listEntryNginxHttpsDomains(
+      draft.entry_machine_id,
+      nginxConfigs,
+    );
+    const hasLoopback = isLoopbackTunnelBindAddr(draft.entry_bind_addr);
+
+    setName(draft.name);
+    setEntryMachineId(draft.entry_machine_id);
+    setTargetMachineId(draft.target_machine_id);
+    setTransport(draft.transport);
+    setInnerProtocol("vless");
+    setAutoCreateTargetInbound(true);
+    setAutoCreateEntryOutbound(true);
+    setEntryOutboundTag(
+      suggestTunnelOutboundTag(
+        targetCandidate?.name ?? "",
+        "vless",
+        outbounds,
+        draft.entry_machine_id,
+      ),
+    );
+    setOutboundTagDirty(false);
+    setEndpoint(draft.entry_listen_endpoint);
+    setWssPath(
+      draft.transport === "wss_yamux"
+        ? extractEndpointPath(draft.entry_listen_endpoint)
+        : "",
+    );
+    setEntryBindAddr(draft.entry_bind_addr ?? "");
+    setBehindNginx443(hasLoopback);
+    setSelectedNginxDomain(entryDomains[0] ?? "");
+    setLocalPort("0");
+    setTargetInboundId("");
+    setCertificateId("");
+    setProtocols(draft.protocols ?? "auto");
+    const defaultFp = draft.tls_fingerprint ?? "chrome";
+    setTlsFingerprint(defaultFp);
+    setPreservedFingerprint(defaultFp || "chrome");
+    setEnabled(true);
+    setAdvancedOpen(false);
+  }, [
+    open,
+    editing,
+    machines,
+    existingTunnels,
+    outbounds,
+    nginxConfigs,
+    defaultEntryMachineId,
+    defaultTargetMachineId,
+  ]);
+
+  const targetMachineItems = useMemo(
+    () =>
+      machines.map((m) => ({
+        label: `${m.name} (${m.network_mode === "nat_reverse" ? "无公网 NAT" : m.public_ip || "公网"})`,
+        value: m.id,
+      })),
+    [machines],
+  );
+
+  const entryMachineItems = useMemo(
+    () =>
+      machines
+        .filter((m) => m.id !== targetMachineId)
+        .map((m) => ({
+          label: `${m.name} (${m.public_ip || (m.network_mode === "nat_reverse" ? "NAT" : "公网")})`,
+          value: m.id,
+        })),
+    [machines, targetMachineId],
+  );
+
+  const targetInbounds = useMemo(
+    () => inbounds.filter((i) => i.machine_id === targetMachineId),
+    [inbounds, targetMachineId],
+  );
+
+  const targetInboundItems = useMemo(
+    () =>
+      targetInbounds.map((i) => ({
+        label: `${i.tag} (${i.protocol.toUpperCase()} :${i.listen_port})`,
+        value: i.id,
+      })),
+    [targetInbounds],
+  );
+
+  const entryHttpsDomains = useMemo(
+    () => listEntryNginxHttpsDomains(entryMachineId, nginxConfigs),
+    [entryMachineId, nginxConfigs],
+  );
+
+  const entryDomainItems = useMemo(
+    () => entryHttpsDomains.map((d) => ({ label: d, value: d })),
+    [entryHttpsDomains],
+  );
+
+  const certificateItems = useMemo(
+    () => [
+      { label: "不指定证书（自动自签加密）", value: NO_CERT_VALUE },
+      ...certificates.map((c) => {
+        const domainText = c.domains.join(", ") || c.id;
+        const expiryNote = c.not_after
+          ? ` · 剩余 ${c.days_remaining} 天`
+          : ` · ${c.status}`;
+        return {
+          label: `${domainText}${expiryNote}`,
+          value: c.id,
+        };
+      }),
+    ],
+    [certificates],
+  );
+
+  const applyDefaultsForSelection = (params: {
+    nextEntryId: string;
+    nextTargetId: string;
+    nextTransport: TunnelTransport;
+    nextInboundId?: string;
+    nextInnerProto?: TunnelInnerProtocol;
+    nextAutoTarget?: boolean;
+    nextAutoOutbound?: boolean;
+    nextSiteDomain?: string;
+    useNginxSite?: boolean;
+  }) => {
+    if (isEdit) {
+      return;
+    }
+    const {
+      nextEntryId,
+      nextTargetId,
+      nextTransport,
+      nextInboundId,
+      nextInnerProto = innerProtocol,
+      nextAutoTarget = autoCreateTargetInbound,
+      nextAutoOutbound = autoCreateEntryOutbound,
+      nextSiteDomain,
+      useNginxSite,
+    } = params;
+
+    const entryM = machines.find((m) => m.id === nextEntryId);
+    const targetM = machines.find((m) => m.id === nextTargetId);
+    const inb = nextAutoTarget
+      ? undefined
+      : inbounds.find(
+          (i) => i.machine_id === nextTargetId && (!nextInboundId || i.id === nextInboundId),
+        );
+    const shouldUseNginx =
+      nextTransport === "wss_yamux" && (useNginxSite ?? true);
+
+    const draft = buildReverseTunnelDefaults({
+      entryMachine: entryM,
+      targetMachine: targetM,
+      targetInbound: inb,
+      transport: nextTransport,
+      entryNginxSites: shouldUseNginx ? nginxConfigs : undefined,
+      entrySiteDomain: shouldUseNginx ? nextSiteDomain : undefined,
+      existingTunnels,
+    });
+    const domainsForEntry = listEntryNginxHttpsDomains(nextEntryId, nginxConfigs);
+    const hasLoopback = isLoopbackTunnelBindAddr(draft.entry_bind_addr);
+
+    setName(draft.name);
+    setEndpoint(draft.entry_listen_endpoint);
+    setWssPath(
+      nextTransport === "wss_yamux"
+        ? extractEndpointPath(draft.entry_listen_endpoint)
+        : "",
+    );
+    setEntryBindAddr(draft.entry_bind_addr ?? "");
+    setBehindNginx443(hasLoopback);
+    setSelectedNginxDomain(nextSiteDomain ?? domainsForEntry[0] ?? "");
+    setLocalPort(nextAutoTarget ? "0" : String(draft.entry_local_port));
+    setProtocols(draft.protocols ?? "auto");
+    setTlsFingerprint(nextTransport === "wss_yamux" ? "chrome" : "");
+    setPreservedFingerprint("chrome");
+    if (nextTransport !== "quic_mux" && hasLoopback) {
+      setCertificateId("");
+    }
+    if (!nextAutoTarget && inb && !nextInboundId) {
+      setTargetInboundId(inb.id);
+    }
+    if (nextAutoOutbound && !outboundTagDirty) {
+      setEntryOutboundTag(
+        suggestTunnelOutboundTag(
+          targetM?.name ?? "",
+          nextInnerProto,
+          outbounds,
+          nextEntryId,
+        ),
+      );
+    }
+  };
+
+  const handleToggleBehindNginx443 = (nextChecked: boolean) => {
+    setBehindNginx443(nextChecked);
+    const entryM = machines.find((m) => m.id === entryMachineId);
+    const targetM = machines.find((m) => m.id === targetMachineId);
+    const inb = autoCreateTargetInbound
+      ? undefined
+      : inbounds.find((i) => i.id === targetInboundId);
+    if (nextChecked) {
+      const domain = selectedNginxDomain || entryHttpsDomains[0] || "";
+      setSelectedNginxDomain(domain);
+      setCertificateId("");
+      const draft = buildReverseTunnelDefaults({
+        entryMachine: entryM,
+        targetMachine: targetM,
+        targetInbound: inb,
+        transport: "wss_yamux",
+        entryNginxSites: nginxConfigs,
+        entrySiteDomain: domain,
+        existingTunnels,
+      });
+      if (domain) {
+        const nextEp = `wss://${domain}${generateTunnelWsPath()}`;
+        setEndpoint(nextEp);
+        setWssPath(extractEndpointPath(nextEp));
+      }
+      if (!isLoopbackTunnelBindAddr(entryBindAddr)) {
+        setEntryBindAddr(draft.entry_bind_addr || "127.0.0.1:28443");
+      }
+    } else {
+      setEntryBindAddr("");
+      const draft = buildReverseTunnelDefaults({
+        entryMachine: entryM,
+        targetMachine: targetM,
+        targetInbound: inb,
+        transport: "wss_yamux",
+        existingTunnels,
+      });
+      if (!isEdit || isLoopbackTunnelBindAddr(entryBindAddr)) {
+        setEndpoint(draft.entry_listen_endpoint);
+        setWssPath(extractEndpointPath(draft.entry_listen_endpoint));
+      }
+    }
+  };
+
+  const handleSelectNginxDomain = (domain: string) => {
+    setSelectedNginxDomain(domain);
+    if (domain) {
+      let existingPath = "";
+      try {
+        const parsed = new URL(endpoint.trim());
+        if (parsed.pathname && parsed.pathname !== "/") {
+          existingPath = parsed.pathname;
+        }
+      } catch {
+        // ignore invalid current endpoint
+      }
+      const nextPath = existingPath || generateTunnelWsPath();
+      setEndpoint(`wss://${domain}${nextPath}`);
+      setWssPath(nextPath);
+      if (!isLoopbackTunnelBindAddr(entryBindAddr)) {
+        const entryM = machines.find((m) => m.id === entryMachineId);
+        const draft = buildReverseTunnelDefaults({
+          entryMachine: entryM,
+          transport: "wss_yamux",
+          entryNginxSites: nginxConfigs,
+          entrySiteDomain: domain,
+          existingTunnels,
+        });
+        setEntryBindAddr(draft.entry_bind_addr || "127.0.0.1:28443");
+      }
+    }
+  };
+
+  const handleWssPathChange = (rawPath: string) => {
+    setWssPath(rawPath);
+    const trimmed = rawPath.trim();
+    const normalizedPath = trimmed
+      ? trimmed.startsWith("/")
+        ? trimmed
+        : `/${trimmed}`
+      : "/";
+    const host =
+      selectedNginxDomain ||
+      extractEndpointHost(endpoint) ||
+      machines.find((m) => m.id === entryMachineId)?.public_ip ||
+      "";
+    if (host) {
+      setEndpoint(`wss://${host}${normalizedPath}`);
+    }
+  };
+
+  const handleSelectQuicCert = (nextCertId: string) => {
+    const normalizedCertId = nextCertId === NO_CERT_VALUE ? "" : nextCertId;
+    setCertificateId(normalizedCertId);
+    if (!normalizedCertId || transport !== "quic_mux") {
+      return;
+    }
+    const cert = certificates.find((c) => c.id === normalizedCertId);
+    const exactDomain = cert?.domains
+      .map((d) => d.trim())
+      .find((d) => d && !d.startsWith("*."));
+    if (exactDomain) {
+      const portMatch = endpoint.trim().match(/:(\d+)$/);
+      const port = portMatch ? portMatch[1] : "29443";
+      setEndpoint(`quic://${exactDomain}:${port}`);
+    }
+  };
+
+  const handleInnerProtocolChange = (nextProto: TunnelInnerProtocol) => {
+    setInnerProtocol(nextProto);
+    if (!isEdit && autoCreateEntryOutbound && !outboundTagDirty) {
+      const targetM = machines.find((m) => m.id === targetMachineId);
+      setEntryOutboundTag(
+        suggestTunnelOutboundTag(
+          targetM?.name ?? "",
+          nextProto,
+          outbounds,
+          entryMachineId,
+        ),
+      );
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const useAutoTarget = !isEdit && autoCreateTargetInbound;
+    const useAutoOutbound = !isEdit && autoCreateEntryOutbound;
+
+    const effectiveBindAddr = normalizeReverseTunnelSubmitBindAddr(
+      transport,
+      behindNginx443,
+      entryBindAddr,
+    );
+    const effectiveCertId =
+      transport === "wireguard" || (transport === "wss_yamux" && behindNginx443)
+        ? null
+        : certificateId.trim() || null;
+    const effectiveFingerprint =
+      transport === "wss_yamux" ? tlsFingerprint : "";
+
+    const parsedLocalPort =
+      useAutoTarget && localPort.trim() === "" ? 0 : Number(localPort);
+
+    if (useAutoOutbound && entryOutboundTag.trim()) {
+      const desiredTag = entryOutboundTag.trim();
+      const duplicate = outbounds.some(
+        (o) => o.machine_id === entryMachineId && o.tag === desiredTag,
+      );
+      if (duplicate) {
+        toast.error(`入口服务器已存在同名出站 Tag「${desiredTag}」，请换一个名称`);
+        return;
+      }
+    }
+
+    const basePayload: ReverseTunnelPayload = {
+      name: name.trim(),
+      entry_machine_id: entryMachineId,
+      target_machine_id: targetMachineId,
+      transport,
+      entry_listen_endpoint: endpoint.trim(),
+      entry_bind_addr: effectiveBindAddr,
+      entry_local_port: parsedLocalPort,
+      target_inbound_id: useAutoTarget ? undefined : targetInboundId,
+      certificate_id: effectiveCertId,
+      protocols: transport === "wireguard" ? "auto" : protocols,
+      tls_fingerprint: effectiveFingerprint,
+      enabled,
+    };
+
+    const submitPayload: ReverseTunnelPayload = isEdit
+      ? basePayload
+      : {
+          ...basePayload,
+          ...(useAutoTarget
+            ? {
+                auto_create_target_inbound: true,
+                inner_protocol: innerProtocol,
+                target_inbound_id: undefined,
+              }
+            : {}),
+          ...(useAutoOutbound
+            ? {
+                auto_create_entry_outbound: true,
+                entry_outbound_tag: entryOutboundTag.trim() || undefined,
+              }
+            : {}),
+        };
+
+    const validationError = validateReverseTunnelDraft(submitPayload);
+    if (validationError) {
+      toast.error(validationError);
+      return;
+    }
+
+    setSaving(true);
+    try {
+      if (editing) {
+        const updated = await api.reverseTunnels.update(editing.id, basePayload);
+        toast.success(`反向隧道 ${basePayload.name} 已更新`);
+        await onSaved(updated);
+      } else {
+        const created = await api.reverseTunnels.create(submitPayload);
+        toast.success(
+          created.entry_outbound
+            ? `隧道 ${created.name} 与出站「${created.entry_outbound.tag}」已就绪`
+            : `反向隧道 ${created.name} 已创建`,
+        );
+        await onSaved(created);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "保存反向隧道失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const showAutoTargetUI = !isEdit && autoCreateTargetInbound;
+  const showAutoOutboundUI = !isEdit && autoCreateEntryOutbound;
+
+  return (
+    <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
+      <FieldGroup>
+        <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3">
+          <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+            <span>回连方向</span>
+            <Badge variant="outline" className="text-[11px]">
+              无公网落地机
+            </Badge>
+            <ArrowRightIcon className="size-3.5" />
+            <Badge variant="secondary" className="text-[11px]">
+              公网入口
+            </Badge>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field>
+              <FieldLabel htmlFor="tunnel-target">无公网落地机</FieldLabel>
+              <Select
+                items={targetMachineItems}
+                value={targetMachineId}
+                onValueChange={(v) => {
+                  const nextTarget = v ?? "";
+                  setTargetMachineId(nextTarget);
+                  const nextEntry =
+                    entryMachineId === nextTarget
+                      ? machines.find(
+                          (m) => m.id !== nextTarget && m.network_mode === "public",
+                        )?.id ??
+                        machines.find((m) => m.id !== nextTarget)?.id ??
+                        ""
+                      : entryMachineId;
+                  setEntryMachineId(nextEntry);
+                  const firstInb = inbounds.find((i) => i.machine_id === nextTarget);
+                  if (!autoCreateTargetInbound) {
+                    setTargetInboundId(firstInb?.id ?? "");
+                  }
+                  applyDefaultsForSelection({
+                    nextEntryId: nextEntry,
+                    nextTargetId: nextTarget,
+                    nextTransport: transport,
+                    nextInboundId: firstInb?.id,
+                  });
+                }}
+              >
+                <SelectTrigger id="tunnel-target" className="w-full">
+                  <SelectValue placeholder="选择无公网 NAT 落地机" />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {targetMachineItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+
+            <Field>
+              <FieldLabel htmlFor="tunnel-entry">公网入口</FieldLabel>
+              <Select
+                items={entryMachineItems}
+                value={entryMachineId}
+                onValueChange={(v) => {
+                  const nextEntry = v ?? "";
+                  setEntryMachineId(nextEntry);
+                  applyDefaultsForSelection({
+                    nextEntryId: nextEntry,
+                    nextTargetId: targetMachineId,
+                    nextTransport: transport,
+                  });
+                }}
+              >
+                <SelectTrigger id="tunnel-entry" className="w-full">
+                  <SelectValue placeholder="选择公网入口服务器" />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {entryMachineItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+        </div>
+
+        {showAutoTargetUI ? (
+          <Field>
+            <FieldLabel>内层落地协议</FieldLabel>
+            <div className="grid gap-2 sm:grid-cols-3">
+              {INNER_PROTOCOL_CARDS.map((item) => {
+                const active = innerProtocol === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    onClick={() => handleInnerProtocolChange(item.value)}
+                    className={`flex flex-col gap-1 rounded-lg border p-2.5 text-left transition-colors ${
+                      active
+                        ? "border-primary bg-primary/5"
+                        : "border-border hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium">{item.label}</span>
+                      {active ? (
+                        <Badge variant="default" className="text-[10px]">
+                          已选
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <span className="text-[11px] leading-snug text-muted-foreground">
+                      {item.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </Field>
+        ) : null}
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field className={showAutoOutboundUI ? "" : "sm:col-span-2"}>
+            <FieldLabel htmlFor="tunnel-name">隧道名称</FieldLabel>
+            <Input
+              id="tunnel-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="例如: dallas-to-cmcc"
+            />
+          </Field>
+
+          {showAutoOutboundUI ? (
+            <Field>
+              <FieldLabel htmlFor="tunnel-outbound-tag">入口出站 Tag</FieldLabel>
+              <Input
+                id="tunnel-outbound-tag"
+                value={entryOutboundTag}
+                onChange={(e) => {
+                  setOutboundTagDirty(true);
+                  setEntryOutboundTag(e.target.value);
+                }}
+                placeholder="例如: cmcc-vless"
+                className="font-mono text-xs"
+              />
+            </Field>
+          ) : null}
+        </div>
+
+        <Field>
+          <FieldLabel>隧道传输引擎</FieldLabel>
+          <div className="grid gap-2">
+            {TUNNEL_TRANSPORT_CARDS.map((card) => {
+              const selected = transport === card.value;
+              return (
+                <button
+                  key={card.value}
+                  type="button"
+                  onClick={() => {
+                    setTransport(card.value);
+                    if (card.value !== "wss_yamux") {
+                      setBehindNginx443(false);
+                      setEntryBindAddr("");
+                    }
+                    applyDefaultsForSelection({
+                      nextEntryId: entryMachineId,
+                      nextTargetId: targetMachineId,
+                      nextTransport: card.value,
+                      nextInboundId: targetInboundId,
+                    });
+                  }}
+                  className={`flex flex-col gap-1 rounded-lg border p-3 text-left transition-colors ${
+                    selected
+                      ? "border-primary bg-primary/5"
+                      : "border-border hover:bg-muted/40"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium">{card.title}</span>
+                    {selected ? (
+                      <Badge variant="default" className="text-[10px]">
+                        当前选择
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    {card.description}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </Field>
+
+        {transport === "wss_yamux" && behindNginx443 ? (
+          <Field>
+            <FieldLabel htmlFor="tunnel-nginx-domain">入口 Nginx 443 域名</FieldLabel>
+            {entryDomainItems.length > 0 ? (
+              <Select
+                items={entryDomainItems}
+                value={selectedNginxDomain}
+                onValueChange={(v) => handleSelectNginxDomain(v ?? "")}
+              >
+                <SelectTrigger id="tunnel-nginx-domain" className="w-full">
+                  <SelectValue placeholder="选择入口伪装站点域名" />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {entryDomainItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            ) : (
+              <div className="rounded-md border border-dashed bg-background px-3 py-2 text-xs text-muted-foreground">
+                该入口服务器暂无启用的 Nginx 443 站点，可在下方直接填写连接地址或于高级参数关闭 Nginx 443 复用。
+              </div>
+            )}
+          </Field>
+        ) : null}
+
+        {transport === "wss_yamux" && !behindNginx443 ? (
+          <Field>
+            <FieldLabel htmlFor="tunnel-wss-cert">服务端 TLS 证书</FieldLabel>
+            <Select
+              items={certificateItems}
+              value={certificateId || NO_CERT_VALUE}
+              onValueChange={(v) =>
+                setCertificateId(!v || v === NO_CERT_VALUE ? "" : v)
+              }
+            >
+              <SelectTrigger id="tunnel-wss-cert" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent alignItemWithTrigger={false}>
+                <SelectGroup>
+                  {certificateItems.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </Field>
+        ) : null}
+
+        {transport === "quic_mux" ? (
+          <Field>
+            <FieldLabel htmlFor="tunnel-quic-cert">绑定服务端 TLS 证书</FieldLabel>
+            <Select
+              items={certificateItems}
+              value={certificateId || NO_CERT_VALUE}
+              onValueChange={(v) =>
+                handleSelectQuicCert(!v || v === NO_CERT_VALUE ? "" : v)
+              }
+            >
+              <SelectTrigger id="tunnel-quic-cert" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent alignItemWithTrigger={false}>
+                <SelectGroup>
+                  {certificateItems.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <FieldDescription>
+              选择非泛域名证书时会自动填充下方 QUIC 域名；泛域名证书请手动填写具体子域名，留空则自动自签。
+            </FieldDescription>
+          </Field>
+        ) : null}
+
+        <Field>
+          <FieldLabel htmlFor="tunnel-endpoint">
+            {transport === "wss_yamux"
+              ? "WSS 连接地址"
+              : transport === "quic_mux"
+                ? "QUIC 连接地址"
+                : "WireGuard 监听端点"}
+          </FieldLabel>
+          <Input
+            id="tunnel-endpoint"
+            value={endpoint}
+            onChange={(e) => {
+              const nextEp = e.target.value;
+              setEndpoint(nextEp);
+              if (transport === "wss_yamux") {
+                setWssPath(extractEndpointPath(nextEp));
+              }
+            }}
+            className="font-mono text-xs"
+            placeholder={
+              transport === "wireguard"
+                ? "203.0.113.10:51820"
+                : transport === "quic_mux"
+                  ? "quic://edge.example.com:29443"
+                  : "wss://edge.example.com/el-tun-xxxx"
+            }
+          />
+        </Field>
+
+        <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+          <CollapsibleTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="w-fit px-1.5 text-muted-foreground"
+              />
+            }
+          >
+            <Settings2Icon data-icon="inline-start" />
+            高级参数
+            <ChevronDownIcon
+              data-icon="inline-end"
+              className={`transition-transform ${advancedOpen ? "rotate-180" : ""}`}
+            />
+          </CollapsibleTrigger>
+
+          <CollapsibleContent className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3.5 pt-3">
+            {!isEdit && !lockAutoCreate ? (
+              <div className="flex flex-col gap-3">
+                <Field orientation="horizontal">
+                  <FieldContent>
+                    <FieldLabel htmlFor="tunnel-auto-target">
+                      自动创建无公网落地接应入站
+                    </FieldLabel>
+                    <FieldDescription>
+                      自动在无公网机生成 127.0.0.1 回环接应入站，避免手动预先建入站。
+                    </FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="tunnel-auto-target"
+                    checked={autoCreateTargetInbound}
+                    onCheckedChange={(checked) => {
+                      const nextAuto = Boolean(checked);
+                      setAutoCreateTargetInbound(nextAuto);
+                      if (nextAuto) {
+                        setTargetInboundId("");
+                        setLocalPort("0");
+                      } else {
+                        const firstInb = inbounds.find(
+                          (i) => i.machine_id === targetMachineId,
+                        );
+                        setTargetInboundId(firstInb?.id ?? "");
+                        if (localPort.trim() === "0" || localPort.trim() === "") {
+                          const fallbackDraft = buildReverseTunnelDefaults({
+                            entryMachine: machines.find((m) => m.id === entryMachineId),
+                            targetMachine: machines.find((m) => m.id === targetMachineId),
+                            targetInbound: firstInb,
+                            transport,
+                            existingTunnels,
+                          });
+                          setLocalPort(String(fallbackDraft.entry_local_port));
+                        }
+                      }
+                    }}
+                  />
+                </Field>
+
+                <Field orientation="horizontal">
+                  <FieldContent>
+                    <FieldLabel htmlFor="tunnel-auto-outbound">
+                      自动在公网入口生成对应出站
+                    </FieldLabel>
+                  </FieldContent>
+                  <Switch
+                    id="tunnel-auto-outbound"
+                    checked={autoCreateEntryOutbound}
+                    onCheckedChange={(checked) => {
+                      const nextAuto = Boolean(checked);
+                      setAutoCreateEntryOutbound(nextAuto);
+                      if (nextAuto && !outboundTagDirty) {
+                        const targetM = machines.find(
+                          (m) => m.id === targetMachineId,
+                        );
+                        setEntryOutboundTag(
+                          suggestTunnelOutboundTag(
+                            targetM?.name ?? "",
+                            innerProtocol,
+                            outbounds,
+                            entryMachineId,
+                          ),
+                        );
+                      }
+                    }}
+                  />
+                </Field>
+              </div>
+            ) : null}
+
+            {!showAutoTargetUI ? (
+              <Field>
+                <FieldLabel htmlFor="tunnel-inbound">目标节点入站配置</FieldLabel>
+                <Select
+                  items={targetInboundItems}
+                  value={targetInboundId}
+                  onValueChange={(v) => setTargetInboundId(v ?? "")}
+                >
+                  <SelectTrigger id="tunnel-inbound" className="w-full">
+                    <SelectValue placeholder="选择目标节点上的代理入站" />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {targetInboundItems.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+            ) : null}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="tunnel-local-port">
+                  入口本地转发端口 (127.0.0.1)
+                </FieldLabel>
+                <Input
+                  id="tunnel-local-port"
+                  type="number"
+                  min={showAutoTargetUI ? 0 : 1}
+                  max={65535}
+                  value={localPort}
+                  onChange={(e) => setLocalPort(e.target.value)}
+                />
+                {showAutoTargetUI ? (
+                  <FieldDescription>
+                    填 0 表示由中心节点自动分配空闲端口（18443+）。
+                  </FieldDescription>
+                ) : null}
+              </Field>
+
+              {transport !== "wireguard" ? (
+                <Field>
+                  <FieldLabel htmlFor="tunnel-protocols">转发协议模式</FieldLabel>
+                  <Select
+                    items={TUNNEL_PROTOCOL_ITEMS}
+                    value={protocols}
+                    onValueChange={(v) =>
+                      setProtocols((v as TunnelProtocolMode) || "auto")
+                    }
+                  >
+                    <SelectTrigger id="tunnel-protocols" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectGroup>
+                        {TUNNEL_PROTOCOL_ITEMS.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              ) : null}
+            </div>
+
+            {transport === "wss_yamux" ? (
+              <div className="flex flex-col gap-3">
+                <Field orientation="horizontal">
+                  <FieldContent>
+                    <FieldLabel htmlFor="tunnel-behind-nginx">
+                      藏在入口机已有 Nginx 443 伪装站后
+                    </FieldLabel>
+                    <FieldDescription>
+                      由 Nginx 443 站点接管外网 TLS 握手并反代至本机回环端口。
+                    </FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="tunnel-behind-nginx"
+                    checked={behindNginx443}
+                    onCheckedChange={(checked) =>
+                      handleToggleBehindNginx443(Boolean(checked))
+                    }
+                  />
+                </Field>
+
+                {behindNginx443 ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="tunnel-wss-path">WSS 隐藏路径</FieldLabel>
+                      <Input
+                        id="tunnel-wss-path"
+                        value={wssPath}
+                        onChange={(e) => handleWssPathChange(e.target.value)}
+                        placeholder="/el-tun-xxxx"
+                        className="font-mono text-xs"
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="tunnel-bind-addr">
+                        入口本机回环监听地址
+                      </FieldLabel>
+                      <Input
+                        id="tunnel-bind-addr"
+                        value={entryBindAddr}
+                        onChange={(e) => setEntryBindAddr(e.target.value)}
+                        placeholder="127.0.0.1:28443"
+                        className="font-mono text-xs"
+                      />
+                    </Field>
+                  </div>
+                ) : null}
+
+                <Field orientation="horizontal">
+                  <FieldContent>
+                    <FieldLabel htmlFor="tunnel-chrome-fp">
+                      启用 Chrome 浏览器 TLS 指纹伪装
+                    </FieldLabel>
+                    {tlsFingerprint && tlsFingerprint !== "chrome" ? (
+                      <FieldDescription>
+                        当前保留已配置的 TLS 指纹（{tlsFingerprint}）。
+                      </FieldDescription>
+                    ) : null}
+                  </FieldContent>
+                  <Switch
+                    id="tunnel-chrome-fp"
+                    checked={tlsFingerprint !== ""}
+                    onCheckedChange={(checked) =>
+                      setTlsFingerprint(
+                        checked ? preservedFingerprint || "chrome" : "",
+                      )
+                    }
+                  />
+                </Field>
+              </div>
+            ) : null}
+
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldLabel htmlFor="tunnel-enabled">立即启用隧道</FieldLabel>
+              </FieldContent>
+              <Switch
+                id="tunnel-enabled"
+                checked={enabled}
+                onCheckedChange={(checked) => setEnabled(Boolean(checked))}
+              />
+            </Field>
+          </CollapsibleContent>
+        </Collapsible>
+      </FieldGroup>
+
+      <DialogFooter>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={saving}
+          onClick={onCancel}
+        >
+          取消
+        </Button>
+        <Button type="submit" disabled={saving}>
+          {saving ? <Spinner data-icon="inline-start" /> : null}
+          {submitLabel ?? (isEdit ? "保存修改" : "创建反向隧道")}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
+}
+
+export function ReverseTunnelDialog({
+  open,
+  onOpenChange,
+  machines,
+  inbounds,
+  existingTunnels = [],
+  outbounds = [],
+  nginxConfigs = [],
+  certificates = [],
+  editing = null,
+  defaultEntryMachineId,
+  defaultTargetMachineId,
+  onSaved,
+}: ReverseTunnelDialogProps) {
+  const isEdit = editing !== null;
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{isEdit ? "编辑反向隧道" : "新建反向隧道"}</DialogTitle>
+          <DialogDescription>
+            配置无公网落地机主动回连公网入口的数据面加密隧道，密钥由中心节点自动生成下发。
+          </DialogDescription>
+        </DialogHeader>
+
+        <NatTunnelOrchestrationForm
+          open={open}
+          editing={editing}
+          machines={machines}
+          inbounds={inbounds}
+          existingTunnels={existingTunnels}
+          outbounds={outbounds}
+          nginxConfigs={nginxConfigs}
+          certificates={certificates}
+          defaultEntryMachineId={defaultEntryMachineId}
+          defaultTargetMachineId={defaultTargetMachineId}
+          onCancel={() => onOpenChange(false)}
+          onSaved={async (created) => {
+            onOpenChange(false);
+            await onSaved(created);
+          }}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+}

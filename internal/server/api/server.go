@@ -1616,19 +1616,26 @@ func (s *Server) handleGetInbound(w http.ResponseWriter, r *http.Request, id str
 	writeJSON(w, http.StatusOK, redactInbound(*in))
 }
 
+type inboundCreateResponse struct {
+	domain.Inbound
+	RouteRule *domain.RouteRule `json:"route_rule,omitempty"`
+}
+
 func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		MachineID     string                 `json:"machine_id"`
-		Tag           string                 `json:"tag"`
-		Protocol      domain.InboundProtocol `json:"protocol"`
-		Listen        string                 `json:"listen"`
-		ListenPort    int                    `json:"listen_port"`
-		TLSMode       domain.TLSMode         `json:"tls_mode"`
-		CertificateID *string                `json:"certificate_id"`
-		TransportJSON string                 `json:"transport_json"`
-		SettingsJSON  string                 `json:"settings_json"`
-		Enabled       *bool                  `json:"enabled"`
+		MachineID        string                 `json:"machine_id"`
+		Tag              string                 `json:"tag"`
+		Protocol         domain.InboundProtocol `json:"protocol"`
+		Listen           string                 `json:"listen"`
+		ListenPort       int                    `json:"listen_port"`
+		TLSMode          domain.TLSMode         `json:"tls_mode"`
+		CertificateID    *string                `json:"certificate_id"`
+		TransportJSON    string                 `json:"transport_json"`
+		SettingsJSON     string                 `json:"settings_json"`
+		Enabled          *bool                  `json:"enabled"`
+		RouteOutboundTag string                 `json:"route_outbound_tag"`
+		RoutePriority    *int                   `json:"route_priority"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -1643,6 +1650,20 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.store.GetMachine(ctx, machineID); err != nil {
 		writeDomainError(w, err)
 		return
+	}
+
+	routeOutboundTag := strings.TrimSpace(req.RouteOutboundTag)
+	routePrio := 100
+	if routeOutboundTag != "" {
+		if req.RoutePriority != nil {
+			if *req.RoutePriority < 0 {
+				writeJSONError(w, http.StatusBadRequest, "route_priority must be >= 0")
+				return
+			}
+			routePrio = *req.RoutePriority
+		}
+		unlock := s.lockChainKeys("machine:" + machineID)
+		defer unlock()
 	}
 
 	tag := strings.TrimSpace(req.Tag)
@@ -1708,6 +1729,7 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 
 	in := &domain.Inbound{
+		ID:            uuid.NewString(),
 		MachineID:     machineID,
 		Tag:           tag,
 		Protocol:      req.Protocol,
@@ -1719,13 +1741,78 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		SettingsJSON:  settingsJSON,
 		Enabled:       enabled,
 	}
+
+	if routeOutboundTag == "" {
+		if err := s.store.CreateInbound(ctx, in); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		_, _ = s.store.BumpMachineDesiredVersion(ctx, in.MachineID)
+		s.notifyMachines(ctx, in.MachineID)
+		writeJSON(w, http.StatusCreated, redactInbound(*in))
+		return
+	}
+
+	matchBytes, err := json.Marshal(map[string]any{"inbound": []string{tag}})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	candidateRule := &domain.RouteRule{
+		ID:          uuid.NewString(),
+		MachineID:   machineID,
+		Priority:    routePrio,
+		MatchJSON:   string(matchBytes),
+		OutboundTag: routeOutboundTag,
+		Enabled:     true,
+	}
+	if err := s.validateRouteRuleCandidate(ctx, candidateRule); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	existingInbounds, err := s.store.ListInboundsByMachine(ctx, machineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	existingRules, err := s.store.ListRouteRulesByMachine(ctx, machineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	mergedInbounds := make([]domain.Inbound, 0, len(existingInbounds)+1)
+	mergedInbounds = append(mergedInbounds, existingInbounds...)
+	mergedInbounds = append(mergedInbounds, *in)
+	mergedRules := make([]domain.RouteRule, 0, len(existingRules)+1)
+	mergedRules = append(mergedRules, existingRules...)
+	mergedRules = append(mergedRules, *candidateRule)
+
+	if err := s.dryRunCompileMachine(ctx, machineID, machineCompileOverrides{
+		inbounds:   mergedInbounds,
+		routeRules: mergedRules,
+	}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
 	if err := s.store.CreateInbound(ctx, in); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.store.CreateRouteRule(ctx, candidateRule); err != nil {
+		rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.store.DeleteInbound(rbCtx, in.ID)
+		cancel()
 		writeDomainError(w, err)
 		return
 	}
 	_, _ = s.store.BumpMachineDesiredVersion(ctx, in.MachineID)
 	s.notifyMachines(ctx, in.MachineID)
-	writeJSON(w, http.StatusCreated, redactInbound(*in))
+	writeJSON(w, http.StatusCreated, inboundCreateResponse{
+		Inbound:   redactInbound(*in),
+		RouteRule: candidateRule,
+	})
 }
 
 func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id string) {
@@ -1763,6 +1850,19 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 		if _, err := s.store.GetMachine(ctx, mid); err != nil {
 			writeDomainError(w, err)
 			return
+		}
+		if mid != oldMachineID {
+			tunnels, err := s.store.ListReverseTunnels(ctx)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			for _, tun := range tunnels {
+				if tun.TargetInboundID == cur.ID {
+					writeDomainError(w, fmt.Errorf("%w: inbound %q is referenced by reverse tunnel %q (%s) and cannot be moved to another machine", domain.ErrConflict, cur.Tag, tun.Name, tun.ID))
+					return
+				}
+			}
 		}
 		cur.MachineID = mid
 	}
@@ -1871,6 +1971,17 @@ func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request, id 
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	tunnels, err := s.store.ListReverseTunnels(ctx)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	for _, tun := range tunnels {
+		if tun.TargetInboundID == cur.ID {
+			writeDomainError(w, fmt.Errorf("%w: inbound %q is referenced by reverse tunnel %q (%s)", domain.ErrConflict, cur.Tag, tun.Name, tun.ID))
+			return
+		}
 	}
 	if err := s.store.DeleteInbound(ctx, id); err != nil {
 		writeDomainError(w, err)

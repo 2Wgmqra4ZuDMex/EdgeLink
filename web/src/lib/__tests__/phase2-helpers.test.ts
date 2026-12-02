@@ -7,11 +7,19 @@ import {
   buildReverseTunnelDefaults,
   buildWizardRequestPayload,
   createDefaultWizardDraft,
+  filterOutboundsByMachine,
+  findReverseTunnelForOutbound,
+  formatTLSModeLabel,
   listEntryNginxHttpsDomains,
+  listNATBoundOutbounds,
   normalizeReverseTunnelSubmitBindAddr,
   parseDNSSettings,
   resolveInboundDefaultsForMachine,
+  resolveInboundRouteSummary,
   resolveMachineCreateDefaults,
+  resolveSuggestedNodeName,
+  suggestFreeInboundPort,
+  suggestTunnelOutboundTag,
   validateReverseTunnelDraft,
   validateWildcardSNI,
   validateWizardDomainAgainstCert,
@@ -686,5 +694,745 @@ test("normalizeReverseTunnelSubmitBindAddr clears bind addr unless wss_yamux wit
   assert.equal(
     normalizeReverseTunnelSubmitBindAddr("wireguard", true, "127.0.0.1:28443"),
     "",
+  );
+});
+
+test("validateReverseTunnelDraft supports auto-create mode while preserving strict manual validation", () => {
+  const baseAuto = {
+    name: "dallas-to-cmcc",
+    entry_machine_id: "m-entry",
+    target_machine_id: "m-nat",
+    transport: "wss_yamux" as const,
+    entry_listen_endpoint: "wss://edge.example.com/el-tun-abc",
+    entry_bind_addr: "127.0.0.1:28443",
+    entry_local_port: 0,
+    target_inbound_id: "",
+    auto_create_target_inbound: true,
+    inner_protocol: "hysteria2" as const,
+    auto_create_entry_outbound: true,
+    entry_outbound_tag: "cmcc-hy2",
+  };
+
+  assert.equal(validateReverseTunnelDraft(baseAuto), null);
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...baseAuto,
+      entry_local_port: undefined,
+      target_inbound_id: undefined,
+      inner_protocol: "vless",
+    }),
+    null,
+  );
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...baseAuto,
+      entry_local_port: 18443,
+      inner_protocol: "trojan",
+    }),
+    null,
+  );
+
+  // Invalid ports in auto-create mode
+  assert.notEqual(
+    validateReverseTunnelDraft({ ...baseAuto, entry_local_port: -1 }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({ ...baseAuto, entry_local_port: 65536 }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({ ...baseAuto, entry_local_port: 18443.5 }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...baseAuto,
+      entry_local_port: "18443" as never,
+    }),
+    null,
+  );
+
+  // Invalid inner_protocol in auto-create mode
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...baseAuto,
+      inner_protocol: "" as never,
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...baseAuto,
+      inner_protocol: "vmess" as never,
+    }),
+    null,
+  );
+
+  // Reserved entry_outbound_tag when auto_create_entry_outbound is true
+  assert.notEqual(
+    validateReverseTunnelDraft({ ...baseAuto, entry_outbound_tag: "direct" }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({ ...baseAuto, entry_outbound_tag: "BLOCK" }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({ ...baseAuto, entry_outbound_tag: " Reject " }),
+    null,
+  );
+
+  // Manual mode preserves strict checks
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...baseAuto,
+      auto_create_target_inbound: false,
+      target_inbound_id: "",
+      entry_local_port: 18443,
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...baseAuto,
+      auto_create_target_inbound: false,
+      target_inbound_id: "inb-1",
+      entry_local_port: 0,
+    }),
+    null,
+  );
+});
+
+test("formatTLSModeLabel maps known TLS modes and falls back cleanly", () => {
+  assert.equal(formatTLSModeLabel("reality"), "Reality 伪装");
+  assert.equal(formatTLSModeLabel("acme_cert"), "TLS 证书");
+  assert.equal(formatTLSModeLabel("none"), "无加密");
+  assert.equal(formatTLSModeLabel("custom_tls"), "custom_tls");
+  assert.equal(formatTLSModeLabel(""), "—");
+  assert.equal(formatTLSModeLabel(undefined), "—");
+});
+
+test("suggestFreeInboundPort avoids occupied ports, v2ray_api 10085, and selects 443 vs 8443+", () => {
+  assert.equal(suggestFreeInboundPort("m1", "vless", []), 443);
+  assert.equal(suggestFreeInboundPort("m1", "trojan", []), 443);
+  assert.equal(suggestFreeInboundPort("m1", "hysteria2", []), 8443);
+
+  // Ignores other machines
+  assert.equal(
+    suggestFreeInboundPort("m1", "vless", [
+      { machine_id: "m2", listen_port: 443 },
+      { machine_id: "m2", listen_port: 8443 },
+    ]),
+    443,
+  );
+
+  // Occupied 443 falls back to 8443+, including disabled inbounds
+  assert.equal(
+    suggestFreeInboundPort("m1", "vless", [
+      { machine_id: "m1", listen_port: 443 },
+      { machine_id: "m1", listen_port: 8443 },
+    ]),
+    8444,
+  );
+  assert.equal(
+    suggestFreeInboundPort("m1", "hysteria2", [
+      { machine_id: "m1", listen_port: 8443 },
+      { machine_id: "m1", listen_port: 8444 },
+    ]),
+    8445,
+  );
+
+  // Skips reserved 10085 even if scan reaches it
+  const portsThrough10085 = Array.from({ length: 10085 - 8443 }, (_, idx) => ({
+    machine_id: "m1",
+    listen_port: 8443 + idx,
+  }));
+  assert.equal(
+    suggestFreeInboundPort("m1", "hysteria2", portsThrough10085),
+    10086,
+  );
+});
+
+test("suggestTunnelOutboundTag formats names, preserves UTF-8/CJK, and deduplicates per entry machine", () => {
+  assert.equal(
+    suggestTunnelOutboundTag("中国移动", "hysteria2", [], "m-entry"),
+    "中国移动-hy2",
+  );
+  assert.equal(
+    suggestTunnelOutboundTag("  hk  nat - ", "vless", [], "m-entry"),
+    "hk-nat-vless",
+  );
+  assert.equal(
+    suggestTunnelOutboundTag("  ---  ", "trojan", [], "m-entry"),
+    "nat-trojan",
+  );
+
+  const existing = [
+    { machine_id: "m-entry", tag: "中国移动-hy2" },
+    { machine_id: "m-entry", tag: "中国移动-hy2-2" },
+    { machine_id: "m-other", tag: "中国移动-hy2-3" },
+  ];
+  assert.equal(
+    suggestTunnelOutboundTag("中国移动", "hysteria2", existing, "m-entry"),
+    "中国移动-hy2-3",
+  );
+});
+
+test("findReverseTunnelForOutbound matches 127.0.0.1 loopback ports for relay and direct outbounds", () => {
+  const tunnels = [
+    {
+      id: "tun-disabled",
+      entry_machine_id: "m-entry",
+      entry_local_port: 18443,
+      enabled: false,
+    },
+    {
+      id: "tun-enabled",
+      entry_machine_id: "m-entry",
+      entry_local_port: 18443,
+      enabled: true,
+    },
+    {
+      id: "tun-disabled-only",
+      entry_machine_id: "m-entry",
+      entry_local_port: 18444,
+      enabled: false,
+    },
+  ];
+
+  // Prefers enabled tunnel when multiple share a port
+  const relayOut = {
+    machine_id: "m-entry",
+    type: "hysteria2" as const,
+    settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18443 }),
+  };
+  assert.equal(findReverseTunnelForOutbound(relayOut, tunnels)?.id, "tun-enabled");
+
+  // Still matches disabled tunnel if only disabled exists
+  const directOut = {
+    machine_id: "m-entry",
+    type: "direct" as const,
+    settings_json: JSON.stringify({
+      override_address: "127.0.0.1",
+      override_port: 18444,
+    }),
+  };
+  assert.equal(
+    findReverseTunnelForOutbound(directOut, tunnels)?.id,
+    "tun-disabled-only",
+  );
+
+  // Rejects mismatched machine, non-loopback server, invalid JSON, block/null
+  assert.equal(
+    findReverseTunnelForOutbound(
+      { ...relayOut, machine_id: "m-other" },
+      tunnels,
+    ),
+    null,
+  );
+  assert.equal(
+    findReverseTunnelForOutbound(
+      {
+        machine_id: "m-entry",
+        type: "vless",
+        settings_json: JSON.stringify({ server: "198.51.100.1", server_port: 18443 }),
+      },
+      tunnels,
+    ),
+    null,
+  );
+  assert.equal(
+    findReverseTunnelForOutbound(
+      { machine_id: "m-entry", type: "vless", settings_json: "{bad-json" },
+      tunnels,
+    ),
+    null,
+  );
+  assert.equal(
+    findReverseTunnelForOutbound(
+      {
+        machine_id: "m-entry",
+        type: "block",
+        settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18443 }),
+      },
+      tunnels,
+    ),
+    null,
+  );
+  assert.equal(findReverseTunnelForOutbound(null, tunnels), null);
+});
+
+test("listNATBoundOutbounds returns active outbounds paired with enabled tunnels for target NAT machine", () => {
+  const machines = [
+    { id: "m-dallas", name: "达拉斯" },
+    { id: "m-tokyo", name: "东京" },
+    { id: "m-cmcc", name: "中国移动" },
+  ];
+  const tunnels = [
+    {
+      id: "tun-active",
+      entry_machine_id: "m-dallas",
+      target_machine_id: "m-cmcc",
+      entry_local_port: 18443,
+      enabled: true,
+    },
+    {
+      id: "tun-disabled",
+      entry_machine_id: "m-tokyo",
+      target_machine_id: "m-cmcc",
+      entry_local_port: 18444,
+      enabled: false,
+    },
+    {
+      id: "tun-other-nat",
+      entry_machine_id: "m-dallas",
+      target_machine_id: "m-cu",
+      entry_local_port: 18445,
+      enabled: true,
+    },
+  ];
+  const outbounds = [
+    {
+      id: "out-active",
+      machine_id: "m-dallas",
+      type: "hysteria2" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18443 }),
+      enabled: true,
+    },
+    {
+      id: "out-disabled",
+      machine_id: "m-dallas",
+      type: "vless" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18443 }),
+      enabled: false,
+    },
+    {
+      id: "out-for-disabled-tun",
+      machine_id: "m-tokyo",
+      type: "trojan" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18444 }),
+      enabled: true,
+    },
+    {
+      id: "out-other-nat",
+      machine_id: "m-dallas",
+      type: "vless" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18445 }),
+      enabled: true,
+    },
+  ];
+
+  const items = listNATBoundOutbounds("m-cmcc", tunnels, outbounds, machines);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].outbound.id, "out-active");
+  assert.equal(items[0].tunnel.id, "tun-active");
+  assert.equal(items[0].entryMachine?.name, "达拉斯");
+
+  assert.deepEqual(
+    listNATBoundOutbounds("m-unbound", tunnels, outbounds, machines),
+    [],
+  );
+  assert.deepEqual(listNATBoundOutbounds("", tunnels, outbounds, machines), []);
+});
+
+test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, priority, and exit kinds", () => {
+  const machines = [
+    { id: "m-entry", name: "达拉斯" },
+    { id: "m-nat", name: "中国移动" },
+  ];
+  const tunnels = [
+    {
+      id: "tun-hy2",
+      entry_machine_id: "m-entry",
+      target_machine_id: "m-nat",
+      entry_local_port: 18443,
+      target_inbound_id: "inb-nat-rx",
+      enabled: true,
+    },
+  ];
+  const outbounds = [
+    {
+      id: "out-hy2",
+      machine_id: "m-entry",
+      tag: "中国移动-hy2",
+      type: "hysteria2" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18443 }),
+      enabled: true,
+    },
+    {
+      id: "out-warp",
+      machine_id: "m-entry",
+      tag: "warp-out",
+      type: "wireguard" as const,
+      settings_json: JSON.stringify({ server: "162.159.192.1", server_port: 2408 }),
+      enabled: true,
+    },
+    {
+      id: "out-custom-direct",
+      machine_id: "m-entry",
+      tag: "pure-direct",
+      type: "direct" as const,
+      settings_json: "{}",
+      enabled: true,
+    },
+    {
+      id: "out-block-obj",
+      machine_id: "m-entry",
+      tag: "sinkhole",
+      type: "block" as const,
+      settings_json: "{}",
+      enabled: true,
+    },
+  ];
+
+  // 1. Tunnel receiver inbound vs Nginx 127.0.0.1 public inbound
+  const rxSummary = resolveInboundRouteSummary(
+    { id: "inb-nat-rx", machine_id: "m-nat", tag: "tun-rx-hy2-12345678" },
+    [],
+    outbounds,
+    tunnels,
+    machines,
+  );
+  assert.equal(rxSummary.kind, "tunnel_receiver");
+  assert.equal(rxSummary.label, "隧道内部接应");
+  assert.equal(rxSummary.isTunnelReceiver, true);
+  assert.equal(rxSummary.entryMachine?.id, "m-entry");
+
+  const nginxLoopbackPublic = resolveInboundRouteSummary(
+    { id: "inb-ws", machine_id: "m-entry", tag: "vless-ws" },
+    [],
+    outbounds,
+    tunnels,
+    machines,
+  );
+  assert.equal(nginxLoopbackPublic.kind, "direct");
+  assert.equal(nginxLoopbackPublic.label, "出口：本机直出");
+  assert.equal(nginxLoopbackPublic.isDefaultDirect, true);
+
+  // 2. Pure {"inbound":[tag]} rule beats earlier partial split rule and catch-all {}
+  const rules = [
+    {
+      id: "r-disabled",
+      machine_id: "m-entry",
+      priority: 1,
+      match_json: JSON.stringify({ inbound: ["vless-reality"] }),
+      outbound_tag: "block",
+      enabled: false,
+      created_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "r-domain-only",
+      machine_id: "m-entry",
+      priority: 10,
+      match_json: JSON.stringify({ domain_suffix: ["ads.example.com"] }),
+      outbound_tag: "block",
+      enabled: true,
+      created_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "r-partial-ai",
+      machine_id: "m-entry",
+      priority: 50,
+      match_json: JSON.stringify({
+        inbound: ["vless-reality"],
+        rule_set: ["geosite-openai"],
+      }),
+      outbound_tag: "warp-out",
+      enabled: true,
+      created_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "r-pure-nat",
+      machine_id: "m-entry",
+      priority: 100,
+      match_json: JSON.stringify({ inbound: ["vless-reality"] }),
+      outbound_tag: "中国移动-hy2",
+      enabled: true,
+      created_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "r-catchall",
+      machine_id: "m-entry",
+      priority: 200,
+      match_json: "{}",
+      outbound_tag: "warp-out",
+      enabled: true,
+      created_at: "2026-12-01T00:00:00Z",
+    },
+  ];
+  const natSummary = resolveInboundRouteSummary(
+    { id: "inb-rel", machine_id: "m-entry", tag: "vless-reality" },
+    rules,
+    outbounds,
+    tunnels,
+    machines,
+  );
+  assert.equal(natSummary.kind, "nat_tunnel");
+  assert.equal(natSummary.label, "出口 → 落地：中国移动 (HY2)");
+  assert.equal(natSummary.targetMachine?.id, "m-nat");
+
+  // 3. Fallback to catch-all {} when no inbound-specific rule matches
+  const catchAllSummary = resolveInboundRouteSummary(
+    { id: "inb-other", machine_id: "m-entry", tag: "hy2-main" },
+    rules,
+    outbounds,
+    tunnels,
+    machines,
+  );
+  assert.equal(catchAllSummary.kind, "outbound");
+  assert.equal(catchAllSummary.label, "出口：warp-out");
+
+  // 4. Block / reject / direct outbound resolution
+  const blockSummary = resolveInboundRouteSummary(
+    { id: "inb-blk", machine_id: "m-entry", tag: "blk-in" },
+    [
+      {
+        id: "r-blk",
+        machine_id: "m-entry",
+        priority: 100,
+        match_json: JSON.stringify({ inbound: ["blk-in"] }),
+        outbound_tag: "sinkhole",
+        enabled: true,
+      },
+    ],
+    outbounds,
+    tunnels,
+    machines,
+  );
+  assert.equal(blockSummary.kind, "block");
+  assert.equal(blockSummary.label, "出口：阻断");
+
+  const trueDirectOutSummary = resolveInboundRouteSummary(
+    { id: "inb-dir", machine_id: "m-entry", tag: "dir-in" },
+    [
+      {
+        id: "r-dir",
+        machine_id: "m-entry",
+        priority: 100,
+        match_json: JSON.stringify({ inbound: ["dir-in"] }),
+        outbound_tag: "pure-direct",
+        enabled: true,
+      },
+    ],
+    outbounds,
+    tunnels,
+    machines,
+  );
+  assert.equal(trueDirectOutSummary.kind, "direct");
+  assert.equal(trueDirectOutSummary.label, "出口：本机直出");
+  assert.equal(trueDirectOutSummary.isDefaultDirect, false);
+});
+
+test("resolveSuggestedNodeName picks target machine for NAT tunnel outbounds and entry machine otherwise", () => {
+  const machines = [
+    { id: "m-entry", name: "达拉斯" },
+    { id: "m-nat", name: "中国移动" },
+  ];
+  const tunnels = [
+    {
+      entry_machine_id: "m-entry",
+      target_machine_id: "m-nat",
+      entry_local_port: 18443,
+      enabled: true,
+    },
+  ];
+  const outbounds = [
+    {
+      machine_id: "m-entry",
+      tag: "中国移动-hy2",
+      type: "hysteria2" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18443 }),
+      enabled: true,
+    },
+    {
+      machine_id: "m-entry",
+      tag: "warp-out",
+      type: "wireguard" as const,
+      settings_json: JSON.stringify({ server: "162.159.192.1", server_port: 2408 }),
+      enabled: true,
+    },
+  ];
+
+  assert.equal(
+    resolveSuggestedNodeName(
+      machines[0],
+      "hysteria2",
+      "中国移动-hy2",
+      tunnels,
+      outbounds,
+      machines,
+    ),
+    "中国移动-HY2",
+  );
+  assert.equal(
+    resolveSuggestedNodeName(
+      machines[0],
+      "hysteria2",
+      "direct",
+      tunnels,
+      outbounds,
+      machines,
+    ),
+    "达拉斯-HY2",
+  );
+  assert.equal(
+    resolveSuggestedNodeName(
+      machines[0],
+      "vless",
+      "warp-out",
+      tunnels,
+      outbounds,
+      machines,
+    ),
+    "达拉斯-VLESS",
+  );
+  assert.equal(
+    resolveSuggestedNodeName(
+      machines[0],
+      "trojan",
+      undefined,
+      tunnels,
+      outbounds,
+      machines,
+    ),
+    "达拉斯-Trojan",
+  );
+  assert.equal(
+    resolveSuggestedNodeName(null, "hysteria2", "direct", tunnels, outbounds, machines),
+    "HY2",
+  );
+});
+
+test("filterOutboundsByMachine matches owned outbounds and NAT reverse-tunnel outbounds by target_machine_id", () => {
+  const tunnels = [
+    {
+      id: "tun-vless",
+      entry_machine_id: "m-entry",
+      target_machine_id: "m-nat-1",
+      entry_local_port: 18443,
+      enabled: true,
+    },
+    {
+      id: "tun-hy2-disabled",
+      entry_machine_id: "m-entry",
+      target_machine_id: "m-nat-1",
+      entry_local_port: 18444,
+      enabled: false,
+    },
+    {
+      id: "tun-trojan",
+      entry_machine_id: "m-entry-2",
+      target_machine_id: "m-nat-1",
+      entry_local_port: 18445,
+      enabled: true,
+    },
+    {
+      id: "tun-direct-loopback",
+      entry_machine_id: "m-entry",
+      target_machine_id: "m-nat-1",
+      entry_local_port: 18446,
+      enabled: true,
+    },
+    {
+      id: "tun-other-nat",
+      entry_machine_id: "m-entry",
+      target_machine_id: "m-nat-2",
+      entry_local_port: 18447,
+      enabled: true,
+    },
+  ];
+
+  const outbounds = [
+    {
+      id: "out-vless",
+      machine_id: "m-entry",
+      type: "vless" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18443 }),
+      enabled: true,
+    },
+    {
+      id: "out-hy2-disabled",
+      machine_id: "m-entry",
+      type: "hysteria2" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18444 }),
+      enabled: false,
+    },
+    {
+      id: "out-trojan",
+      machine_id: "m-entry-2",
+      type: "trojan" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18445 }),
+      enabled: true,
+    },
+    {
+      id: "out-direct-loopback",
+      machine_id: "m-entry",
+      type: "direct" as const,
+      settings_json: JSON.stringify({
+        override_address: "127.0.0.1",
+        override_port: 18446,
+      }),
+      enabled: true,
+    },
+    {
+      id: "out-other-nat",
+      machine_id: "m-entry",
+      type: "vless" as const,
+      settings_json: JSON.stringify({ server: "127.0.0.1", server_port: 18447 }),
+      enabled: true,
+    },
+    {
+      id: "out-regular-entry",
+      machine_id: "m-entry",
+      type: "socks" as const,
+      settings_json: JSON.stringify({ server: "198.51.100.10", server_port: 1080 }),
+      enabled: true,
+    },
+    {
+      id: "out-regular-entry-2",
+      machine_id: "m-entry-2",
+      type: "wireguard" as const,
+      settings_json: JSON.stringify({ server: "162.159.192.1", server_port: 2408 }),
+      enabled: true,
+    },
+  ];
+
+  // "all" / "" returns all outbounds
+  assert.deepEqual(
+    filterOutboundsByMachine(outbounds, tunnels, "all").map((o) => o.id),
+    outbounds.map((o) => o.id),
+  );
+  assert.deepEqual(
+    filterOutboundsByMachine(outbounds, tunnels, "").map((o) => o.id),
+    outbounds.map((o) => o.id),
+  );
+  assert.deepEqual(
+    filterOutboundsByMachine(outbounds, tunnels, "   ").map((o) => o.id),
+    outbounds.map((o) => o.id),
+  );
+
+  // Filtering by entry_machine_id includes both NAT tunnel outbounds and regular outbounds on that Entry
+  assert.deepEqual(
+    filterOutboundsByMachine(outbounds, tunnels, "m-entry").map((o) => o.id),
+    [
+      "out-vless",
+      "out-hy2-disabled",
+      "out-direct-loopback",
+      "out-other-nat",
+      "out-regular-entry",
+    ],
+  );
+
+  // Filtering by target_machine_id includes all NAT tunnel outbounds targeting nat-1 (including disabled + direct loopback)
+  assert.deepEqual(
+    filterOutboundsByMachine(outbounds, tunnels, "m-nat-1").map((o) => o.id),
+    ["out-vless", "out-hy2-disabled", "out-trojan", "out-direct-loopback"],
+  );
+
+  // Filtering by an unbound NAT machine returns []
+  assert.deepEqual(
+    filterOutboundsByMachine(outbounds, tunnels, "m-nat-unbound"),
+    [],
   );
 });

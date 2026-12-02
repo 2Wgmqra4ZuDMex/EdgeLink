@@ -208,23 +208,25 @@ func NewQUICMuxManager(cfg QUICConfig) *QUICMuxManager {
 	}
 }
 
-// Reconcile converges running quic_mux tunnels to match desired.
-func (m *QUICMuxManager) Reconcile(ctx context.Context, desired []protocol.DesiredTunnel) error {
+// Prune validates desired quic_mux tunnels and stops any running tunnel that was
+// removed or modified before new listeners are bound across engines.
+func (m *QUICMuxManager) Prune(ctx context.Context, desired []protocol.DesiredTunnel) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
 	validated, err := validateQUICTunnels(desired)
 	if err != nil {
 		return err
 	}
-
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
+	return m.pruneLocked(validated)
+}
 
+func (m *QUICMuxManager) pruneLocked(validated []validatedQUICTunnel) error {
 	m.stateMu.RLock()
 	if m.closed {
 		m.stateMu.RUnlock()
@@ -253,6 +255,29 @@ func (m *QUICMuxManager) Reconcile(ctx context.Context, desired []protocol.Desir
 	}
 	for _, t := range toStop {
 		t.stop()
+	}
+	return nil
+}
+
+// Reconcile converges running quic_mux tunnels to match desired.
+func (m *QUICMuxManager) Reconcile(ctx context.Context, desired []protocol.DesiredTunnel) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	validated, err := validateQUICTunnels(desired)
+	if err != nil {
+		return err
+	}
+
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	if err := m.pruneLocked(validated); err != nil {
+		return err
 	}
 
 	for _, vt := range validated {
@@ -1877,7 +1902,13 @@ func (h *quicUDPTargetHub) handleFallbackStream(sid uint32, st *quic.Stream) {
 	}
 	defer func() {
 		st.CancelRead(0)
-		_ = st.Close()
+		if sess.detachFallbackStream(st) {
+			sess.streamWriteMu.Lock()
+			_ = st.Close()
+			sess.streamWriteMu.Unlock()
+		} else {
+			_ = st.Close()
+		}
 	}()
 
 	var buf []byte
@@ -1948,6 +1979,16 @@ func (s *quicUDPTargetSession) attachFallbackStream(st *quic.Stream) {
 		s.fallbackStream = st
 	}
 	s.streamMu.Unlock()
+}
+
+func (s *quicUDPTargetSession) detachFallbackStream(st *quic.Stream) bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.fallbackStream == st {
+		s.fallbackStream = nil
+		return true
+	}
+	return false
 }
 
 func (s *quicUDPTargetSession) terminate() {

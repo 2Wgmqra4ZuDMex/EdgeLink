@@ -137,7 +137,7 @@ func NewHostManager(cfg Config) *HostManager {
 		goos = runtime.GOOS
 	}
 
-	return &HostManager{
+	m := &HostManager{
 		confPath:        confPath,
 		modulesConfPath: modulesConfPath,
 		snapshotPath:    snapshotPath,
@@ -147,6 +147,10 @@ func NewHostManager(cfg Config) *HostManager {
 		goos:            goos,
 		lastProfile:     "off",
 	}
+	if goos == "linux" {
+		m.hydrateFromDisk()
+	}
+	return m
 }
 
 // HashDesiredNetTune returns a stable lowercase hex digest for desired network tuning state.
@@ -229,7 +233,7 @@ func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNetTun
 
 	m.captureBaselineIfAbsent()
 
-	confContent := renderSysctlProfile(profile, qdisc, memBytes)
+	confContent := renderSysctlProfileWithNote(profile, qdisc, note, memBytes)
 	modContent := renderModulesConf(qdisc)
 
 	prevConf, confExisted, err := readOptionalFile(m.confPath)
@@ -308,6 +312,65 @@ func (m *HostManager) setStatus(profile, note string) {
 	m.lastProfile = profile
 	m.lastNote = note
 	m.statusMu.Unlock()
+}
+
+func (m *HostManager) hydrateFromDisk() {
+	raw, err := os.ReadFile(m.confPath)
+	if err != nil {
+		return
+	}
+	profile, qdisc, note, ok := parseManagedConfHeader(string(raw))
+	if !ok {
+		return
+	}
+	_ = qdisc
+	m.setStatus(profile, note)
+}
+
+func parseManagedConfHeader(content string) (profile, qdisc, note string, ok bool) {
+	lines := strings.Split(content, "\n")
+	limit := len(lines)
+	if limit > 8 {
+		limit = 8
+	}
+	for _, line := range lines[:limit] {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "# Managed by EdgeLink (") {
+			start := strings.Index(trimmed, "(")
+			end := strings.Index(trimmed, ")")
+			if start >= 0 && end > start {
+				inner := trimmed[start+1 : end]
+				for _, part := range strings.Split(inner, ",") {
+					kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+					if len(kv) != 2 {
+						continue
+					}
+					switch strings.TrimSpace(kv[0]) {
+					case "profile":
+						profile = normalizeProfile(kv[1])
+					case "qdisc":
+						qdisc = strings.ToLower(strings.TrimSpace(kv[1]))
+					}
+				}
+			}
+		} else if strings.HasPrefix(trimmed, "# Note:") {
+			note = strings.TrimSpace(strings.TrimPrefix(trimmed, "# Note:"))
+		}
+	}
+	if profile != "bbr_fq" && profile != "bbr_cake" {
+		return "", "", "", false
+	}
+	if note == "" {
+		note = defaultFallbackNote(profile, qdisc)
+	}
+	return profile, qdisc, note, true
+}
+
+func defaultFallbackNote(profile, qdisc string) string {
+	if profile == "bbr_cake" && qdisc == "fq" {
+		return "sch_cake unavailable on kernel; fell back to fq"
+	}
+	return ""
 }
 
 func (m *HostManager) ensureBBRAvailable(ctx context.Context) error {
@@ -416,6 +479,10 @@ func computeSocketBufferMaxBytes(memTotalBytes uint64) int64 {
 }
 
 func renderSysctlProfile(profile, qdisc string, memTotalBytes uint64) string {
+	return renderSysctlProfileWithNote(profile, qdisc, defaultFallbackNote(profile, qdisc), memTotalBytes)
+}
+
+func renderSysctlProfileWithNote(profile, qdisc, note string, memTotalBytes uint64) string {
 	rmax := computeSocketBufferMaxBytes(memTotalBytes)
 	maxStr := strconv.FormatInt(rmax, 10)
 	var b strings.Builder
@@ -424,6 +491,11 @@ func renderSysctlProfile(profile, qdisc string, memTotalBytes uint64) string {
 	b.WriteString(", qdisc=")
 	b.WriteString(qdisc)
 	b.WriteString("). Do not edit manually.\n")
+	if strings.TrimSpace(note) != "" {
+		b.WriteString("# Note: ")
+		b.WriteString(strings.ReplaceAll(strings.TrimSpace(note), "\n", " "))
+		b.WriteByte('\n')
+	}
 	fmt.Fprintf(&b, "net.core.rmem_max = %s\n", maxStr)
 	fmt.Fprintf(&b, "net.core.wmem_max = %s\n", maxStr)
 	fmt.Fprintf(&b, "net.ipv4.tcp_rmem = 4096 87380 %s\n", maxStr)

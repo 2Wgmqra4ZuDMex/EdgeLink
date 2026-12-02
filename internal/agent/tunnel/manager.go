@@ -252,6 +252,57 @@ func NewWSSYamuxManager(cfg Config) *WSSYamuxManager {
 	}
 }
 
+// Prune validates desired wss_yamux tunnels and stops any running tunnel that was
+// removed or modified before new listeners are bound across engines.
+func (m *WSSYamuxManager) Prune(ctx context.Context, desired []protocol.DesiredTunnel) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	validated, err := validateDesiredTunnels(desired)
+	if err != nil {
+		return err
+	}
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	return m.pruneLocked(validated)
+}
+
+func (m *WSSYamuxManager) pruneLocked(validated []validatedTunnel) error {
+	m.stateMu.RLock()
+	if m.closed {
+		m.stateMu.RUnlock()
+		return net.ErrClosed
+	}
+	existingSnapshot := make(map[string]*managedTunnel, len(m.tunnels))
+	for id, t := range m.tunnels {
+		existingSnapshot[id] = t
+	}
+	m.stateMu.RUnlock()
+
+	wantByID := make(map[string]validatedTunnel, len(validated))
+	for _, vt := range validated {
+		wantByID[vt.spec.ID] = vt
+	}
+
+	toStop := make([]*managedTunnel, 0)
+	for id, cur := range existingSnapshot {
+		want, ok := wantByID[id]
+		if !ok || !desiredTunnelEqual(cur.spec, want.spec) {
+			toStop = append(toStop, cur)
+			m.stateMu.Lock()
+			delete(m.tunnels, id)
+			m.stateMu.Unlock()
+		}
+	}
+	for _, t := range toStop {
+		t.stop()
+	}
+	return nil
+}
+
 // Reconcile converges running wss_yamux tunnels to match desired.
 func (m *WSSYamuxManager) Reconcile(ctx context.Context, desired []protocol.DesiredTunnel) error {
 	if ctx == nil {
@@ -269,35 +320,9 @@ func (m *WSSYamuxManager) Reconcile(ctx context.Context, desired []protocol.Desi
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
-	m.stateMu.RLock()
-	if m.closed {
-		m.stateMu.RUnlock()
-		return net.ErrClosed
-	}
-	existingSnapshot := make(map[string]*managedTunnel, len(m.tunnels))
-	for id, t := range m.tunnels {
-		existingSnapshot[id] = t
-	}
-	m.stateMu.RUnlock()
-
-	wantByID := make(map[string]validatedTunnel, len(validated))
-	for _, vt := range validated {
-		wantByID[vt.spec.ID] = vt
-	}
-
 	// 1. Stop removed or modified tunnels first so ports are freed cleanly.
-	toStop := make([]*managedTunnel, 0)
-	for id, cur := range existingSnapshot {
-		want, ok := wantByID[id]
-		if !ok || !desiredTunnelEqual(cur.spec, want.spec) {
-			toStop = append(toStop, cur)
-			m.stateMu.Lock()
-			delete(m.tunnels, id)
-			m.stateMu.Unlock()
-		}
-	}
-	for _, t := range toStop {
-		t.stop()
+	if err := m.pruneLocked(validated); err != nil {
+		return err
 	}
 
 	// 2. Start newly added or modified tunnels.

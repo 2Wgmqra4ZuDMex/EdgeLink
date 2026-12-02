@@ -296,3 +296,71 @@ func TestNonLinuxSkipsCleanly(t *testing.T) {
 		t.Fatalf("expected outcome.Skipped=true on non-linux, got %+v", outcome)
 	}
 }
+
+func TestHostManagerHydratesProfileAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "99-edgelink-net-tune.conf")
+	modPath := filepath.Join(dir, "edgelink-bbr.conf")
+
+	liveQdisc := "pfifo_fast"
+	sysReader := func(key string) (string, error) {
+		switch key {
+		case "net.ipv4.tcp_available_congestion_control":
+			return "cubic bbr", nil
+		case "net.ipv4.tcp_congestion_control":
+			return "bbr", nil
+		case "net.core.default_qdisc":
+			return liveQdisc, nil
+		case "net.core.rmem_max":
+			return "16777216", nil
+		default:
+			return "0", nil
+		}
+	}
+
+	mgr1 := NewHostManager(Config{
+		GOOS:            "linux",
+		ConfPath:        confPath,
+		ModulesConfPath: modPath,
+		StateDir:        dir,
+		MemTotalReader:  func() (uint64, error) { return 1024 * 1024 * 1024, nil },
+		SysctlReader:    sysReader,
+		ExecRunner: func(_ context.Context, bin string, args ...string) (string, error) {
+			if bin == "modprobe" && slices.Contains(args, "sch_cake") {
+				return "not found", errors.New("exit status 1")
+			}
+			if bin == "sysctl" && len(args) >= 2 && args[0] == "-p" {
+				liveQdisc = "fq"
+			}
+			return "", nil
+		},
+	})
+
+	if _, err := mgr1.Apply(context.Background(), &protocol.DesiredNetTune{
+		Profile: "bbr_cake",
+		SHA256:  "sha-cake-fallback",
+	}); err != nil {
+		t.Fatalf("mgr1.Apply: %v", err)
+	}
+
+	// Simulate edgelink-agent restart: construct a brand-new HostManager pointing to the same ConfPath
+	// WITHOUT calling Apply again. LiveStatus must hydrate Profile and fallback Note from disk.
+	mgr2 := NewHostManager(Config{
+		GOOS:            "linux",
+		ConfPath:        confPath,
+		ModulesConfPath: modPath,
+		StateDir:        dir,
+		SysctlReader:    sysReader,
+	})
+
+	st := mgr2.LiveStatus(context.Background())
+	if st.Profile != "bbr_cake" {
+		t.Fatalf("expected hydrated Profile='bbr_cake', got %q (status=%+v)", st.Profile, st)
+	}
+	if !strings.Contains(strings.ToLower(st.Note), "fq") {
+		t.Fatalf("expected hydrated fallback Note mentioning fq, got %q (status=%+v)", st.Note, st)
+	}
+	if st.CC != "bbr" || st.Qdisc != "fq" || st.RmemMax != 16777216 {
+		t.Fatalf("unexpected live sysctl metrics: %+v", st)
+	}
+}

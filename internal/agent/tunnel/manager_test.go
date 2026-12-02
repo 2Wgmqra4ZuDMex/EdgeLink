@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -349,9 +348,6 @@ func TestWSSYamux_PlainWSBehindProxyAndRemoveTunnel(t *testing.T) {
 		_ = conn.Close()
 		t.Fatalf("expected entry local port %d closed after tunnel removal", entryLocalPort)
 	}
-	if !errors.Is(nil, nil) {
-		t.Fatal("unreachable")
-	}
 }
 
 func freeLoopbackUDPPort(t *testing.T) int {
@@ -456,13 +452,9 @@ func TestWSSYamuxSplitBindBehindHTTPReverseProxy(t *testing.T) {
 		rp.ServeHTTP(w, r)
 	}))
 	proxySrv.EnableHTTP2 = true
+	proxySrv.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
 	proxySrv.StartTLS()
 	defer proxySrv.Close()
-
-	// Ensure HTTP/2 is advertised alongside HTTP/1.1 so Chrome uTLS must force http/1.1 ALPN for WS Upgrade.
-	if proxySrv.TLS != nil && len(proxySrv.TLS.NextProtos) == 0 {
-		proxySrv.TLS.NextProtos = []string{"h2", "http/1.1"}
-	}
 
 	pool := x509.NewCertPool()
 	pool.AddCert(proxySrv.Certificate())

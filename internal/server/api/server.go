@@ -1742,6 +1742,16 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		Enabled:       enabled,
 	}
 
+	machineTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, machineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := checkInboundPortConflictsWithTunnels(machineTunnels, *in); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
 	if routeOutboundTag == "" {
 		if err := s.store.CreateInbound(ctx, in); err != nil {
 			writeDomainError(w, err)
@@ -1946,6 +1956,16 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 	}
 
 	if err := s.checkInboundUniqueness(ctx, cur.MachineID, cur.ID, cur.Tag, cur.Listen, cur.ListenPort); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	machineTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, cur.MachineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := checkInboundPortConflictsWithTunnels(machineTunnels, *cur); err != nil {
 		writeDomainError(w, err)
 		return
 	}

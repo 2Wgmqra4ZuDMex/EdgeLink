@@ -542,7 +542,11 @@ export function InboundFormDialog({
         const natDefaults = resolveInboundDefaultsForMachine(initMach, "vless");
         const freePort = isInitNAT
           ? 10443
-          : suggestFreeInboundPort(initMachId, "vless", inbounds);
+          : suggestFreeInboundPort(initMachId, "vless", inbounds, {
+              machine: initMach,
+              nginxConfigs,
+              reverseTunnels,
+            });
         const initOutboundTag = defaultOutboundTag?.trim() || "direct";
 
         setMachineId(initMachId);
@@ -627,7 +631,11 @@ export function InboundFormDialog({
         if (!portDirtyRef.current) {
           const freePort = isInitNAT
             ? 10443
-            : suggestFreeInboundPort(initMachId, protocol, inbounds);
+            : suggestFreeInboundPort(initMachId, protocol, inbounds, {
+                machine: initMach,
+                nginxConfigs,
+                reverseTunnels,
+              });
           setListenPort(String(freePort));
           if (!tagDirtyRef.current) {
             setTag(
@@ -672,6 +680,7 @@ export function InboundFormDialog({
     inbounds,
     outbounds,
     reverseTunnels,
+    nginxConfigs,
     defaultMachineId,
     defaultOutboundTag,
     protocol,
@@ -817,10 +826,21 @@ export function InboundFormDialog({
       );
 
       const nextPort = portDirtyRef.current
-        ? Number(listenPort) || (isNextNAT ? 10443 : suggestFreeInboundPort(nextMachId, protocol, inbounds))
+        ? Number(listenPort) ||
+          (isNextNAT
+            ? 10443
+            : suggestFreeInboundPort(nextMachId, protocol, inbounds, {
+                machine: m,
+                nginxConfigs,
+                reverseTunnels,
+              }))
         : isNextNAT
           ? 10443
-          : suggestFreeInboundPort(nextMachId, protocol, inbounds);
+          : suggestFreeInboundPort(nextMachId, protocol, inbounds, {
+              machine: m,
+              nginxConfigs,
+              reverseTunnels,
+            });
       if (!portDirtyRef.current) {
         setListenPort(String(nextPort));
       }
@@ -878,10 +898,21 @@ export function InboundFormDialog({
 
     if (!isEdit) {
       const nextPort = portDirtyRef.current
-        ? Number(listenPort) || (isNatLoopback ? 10443 : suggestFreeInboundPort(machineId, nextProto, inbounds))
+        ? Number(listenPort) ||
+          (isNatLoopback
+            ? 10443
+            : suggestFreeInboundPort(machineId, nextProto, inbounds, {
+                machine: m,
+                nginxConfigs,
+                reverseTunnels,
+              }))
         : isNatLoopback
           ? 10443
-          : suggestFreeInboundPort(machineId, nextProto, inbounds);
+          : suggestFreeInboundPort(machineId, nextProto, inbounds, {
+              machine: m,
+              nginxConfigs,
+              reverseTunnels,
+            });
       if (!portDirtyRef.current) {
         setListenPort(String(nextPort));
       }
@@ -929,7 +960,11 @@ export function InboundFormDialog({
     if (!isEdit && !tagDirtyRef.current) {
       const curPort =
         Number(listenPort) ||
-        suggestFreeInboundPort(machineId, protocol, inbounds);
+        suggestFreeInboundPort(machineId, protocol, inbounds, {
+          machine: m,
+          nginxConfigs,
+          reverseTunnels,
+        });
       setTag(
         buildAutoInboundTag(
           machineId,
@@ -961,6 +996,11 @@ export function InboundFormDialog({
       item.tunnel.entry_machine_id,
       protocol,
       inbounds,
+      {
+        machine: entryMach,
+        nginxConfigs,
+        reverseTunnels,
+      },
     );
 
     portDirtyRef.current = false;
@@ -1750,6 +1790,9 @@ export function InboundFormDialog({
                           />
                         </Field>
                       </div>
+                      <p className="text-xs text-muted-foreground">
+                        留空则回退 BBR；服务端上行 (up_mbps) 对应客户端下载速率，服务端下行 (down_mbps) 对应客户端上传速率。
+                      </p>
                     </div>
                   ) : null}
 

@@ -186,6 +186,17 @@ function formatHostForPort(rawHost: string): string {
   return host;
 }
 
+function isIPLiteral(host: string): boolean {
+  const h = host.trim().replace(/^\[|\]$/g, "");
+  if (!h) {
+    return false;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    return true;
+  }
+  return h.includes(":");
+}
+
 const UNSAFE_TUNNEL_STR_RE = /[\u0000-\u001F\u007F\s;{}'"\\`#$]/;
 const VALID_TLS_FINGERPRINTS = new Set([
   "",
@@ -220,6 +231,10 @@ function extractEndpointPortWithSchemes(
       return null;
     }
     hostPort = raw.slice(idx + 3);
+    const pathIdx = hostPort.search(/[/?#]/);
+    if (pathIdx >= 0) {
+      hostPort = hostPort.slice(0, pathIdx);
+    }
   }
   const match = hostPort.match(/^(?:\[[^\]]+\]|[^:/?#]+):(\d+)$/);
   if (!match) {
@@ -235,6 +250,23 @@ function extractWireGuardEndpointPort(endpoint?: string): number | null {
 
 function extractQuicEndpointPort(endpoint?: string): number | null {
   return extractEndpointPortWithSchemes(endpoint, ["quic"]);
+}
+
+export function extractTunnelPublicUDPPort(
+  transport: TunnelTransport | string | undefined,
+  endpoint?: string,
+  bindAddr?: string,
+): number | null {
+  if (transport === "quic_mux") {
+    return (
+      extractEndpointPortWithSchemes(bindAddr, ["quic", "udp"]) ??
+      extractQuicEndpointPort(endpoint)
+    );
+  }
+  if (transport === "wireguard") {
+    return extractWireGuardEndpointPort(endpoint);
+  }
+  return null;
 }
 
 function extractLoopbackBindPort(bindAddr?: string): number | null {
@@ -336,6 +368,300 @@ export function listEntryNginxHttpsDomains(
   return out;
 }
 
+export interface PortRange {
+  start: number;
+  end: number;
+}
+
+type Hysteria2InboundLike = Pick<
+  Inbound,
+  "machine_id" | "protocol" | "listen_port"
+> &
+  Partial<Pick<Inbound, "tag" | "settings_json" | "enabled">>;
+
+type TunnelEntryCertLike = Pick<CertificateView, "id" | "domains" | "status"> &
+  Partial<Pick<CertificateView, "days_remaining" | "not_after">>;
+
+export function parsePortHoppingRanges(spec: string): PortRange[] {
+  if (!spec || !spec.trim()) {
+    return [];
+  }
+  const normalized = spec.replace(/\s*([-:])\s*/g, "$1");
+  const tokens = normalized.split(/[\s,;，；]+/);
+  const ranges: PortRange[] = [];
+  for (const rawToken of tokens) {
+    const token = rawToken.trim();
+    if (!token) {
+      continue;
+    }
+    if (/^\d+$/.test(token)) {
+      const port = Number(token);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        ranges.push({ start: port, end: port });
+      }
+      continue;
+    }
+    const rangeMatch = token.match(/^(\d+)[-:](\d+)$/);
+    if (!rangeMatch) {
+      continue;
+    }
+    const start = Number(rangeMatch[1]);
+    const end = Number(rangeMatch[2]);
+    if (
+      Number.isInteger(start) &&
+      Number.isInteger(end) &&
+      start >= 1 &&
+      start <= 65535 &&
+      end >= 1 &&
+      end <= 65535 &&
+      start <= end
+    ) {
+      ranges.push({ start, end });
+    }
+  }
+  return ranges;
+}
+
+export function listMachineHysteria2UDPRanges(
+  machineId: string,
+  inbounds?: readonly Hysteria2InboundLike[],
+): Array<{ inboundTag: string; rangeText: string; range: PortRange }> {
+  if (!inbounds || inbounds.length === 0) {
+    return [];
+  }
+  const results: Array<{
+    inboundTag: string;
+    rangeText: string;
+    range: PortRange;
+  }> = [];
+  for (const inb of inbounds) {
+    if (inb.enabled === false) {
+      continue;
+    }
+    if (machineId && inb.machine_id !== machineId) {
+      continue;
+    }
+    if (String(inb.protocol || "").trim().toLowerCase() !== "hysteria2") {
+      continue;
+    }
+    const inboundTag = (inb.tag ?? "").trim() || "hysteria2";
+    if (
+      Number.isInteger(inb.listen_port) &&
+      inb.listen_port >= 1 &&
+      inb.listen_port <= 65535
+    ) {
+      results.push({
+        inboundTag,
+        rangeText: String(inb.listen_port),
+        range: { start: inb.listen_port, end: inb.listen_port },
+      });
+    }
+    const settings = parseJsonObjectSafe(inb.settings_json);
+    if (!settings) {
+      continue;
+    }
+    for (const key of ["port_hopping", "ports", "mport"] as const) {
+      const val = settings[key];
+      let raw = "";
+      if (typeof val === "string") {
+        raw = val;
+      } else if (Array.isArray(val)) {
+        raw = val
+          .filter(
+            (v): v is string | number =>
+              typeof v === "string" || typeof v === "number",
+          )
+          .map(String)
+          .join(",");
+      }
+      if (!raw.trim()) {
+        continue;
+      }
+      for (const r of parsePortHoppingRanges(raw)) {
+        results.push({
+          inboundTag,
+          rangeText: r.start === r.end ? String(r.start) : `${r.start}-${r.end}`,
+          range: r,
+        });
+      }
+    }
+  }
+  return results;
+}
+
+export function findTunnelPortHoppingConflict(
+  port: number,
+  machineId: string,
+  inbounds?: readonly Hysteria2InboundLike[],
+): { inboundTag: string; rangeText: string } | null {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  const ranges = listMachineHysteria2UDPRanges(machineId, inbounds);
+  for (const item of ranges) {
+    if (port >= item.range.start && port <= item.range.end) {
+      return { inboundTag: item.inboundTag, rangeText: item.rangeText };
+    }
+  }
+  return null;
+}
+
+function normalizeCandidateDomain(raw?: string | null): string {
+  const clean = (raw ?? "").trim().replace(/\.+$/, "").toLowerCase();
+  if (!clean || clean.includes("*") || isIPLiteral(clean)) {
+    return "";
+  }
+  return clean;
+}
+
+function isUsableTunnelCertificate(cert: TunnelEntryCertLike): boolean {
+  const status = (cert.status ?? "").trim().toLowerCase();
+  if (
+    status === "error" ||
+    status === "pending" ||
+    status === "revoked" ||
+    status === "expired"
+  ) {
+    return false;
+  }
+  if (typeof cert.days_remaining === "number" && cert.days_remaining <= 0) {
+    return false;
+  }
+  if (cert.days_remaining == null && cert.not_after) {
+    const expiresAt = Date.parse(cert.not_after);
+    if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+      return false;
+    }
+  }
+  return (
+    status === "valid" ||
+    status === "issued" ||
+    (typeof cert.days_remaining === "number" && cert.days_remaining > 0)
+  );
+}
+
+export function pickMatchingCertificateForTunnelEntry(params: {
+  entryMachine?: Pick<Machine, "id" | "public_ip"> | null;
+  entryNginxSites?: readonly Pick<
+    NginxConfig,
+    "id" | "machine_id" | "kind" | "domains" | "listen_ports" | "enabled"
+  >[];
+  certificates?: readonly TunnelEntryCertLike[];
+  endpointHost?: string;
+}): { certificateId: string; matchedDomain: string } | null {
+  const usableCerts = (params.certificates ?? []).filter((c) =>
+    isUsableTunnelCertificate(c),
+  );
+  if (usableCerts.length === 0) {
+    return null;
+  }
+
+  const entryMachineId = params.entryMachine?.id ?? "";
+  const candidateHosts: string[] = [];
+  const seenHosts = new Set<string>();
+  const pushHost = (raw?: string | null) => {
+    const clean = normalizeCandidateDomain(raw);
+    if (clean && !seenHosts.has(clean)) {
+      seenHosts.add(clean);
+      candidateHosts.push(clean);
+    }
+  };
+
+  pushHost(params.endpointHost);
+  pushHost(params.entryMachine?.public_ip);
+  for (const domain of listEntryNginxHttpsDomains(
+    entryMachineId,
+    params.entryNginxSites,
+  )) {
+    pushHost(domain);
+  }
+  for (const cfg of params.entryNginxSites ?? []) {
+    if (cfg.enabled === false) {
+      continue;
+    }
+    if (entryMachineId && cfg.machine_id !== entryMachineId) {
+      continue;
+    }
+    if (cfg.kind !== "http_site" && cfg.kind !== "stream_sni") {
+      continue;
+    }
+    for (const rawDomain of cfg.domains ?? []) {
+      pushHost(rawDomain);
+    }
+  }
+
+  if (candidateHosts.length === 0) {
+    return null;
+  }
+
+  // Pass 1: exact SAN match takes priority over wildcard SANs.
+  for (const host of candidateHosts) {
+    for (const cert of usableCerts) {
+      const hasExact = (cert.domains ?? []).some((rawPattern) => {
+        const pat = rawPattern.trim().replace(/\.+$/, "").toLowerCase();
+        return Boolean(pat) && !isWildcardDomain(pat) && pat === host;
+      });
+      if (hasExact) {
+        return { certificateId: cert.id, matchedDomain: host };
+      }
+    }
+  }
+
+  // Pass 2: RFC 6125 single-level wildcard match, preserving concrete subdomain.
+  for (const host of candidateHosts) {
+    for (const cert of usableCerts) {
+      const hasWildcardMatch = (cert.domains ?? []).some((rawPattern) =>
+        matchesCertDomain(host, rawPattern),
+      );
+      if (hasWildcardMatch) {
+        return { certificateId: cert.id, matchedDomain: host };
+      }
+    }
+  }
+
+  return null;
+}
+
+function pickFreeUDPPort(
+  preferredStart: number,
+  occupiedPorts: ReadonlySet<number>,
+  blockedRanges: readonly PortRange[],
+): number {
+  const sortedRanges = [...blockedRanges].sort(
+    (a, b) => a.start - b.start || a.end - b.end,
+  );
+  const findFrom = (start: number, limit: number): number | null => {
+    let port = start;
+    let rangeIdx = 0;
+    while (port <= limit) {
+      while (
+        rangeIdx < sortedRanges.length &&
+        sortedRanges[rangeIdx].end < port
+      ) {
+        rangeIdx += 1;
+      }
+      if (
+        rangeIdx < sortedRanges.length &&
+        port >= sortedRanges[rangeIdx].start &&
+        port <= sortedRanges[rangeIdx].end
+      ) {
+        port = sortedRanges[rangeIdx].end + 1;
+        continue;
+      }
+      if (!occupiedPorts.has(port)) {
+        return port;
+      }
+      port += 1;
+    }
+    return null;
+  };
+  return (
+    findFrom(preferredStart, 65535) ??
+    findFrom(1024, preferredStart - 1) ??
+    preferredStart
+  );
+}
+
 export type BuiltReverseTunnelDefaults = ReverseTunnelPayload & {
   entry_local_port: number;
   target_inbound_id: string;
@@ -351,6 +677,9 @@ export function buildReverseTunnelDefaults(params: {
     "id" | "machine_id" | "kind" | "domains" | "listen_ports" | "enabled"
   >[];
   entrySiteDomain?: string;
+  behindNginx443?: boolean;
+  entryInbounds?: readonly Hysteria2InboundLike[];
+  certificates?: readonly TunnelEntryCertLike[];
   existingTunnels?: readonly (Pick<
     ReverseTunnel,
     "entry_machine_id" | "entry_local_port"
@@ -370,7 +699,14 @@ export function buildReverseTunnelDefaults(params: {
     (t) => !entryMachineId || t.entry_machine_id === entryMachineId,
   );
 
-  const usedPorts = new Set<number>(entryTunnels.map((t) => t.entry_local_port));
+  const usedPorts = new Set<number>([
+    V2RAY_API_RESERVED_PORT,
+    ...entryTunnels.map((t) => t.entry_local_port),
+    ...(params.entryInbounds ?? [])
+      .filter((i) => !entryMachineId || i.machine_id === entryMachineId)
+      .map((i) => i.listen_port)
+      .filter((p) => Number.isInteger(p) && p > 0),
+  ]);
   let entryLocalPort = 18443;
   while (usedPorts.has(entryLocalPort) && entryLocalPort < 65535) {
     entryLocalPort += 1;
@@ -387,7 +723,9 @@ export function buildReverseTunnelDefaults(params: {
       }
     }
     if (t.transport === "quic_mux") {
-      const qPort = extractQuicEndpointPort(t.entry_listen_endpoint);
+      const qPort =
+        extractEndpointPortWithSchemes(t.entry_bind_addr, ["quic", "udp"]) ??
+        extractQuicEndpointPort(t.entry_listen_endpoint);
       if (qPort !== null) {
         usedQuicPorts.add(qPort);
       }
@@ -398,19 +736,21 @@ export function buildReverseTunnelDefaults(params: {
     }
   }
 
-  let wireGuardPort = 51820;
-  while (usedWireGuardPorts.has(wireGuardPort) && wireGuardPort < 65535) {
-    wireGuardPort += 1;
-  }
-
-  let quicPort = 29443;
-  while (usedQuicPorts.has(quicPort) && quicPort < 65535) {
-    quicPort += 1;
-  }
+  const hy2Ranges = listMachineHysteria2UDPRanges(
+    entryMachineId,
+    params.entryInbounds,
+  ).map((item) => item.range);
+  const usedUDPPorts = new Set<number>([
+    ...usedWireGuardPorts,
+    ...usedQuicPorts,
+  ]);
+  const wireGuardPort = pickFreeUDPPort(51820, usedUDPPorts, hy2Ranges);
+  const quicPort = pickFreeUDPPort(29443, usedUDPPorts, hy2Ranges);
 
   let loopbackBindPort = 28443;
   while (
     (usedLoopbackBindPorts.has(loopbackBindPort) ||
+      usedPorts.has(loopbackBindPort) ||
       loopbackBindPort === entryLocalPort) &&
     loopbackBindPort < 65535
   ) {
@@ -424,21 +764,48 @@ export function buildReverseTunnelDefaults(params: {
   );
   const selectedSiteDomain =
     params.entrySiteDomain?.trim() || availableNginxDomains[0] || "";
+  const useNginxLoopback =
+    transport === "wss_yamux" &&
+    params.behindNginx443 !== false &&
+    Boolean(selectedSiteDomain);
 
   let entryListenEndpoint = "";
   let entryBindAddr = "";
   let tlsFingerprint = "";
+  let matchedCertId: string | undefined;
 
   if (transport === "wss_yamux") {
     tlsFingerprint = "chrome";
-    if (selectedSiteDomain) {
+    if (useNginxLoopback) {
       entryListenEndpoint = `wss://${selectedSiteDomain}${generateTunnelWsPath()}`;
       entryBindAddr = `127.0.0.1:${loopbackBindPort}`;
     } else {
-      entryListenEndpoint = `wss://${host}:8443/tunnel`;
+      const matchedCert = pickMatchingCertificateForTunnelEntry({
+        entryMachine: params.entryMachine,
+        entryNginxSites: params.entryNginxSites,
+        certificates: params.certificates,
+      });
+      const effectiveHost = matchedCert
+        ? formatHostForPort(matchedCert.matchedDomain)
+        : host;
+      entryListenEndpoint = `wss://${effectiveHost}:8443/tunnel`;
+      if (matchedCert) {
+        matchedCertId = matchedCert.certificateId;
+      }
     }
   } else if (transport === "quic_mux") {
-    entryListenEndpoint = `quic://${host}:${quicPort}`;
+    const matchedCert = pickMatchingCertificateForTunnelEntry({
+      entryMachine: params.entryMachine,
+      entryNginxSites: params.entryNginxSites,
+      certificates: params.certificates,
+    });
+    const effectiveHost = matchedCert
+      ? formatHostForPort(matchedCert.matchedDomain)
+      : host;
+    entryListenEndpoint = `quic://${effectiveHost}:${quicPort}`;
+    if (matchedCert) {
+      matchedCertId = matchedCert.certificateId;
+    }
   } else {
     entryListenEndpoint = `${host}:${wireGuardPort}`;
   }
@@ -455,6 +822,7 @@ export function buildReverseTunnelDefaults(params: {
     entry_bind_addr: entryBindAddr,
     entry_local_port: entryLocalPort,
     target_inbound_id: params.targetInbound?.id ?? "",
+    ...(matchedCertId ? { certificate_id: matchedCertId } : {}),
     protocols: "auto",
     tls_fingerprint: tlsFingerprint,
     enabled: true,
@@ -509,6 +877,9 @@ const V2RAY_API_RESERVED_PORT = 10085;
 
 export function validateReverseTunnelDraft(
   draft: Partial<ReverseTunnelPayload>,
+  options?: {
+    entryInbounds?: readonly Hysteria2InboundLike[];
+  },
 ): string | null {
   if (!draft.name?.trim()) {
     return "请输入反向隧道名称";
@@ -619,6 +990,27 @@ export function validateReverseTunnelDraft(
       }
     } catch {
       return "WSS 端点格式无效";
+    }
+  }
+
+  if (
+    draft.enabled !== false &&
+    (transport === "quic_mux" || transport === "wireguard")
+  ) {
+    const udpPort = extractTunnelPublicUDPPort(
+      transport,
+      draft.entry_listen_endpoint,
+      draft.entry_bind_addr,
+    );
+    if (udpPort !== null) {
+      const conflict = findTunnelPortHoppingConflict(
+        udpPort,
+        draft.entry_machine_id ?? "",
+        options?.entryInbounds,
+      );
+      if (conflict) {
+        return `公网 UDP 端口 ${udpPort} 与入口节点 Hysteria2 入站「${conflict.inboundTag}」的监听/跳跃端口（${conflict.rangeText}）冲突，请更换端口`;
+      }
     }
   }
 
@@ -1750,6 +2142,21 @@ export function suggestFreeInboundPort(
   machineId: string,
   protocol: InboundProtocol | string,
   existingInbounds: readonly Pick<Inbound, "machine_id" | "listen_port">[],
+  options?: {
+    machine?: Pick<Machine, "edge_443_mode"> | null;
+    nginxConfigs?: readonly Pick<
+      NginxConfig,
+      "machine_id" | "kind" | "listen_ports" | "enabled"
+    >[];
+    reverseTunnels?: readonly (Pick<
+      ReverseTunnel,
+      | "entry_machine_id"
+      | "transport"
+      | "entry_listen_endpoint"
+      | "entry_local_port"
+    > &
+      Partial<Pick<ReverseTunnel, "entry_bind_addr" | "enabled">>)[];
+  },
 ): number {
   const usedPorts = new Set<number>([V2RAY_API_RESERVED_PORT]);
   for (const inb of existingInbounds) {
@@ -1758,6 +2165,75 @@ export function suggestFreeInboundPort(
     }
     if (Number.isInteger(inb.listen_port) && inb.listen_port > 0) {
       usedPorts.add(inb.listen_port);
+    }
+  }
+
+  if (options?.machine?.edge_443_mode === "nginx_stream_sni") {
+    usedPorts.add(443);
+  }
+  for (const cfg of options?.nginxConfigs ?? []) {
+    if (cfg.enabled === false) {
+      continue;
+    }
+    if (machineId && cfg.machine_id !== machineId) {
+      continue;
+    }
+    if (cfg.kind !== "http_site" && cfg.kind !== "stream_sni") {
+      continue;
+    }
+    if (
+      !Array.isArray(cfg.listen_ports) ||
+      cfg.listen_ports.length === 0 ||
+      cfg.listen_ports.includes(443)
+    ) {
+      usedPorts.add(443);
+    }
+  }
+
+  for (const t of options?.reverseTunnels ?? []) {
+    if (t.enabled === false) {
+      continue;
+    }
+    if (machineId && t.entry_machine_id !== machineId) {
+      continue;
+    }
+    if (Number.isInteger(t.entry_local_port) && t.entry_local_port > 0) {
+      usedPorts.add(t.entry_local_port);
+    }
+    const bindPort = extractEndpointPortWithSchemes(t.entry_bind_addr, [
+      "http",
+      "ws",
+      "quic",
+      "udp",
+    ]);
+    if (bindPort !== null) {
+      usedPorts.add(bindPort);
+    }
+    if (t.transport === "quic_mux") {
+      const qPort = extractQuicEndpointPort(t.entry_listen_endpoint);
+      if (qPort !== null) {
+        usedPorts.add(qPort);
+      }
+    } else if (t.transport === "wireguard") {
+      const wgPort = extractWireGuardEndpointPort(t.entry_listen_endpoint);
+      if (wgPort !== null) {
+        usedPorts.add(wgPort);
+      }
+    } else if (t.transport === "wss_yamux") {
+      const wssPort = extractEndpointPortWithSchemes(t.entry_listen_endpoint, [
+        "ws",
+        "wss",
+      ]);
+      if (wssPort !== null) {
+        usedPorts.add(wssPort);
+      } else if (!t.entry_bind_addr?.trim()) {
+        const epLower = t.entry_listen_endpoint.trim().toLowerCase();
+        if (epLower.startsWith("wss://")) {
+          usedPorts.add(443);
+        } else if (epLower.startsWith("ws://")) {
+          usedPorts.add(80);
+        }
+      }
     }
   }
 

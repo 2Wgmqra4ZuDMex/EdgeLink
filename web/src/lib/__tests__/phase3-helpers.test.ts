@@ -29,6 +29,7 @@ import {
   hydrateDeploymentFormState,
   isAgentVersionAtLeast,
   isDNS01CredentialProvider,
+  isLoopbackTunnelOutbound,
   isNewerReleaseVersion,
   isOutboundTrueDirect,
   isParseableAgentVersion,
@@ -1894,4 +1895,56 @@ test("IPv6 validation rejects IPv4-before-:: and appendIPToSecurityBlacklist han
   const dupCIDR = appendIPToSecurityBlacklist(cidrInitial, "2001:db8::1/64");
   assert.equal(dupCIDR.error, undefined);
   assert.equal(dupCIDR.added, false);
+});
+
+test("isLoopbackTunnelOutbound detects 127.0.0.1 tunnel outbounds and preserves tls.insecure on HY2 bandwidth edits", () => {
+  const tunnels = [
+    {
+      id: "tun-cmcc-hy2",
+      name: "dallas-to-cmcc",
+      entry_machine_id: "m-dallas",
+      entry_local_port: 18443,
+      enabled: true,
+    },
+  ];
+
+  const parsed = parseOutboundSettingsToForm(
+    "hysteria2",
+    JSON.stringify({
+      server: "127.0.0.1",
+      server_port: 18443,
+      password: "secret-password",
+      tls: { enabled: true, insecure: true, alpn: ["h3"] },
+    }),
+  );
+  assert.equal(parsed.insecure, true);
+
+  const detected = isLoopbackTunnelOutbound(parsed, "m-dallas", tunnels);
+  assert.equal(detected.isLoopback, true);
+  assert.equal(detected.matchedTunnel?.id, "tun-cmcc-hy2");
+
+  // Routine HY2 bandwidth edit preserves tls.insecure === true
+  const editedForm = {
+    ...parsed,
+    up_mbps: "50",
+    down_mbps: "50",
+  };
+  const rebuilt = buildOutboundTemplateSettings(editedForm);
+  assert.equal(rebuilt.error, undefined);
+  assert.equal(rebuilt.settings?.up_mbps, 50);
+  assert.equal(rebuilt.settings?.down_mbps, 50);
+  assert.deepEqual(rebuilt.settings?.tls, {
+    enabled: true,
+    insecure: true,
+    alpn: ["h3"],
+  });
+
+  // Public non-loopback outbound is not flagged as loopback
+  const publicDetected = isLoopbackTunnelOutbound(
+    { ...parsed, server: "45.58.52.188" },
+    "m-dallas",
+    tunnels,
+  );
+  assert.equal(publicDetected.isLoopback, false);
+  assert.equal(publicDetected.matchedTunnel, null);
 });

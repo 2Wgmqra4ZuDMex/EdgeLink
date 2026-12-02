@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -30,10 +31,16 @@ import (
 const (
 	TransportQUICMux = "quic_mux"
 
-	quicAuthTimeout      = 5 * time.Second
-	quicControlMaxFrame  = 16 * 1024
-	quicMaxInStreams     = 4096
-	quicMaxIdleTimeout   = 30 * time.Second
+	quicAuthTimeout     = 5 * time.Second
+	quicControlMaxFrame = 16 * 1024
+	quicMaxInStreams    = 4096
+	quicMaxIdleTimeout  = 30 * time.Second
+
+	quicCapUDPFrag  = "udp_frag_v1"
+	quicCapConnPool = "conn_pool_v1"
+
+	defaultQUICConnPoolSize = 4
+	maxQUICConnPoolSize     = 8
 )
 
 // QUICConfig configures a QUICMuxManager.
@@ -46,6 +53,8 @@ type QUICConfig struct {
 	ReconnectMax       time.Duration
 	AuthWindow         time.Duration
 	UDPIdleTimeout     time.Duration
+	ConnPoolSize       int
+	DisableUDPFrag     bool
 	TLSConfig          *tls.Config
 	InsecureSkipVerify *bool
 	ServerTLSConfig    *tls.Config
@@ -65,16 +74,40 @@ type QUICMuxManager struct {
 	reconnectMax   time.Duration
 	authWindow     time.Duration
 	udpIdleTimeout time.Duration
+	connPoolSize   int
+	disableUDPFrag bool
 	skipTLSVerify  bool
 	listenTCP      func(ctx context.Context, network, addr string) (net.Listener, error)
 	listenPacket   func(ctx context.Context, network, addr string) (net.PacketConn, error)
 	dialTarget     func(ctx context.Context, network, addr string) (net.Conn, error)
 	serverTLSProto *tls.Config
 
-	applyMu sync.Mutex
-	stateMu sync.RWMutex
-	closed  bool
-	tunnels map[string]*quicManagedTunnel
+	applyMu       sync.Mutex
+	stateMu       sync.RWMutex
+	closed        bool
+	tunnels       map[string]*quicManagedTunnel
+	quicServersMu sync.Mutex
+	quicServers   map[string]*sharedQUICServer
+}
+
+type quicRouteCert struct {
+	tunnelID   string
+	serverName string
+	cert       *tls.Certificate
+}
+
+type sharedQUICServer struct {
+	key     string
+	udpConn net.PacketConn
+	tr      *quic.Transport
+	ln      *quic.Listener
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+
+	routesMu    sync.RWMutex
+	routes      map[string]*quicManagedTunnel
+	certs       map[string]quicRouteCert
+	sortedCerts []quicRouteCert
 }
 
 type parsedQUICEndpoint struct {
@@ -91,6 +124,13 @@ type validatedQUICTunnel struct {
 	hasUDP   bool
 }
 
+type quicPoolConn struct {
+	qConn           *quic.Conn
+	poolID          string
+	poolIndex       int
+	supportsUDPFrag bool
+}
+
 type quicManagedTunnel struct {
 	mgr      *QUICMuxManager
 	spec     protocol.DesiredTunnel
@@ -99,6 +139,7 @@ type quicManagedTunnel struct {
 	hasTCP   bool
 	hasUDP   bool
 
+	runCtx context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
@@ -108,28 +149,34 @@ type quicManagedTunnel struct {
 	lastError string
 
 	// Entry server fields
-	quicUDPConn  net.PacketConn
-	quicTransp   *quic.Transport
-	quicLn       *quic.Listener
-	localLn      net.Listener
-	localUDPConn net.PacketConn
-	udpEntry     *quicUDPEntryRelay
+	quicUnregister func()
+	localLn        net.Listener
+	localUDPConn   net.PacketConn
+	udpEntry       *quicUDPEntryRelay
 
-	connMu     sync.Mutex
-	stopped    bool
-	activeConn *quic.Conn
+	connMu          sync.Mutex
+	stopped         bool
+	activePoolID    string
+	poolEpoch       uint64
+	activeConns     []*quicPoolConn
+	activeTargetHub *quicUDPTargetHub
+	tcpRR           atomic.Uint64
 
 	nonceMu    sync.Mutex
 	seenNonces map[string]int64
 }
 
 type quicControlMessage struct {
-	Type     string `json:"type"`
-	TunnelID string `json:"tunnel_id,omitempty"`
-	TS       int64  `json:"ts,omitempty"`
-	Nonce    string `json:"nonce,omitempty"`
-	Sig      string `json:"sig,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Type      string   `json:"type"`
+	TunnelID  string   `json:"tunnel_id,omitempty"`
+	TS        int64    `json:"ts,omitempty"`
+	Nonce     string   `json:"nonce,omitempty"`
+	Sig       string   `json:"sig,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	Caps      []string `json:"caps,omitempty"`
+	PoolID    string   `json:"pool_id,omitempty"`
+	PoolIndex int      `json:"pool_index,omitempty"`
+	PoolSize  int      `json:"pool_size,omitempty"`
 }
 
 // NewQUICMuxManager constructs a native TLS 1.3 quic_mux reverse tunnel manager.
@@ -165,6 +212,12 @@ func NewQUICMuxManager(cfg QUICConfig) *QUICMuxManager {
 	if udpIdleTimeout <= 0 {
 		udpIdleTimeout = defaultUDPIdleTimeout
 	}
+	connPoolSize := cfg.ConnPoolSize
+	if connPoolSize <= 0 {
+		connPoolSize = defaultQUICConnPoolSize
+	} else if connPoolSize > maxQUICConnPoolSize {
+		connPoolSize = maxQUICConnPoolSize
+	}
 	skipVerify := true
 	if cfg.InsecureSkipVerify != nil {
 		skipVerify = *cfg.InsecureSkipVerify
@@ -199,12 +252,15 @@ func NewQUICMuxManager(cfg QUICConfig) *QUICMuxManager {
 		reconnectMax:   reconnectMax,
 		authWindow:     authWindow,
 		udpIdleTimeout: udpIdleTimeout,
+		connPoolSize:   connPoolSize,
+		disableUDPFrag: cfg.DisableUDPFrag,
 		skipTLSVerify:  skipVerify,
 		listenTCP:      listenTCP,
 		listenPacket:   listenPacket,
 		dialTarget:     dialTarget,
 		serverTLSProto: serverTLS,
 		tunnels:        make(map[string]*quicManagedTunnel),
+		quicServers:    make(map[string]*sharedQUICServer),
 	}
 }
 
@@ -464,6 +520,7 @@ func (m *QUICMuxManager) startTunnel(vt validatedQUICTunnel) (*quicManagedTunnel
 		bindAddr:   vt.bindAddr,
 		hasTCP:     vt.hasTCP,
 		hasUDP:     vt.hasUDP,
+		runCtx:     runCtx,
 		cancel:     cancel,
 		status:     "connecting",
 		seenNonces: make(map[string]int64),
@@ -486,36 +543,146 @@ func (m *QUICMuxManager) startTunnel(vt validatedQUICTunnel) (*quicManagedTunnel
 	return mt, nil
 }
 
-func (m *QUICMuxManager) buildServerTLSConfig(mt *quicManagedTunnel) (*tls.Config, error) {
-	var tlsCfg *tls.Config
-	if m.serverTLSProto != nil {
-		tlsCfg = m.serverTLSProto.Clone()
-	} else if mt.spec.CertPath != "" && mt.spec.KeyPath != "" {
+func ensureCertLeaf(cert *tls.Certificate) {
+	if cert == nil || cert.Leaf != nil || len(cert.Certificate) == 0 {
+		return
+	}
+	if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+		cert.Leaf = leaf
+	}
+}
+
+func (m *QUICMuxManager) loadServerTunnelCert(mt *quicManagedTunnel) (quicRouteCert, error) {
+	serverName := strings.TrimSuffix(strings.TrimSpace(mt.spec.TLSServerName), ".")
+	if serverName == "" {
+		serverName = strings.TrimSuffix(strings.TrimSpace(mt.endpoint.host), ".")
+	}
+
+	if m.serverTLSProto != nil && len(m.serverTLSProto.Certificates) > 0 && mt.spec.CertPath == "" {
+		cert := m.serverTLSProto.Certificates[0]
+		ensureCertLeaf(&cert)
+		return quicRouteCert{
+			tunnelID:   mt.spec.ID,
+			serverName: serverName,
+			cert:       &cert,
+		}, nil
+	}
+	if mt.spec.CertPath != "" && mt.spec.KeyPath != "" {
 		certPath := resolveTunnelCertPath(mt.spec.CertPath, m.certDir)
 		keyPath := resolveTunnelCertPath(mt.spec.KeyPath, m.certDir)
 		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {
-			return nil, fmt.Errorf("tunnel %s load QUIC TLS cert (%s, %s): %w", mt.spec.ID, certPath, keyPath, err)
+			return quicRouteCert{}, fmt.Errorf("tunnel %s load QUIC TLS cert (%s, %s): %w", mt.spec.ID, certPath, keyPath, err)
 		}
-		tlsCfg = &tls.Config{
-			Certificates: []tls.Certificate{cert},
+		ensureCertLeaf(&cert)
+		return quicRouteCert{
+			tunnelID:   mt.spec.ID,
+			serverName: serverName,
+			cert:       &cert,
+		}, nil
+	}
+	if m.serverTLSProto != nil && m.serverTLSProto.GetCertificate != nil {
+		return quicRouteCert{
+			tunnelID:   mt.spec.ID,
+			serverName: serverName,
+			cert:       nil,
+		}, nil
+	}
+
+	certHost := mt.spec.TLSServerName
+	if certHost == "" {
+		certHost = mt.endpoint.host
+	}
+	cert, err := generateSelfSignedCert(certHost)
+	if err != nil {
+		return quicRouteCert{}, fmt.Errorf("tunnel %s generate self-signed QUIC TLS cert: %w", mt.spec.ID, err)
+	}
+	ensureCertLeaf(&cert)
+	return quicRouteCert{
+		tunnelID:   mt.spec.ID,
+		serverName: serverName,
+		cert:       &cert,
+	}, nil
+}
+
+func (srv *sharedQUICServer) rebuildSortedCertsLocked() {
+	list := make([]quicRouteCert, 0, len(srv.certs))
+	for _, rc := range srv.certs {
+		list = append(list, rc)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].tunnelID < list[j].tunnelID
+	})
+	srv.sortedCerts = list
+}
+
+func (srv *sharedQUICServer) getCertificate(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	srv.routesMu.RLock()
+	defer srv.routesMu.RUnlock()
+
+	sni := ""
+	if chi != nil {
+		sni = strings.TrimSuffix(strings.TrimSpace(chi.ServerName), ".")
+	}
+	if sni != "" {
+		for _, entry := range srv.sortedCerts {
+			if entry.cert != nil && entry.serverName != "" && strings.EqualFold(entry.serverName, sni) {
+				return entry.cert, nil
+			}
 		}
+		for _, entry := range srv.sortedCerts {
+			if entry.cert != nil && entry.cert.Leaf != nil && entry.cert.Leaf.VerifyHostname(sni) == nil {
+				return entry.cert, nil
+			}
+		}
+	}
+	for _, entry := range srv.sortedCerts {
+		if entry.cert != nil {
+			return entry.cert, nil
+		}
+	}
+	return nil, nil
+}
+
+func (srv *sharedQUICServer) lookupRoute(tunnelID string) *quicManagedTunnel {
+	tid := strings.TrimSpace(tunnelID)
+	if tid == "" {
+		return nil
+	}
+	srv.routesMu.RLock()
+	mt := srv.routes[tid]
+	srv.routesMu.RUnlock()
+	return mt
+}
+
+func (m *QUICMuxManager) buildSharedServerTLSConfig(srv *sharedQUICServer) *tls.Config {
+	var tlsCfg *tls.Config
+	if m.serverTLSProto != nil {
+		tlsCfg = m.serverTLSProto.Clone()
 	} else {
-		certHost := mt.spec.TLSServerName
-		if certHost == "" {
-			certHost = mt.endpoint.host
+		tlsCfg = &tls.Config{}
+	}
+	if tlsCfg.GetCertificate == nil {
+		var fallbackProtoCert *tls.Certificate
+		if len(tlsCfg.Certificates) > 0 {
+			c := tlsCfg.Certificates[0]
+			ensureCertLeaf(&c)
+			fallbackProtoCert = &c
 		}
-		cert, err := generateSelfSignedCert(certHost)
-		if err != nil {
-			return nil, fmt.Errorf("tunnel %s generate self-signed QUIC TLS cert: %w", mt.spec.ID, err)
-		}
-		tlsCfg = &tls.Config{
-			Certificates: []tls.Certificate{cert},
+		tlsCfg.Certificates = nil
+		tlsCfg.GetCertificate = func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if cert, err := srv.getCertificate(chi); cert != nil || err != nil {
+				return cert, err
+			}
+			if fallbackProtoCert != nil {
+				return fallbackProtoCert, nil
+			}
+			return nil, errors.New("no matching QUIC TLS certificate")
 		}
 	}
 	tlsCfg.MinVersion = tls.VersionTLS13
 	tlsCfg.NextProtos = []string{"h3"}
-	return tlsCfg, nil
+	return tlsCfg
 }
 
 func (m *QUICMuxManager) buildClientTLSConfig(mt *quicManagedTunnel) *tls.Config {
@@ -552,11 +719,201 @@ func (m *QUICMuxManager) newQUICConfig() *quic.Config {
 		keepAlive = 10 * time.Second
 	}
 	return &quic.Config{
-		EnableDatagrams:      true,
-		MaxIncomingStreams:   quicMaxInStreams,
-		HandshakeIdleTimeout: defaultDialTimeout,
-		MaxIdleTimeout:       quicMaxIdleTimeout,
-		KeepAlivePeriod:      keepAlive,
+		EnableDatagrams:                true,
+		MaxIncomingStreams:             quicMaxInStreams,
+		HandshakeIdleTimeout:           defaultDialTimeout,
+		MaxIdleTimeout:                 quicMaxIdleTimeout,
+		KeepAlivePeriod:                keepAlive,
+		InitialStreamReceiveWindow:     4 << 20,
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 8 << 20,
+		MaxConnectionReceiveWindow:     32 << 20,
+	}
+}
+
+func (m *QUICMuxManager) advertisedCaps() []string {
+	var caps []string
+	if !m.disableUDPFrag {
+		caps = append(caps, quicCapUDPFrag)
+	}
+	if m.connPoolSize > 1 {
+		caps = append(caps, quicCapConnPool)
+	}
+	return caps
+}
+
+func intersectCaps(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(b))
+	for _, c := range b {
+		set[c] = struct{}{}
+	}
+	var out []string
+	seen := make(map[string]struct{}, len(a))
+	for _, c := range a {
+		if _, ok := set[c]; !ok {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	return out
+}
+
+func hasCap(caps []string, target string) bool {
+	for _, c := range caps {
+		if c == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *QUICMuxManager) registerServerQUICRoute(mt *quicManagedTunnel) (func(), error) {
+	routeCert, err := m.loadServerTunnelCert(mt)
+	if err != nil {
+		return nil, err
+	}
+
+	listenAddr := mt.endpoint.listenAddr
+	allowHostnameWildcardFallback := true
+	if mt.bindAddr != "" {
+		listenAddr = mt.bindAddr
+		allowHostnameWildcardFallback = false
+	}
+	if host, port, splitErr := net.SplitHostPort(listenAddr); splitErr == nil {
+		if ip := net.ParseIP(host); ip != nil {
+			listenAddr = net.JoinHostPort(ip.String(), port)
+		}
+	}
+	_, listenPort, _ := net.SplitHostPort(listenAddr)
+	useShared := listenPort != "0"
+
+	m.quicServersMu.Lock()
+
+	var srv *sharedQUICServer
+	if useShared {
+		srv = m.quicServers[listenAddr]
+		if srv == nil && allowHostnameWildcardFallback && net.ParseIP(mt.endpoint.host) == nil {
+			wildcardAddr := net.JoinHostPort("0.0.0.0", mt.endpoint.port)
+			srv = m.quicServers[wildcardAddr]
+		}
+	}
+
+	if srv != nil {
+		srv.routesMu.Lock()
+		if prev, conflict := srv.routes[mt.spec.ID]; conflict && prev != mt && !prev.isStopped() {
+			srv.routesMu.Unlock()
+			m.quicServersMu.Unlock()
+			return nil, fmt.Errorf("%w: tunnel %s already registered on %s", domain.ErrConflict, mt.spec.ID, srv.key)
+		}
+		srv.routes[mt.spec.ID] = mt
+		srv.certs[mt.spec.ID] = routeCert
+		srv.rebuildSortedCertsLocked()
+		srv.routesMu.Unlock()
+		m.quicServersMu.Unlock()
+
+		return func() {
+			m.unregisterServerQUICRoute(srv, mt.spec.ID, mt)
+		}, nil
+	}
+
+	effectiveKey := listenAddr
+	quicUDPConn, err := m.listenPacket(context.Background(), "udp", listenAddr)
+	if err != nil && allowHostnameWildcardFallback && net.ParseIP(mt.endpoint.host) == nil {
+		wildcardAddr := net.JoinHostPort("0.0.0.0", mt.endpoint.port)
+		quicUDPConn, err = m.listenPacket(context.Background(), "udp", wildcardAddr)
+		if err == nil {
+			effectiveKey = wildcardAddr
+		}
+	}
+	if err != nil {
+		m.quicServersMu.Unlock()
+		return nil, fmt.Errorf("tunnel %s listen quic %s: %w", mt.spec.ID, listenAddr, err)
+	}
+	setUDPSocketBuffers(quicUDPConn, tunnelUDPSocketBufSize)
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srv = &sharedQUICServer{
+		key:     effectiveKey,
+		udpConn: quicUDPConn,
+		cancel:  srvCancel,
+		routes: map[string]*quicManagedTunnel{
+			mt.spec.ID: mt,
+		},
+		certs: map[string]quicRouteCert{
+			mt.spec.ID: routeCert,
+		},
+	}
+	srv.rebuildSortedCertsLocked()
+
+	tlsCfg := m.buildSharedServerTLSConfig(srv)
+	tr := &quic.Transport{Conn: quicUDPConn}
+	quicLn, lErr := tr.Listen(tlsCfg, m.newQUICConfig())
+	if lErr != nil {
+		srvCancel()
+		_ = tr.Close()
+		_ = quicUDPConn.Close()
+		m.quicServersMu.Unlock()
+		return nil, fmt.Errorf("tunnel %s listen quic %s: %w", mt.spec.ID, listenAddr, lErr)
+	}
+	srv.tr = tr
+	srv.ln = quicLn
+
+	if useShared {
+		m.quicServers[effectiveKey] = srv
+	}
+
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		m.acceptSharedQUICLoop(srvCtx, srv)
+	}()
+	m.quicServersMu.Unlock()
+
+	return func() {
+		m.unregisterServerQUICRoute(srv, mt.spec.ID, mt)
+	}, nil
+}
+
+func (m *QUICMuxManager) unregisterServerQUICRoute(srv *sharedQUICServer, tunnelID string, mt *quicManagedTunnel) {
+	if srv == nil {
+		return
+	}
+	m.quicServersMu.Lock()
+	srv.routesMu.Lock()
+	if cur, ok := srv.routes[tunnelID]; ok && cur == mt {
+		delete(srv.routes, tunnelID)
+		delete(srv.certs, tunnelID)
+		srv.rebuildSortedCertsLocked()
+	}
+	empty := len(srv.routes) == 0
+	srv.routesMu.Unlock()
+
+	if empty {
+		if curSrv, ok := m.quicServers[srv.key]; ok && curSrv == srv {
+			delete(m.quicServers, srv.key)
+		}
+	}
+	m.quicServersMu.Unlock()
+
+	if empty {
+		srv.cancel()
+		if srv.ln != nil {
+			_ = srv.ln.Close()
+		}
+		if srv.tr != nil {
+			_ = srv.tr.Close()
+		}
+		if srv.udpConn != nil {
+			_ = srv.udpConn.Close()
+		}
+		srv.wg.Wait()
 	}
 }
 
@@ -579,85 +936,58 @@ func (m *QUICMuxManager) startServerTunnel(runCtx context.Context, mt *quicManag
 			}
 			return fmt.Errorf("tunnel %s listen local udp %s: %w", mt.spec.ID, localAddr, err)
 		}
+		setUDPSocketBuffers(localUDP, tunnelUDPSocketBufSize)
 		mt.localUDPConn = localUDP
 	}
-
-	tlsCfg, err := m.buildServerTLSConfig(mt)
-	if err != nil {
-		mt.closeLocalListeners()
-		return err
-	}
-
-	listenAddr := mt.endpoint.listenAddr
-	allowHostnameWildcardFallback := true
-	if mt.bindAddr != "" {
-		listenAddr = mt.bindAddr
-		allowHostnameWildcardFallback = false
-	}
-
-	quicCfg := m.newQUICConfig()
-	quicUDPConn, err := m.listenPacket(runCtx, "udp", listenAddr)
-	if err != nil && allowHostnameWildcardFallback && net.ParseIP(mt.endpoint.host) == nil {
-		quicUDPConn, err = m.listenPacket(runCtx, "udp", net.JoinHostPort("0.0.0.0", mt.endpoint.port))
-	}
-	if err != nil {
-		mt.closeLocalListeners()
-		return fmt.Errorf("tunnel %s listen quic %s: %w", mt.spec.ID, listenAddr, err)
-	}
-	tr := &quic.Transport{Conn: quicUDPConn}
-	quicLn, err := tr.Listen(tlsCfg, quicCfg)
-	if err != nil {
-		_ = tr.Close()
-		_ = quicUDPConn.Close()
-		mt.closeLocalListeners()
-		return fmt.Errorf("tunnel %s listen quic %s: %w", mt.spec.ID, listenAddr, err)
-	}
-	mt.quicUDPConn = quicUDPConn
-	mt.quicTransp = tr
-	mt.quicLn = quicLn
 
 	if mt.localUDPConn != nil {
 		mt.udpEntry = newQUICUDPEntryRelay(runCtx, mt.localUDPConn, mt, m.udpIdleTimeout, maxUDPSessions)
 	}
 
+	unreg, err := m.registerServerQUICRoute(mt)
+	if err != nil {
+		mt.closeLocalListeners()
+		return err
+	}
+	mt.quicUnregister = unreg
+
 	if mt.localLn != nil {
+		localLn := mt.localLn
 		mt.wg.Add(1)
 		go func() {
 			defer mt.wg.Done()
-			m.acceptLocalTCPForwardLoop(runCtx, mt, mt.localLn)
+			m.acceptLocalTCPForwardLoop(runCtx, mt, localLn)
 		}()
 	}
-
-	mt.wg.Add(1)
-	go func() {
-		defer mt.wg.Done()
-		m.acceptQUICLoop(runCtx, mt, quicLn)
-	}()
 
 	return nil
 }
 
-func (m *QUICMuxManager) acceptQUICLoop(ctx context.Context, mt *quicManagedTunnel, ln *quic.Listener) {
+func (m *QUICMuxManager) acceptSharedQUICLoop(srvCtx context.Context, srv *sharedQUICServer) {
 	for {
-		qConn, err := ln.Accept(ctx)
+		qConn, err := srv.ln.Accept(srvCtx)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+			if srvCtx.Err() != nil || errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			mt.setStatus("error", 0, err.Error())
+			srv.routesMu.RLock()
+			for _, mt := range srv.routes {
+				mt.setStatus("error", 0, err.Error())
+			}
+			srv.routesMu.RUnlock()
 			return
 		}
 
-		mt.wg.Add(1)
+		srv.wg.Add(1)
 		go func(qc *quic.Conn) {
-			defer mt.wg.Done()
-			m.handleServerQUICConn(ctx, mt, qc)
+			defer srv.wg.Done()
+			m.dispatchSharedQUICConn(srvCtx, srv, qc)
 		}(qConn)
 	}
 }
 
-func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManagedTunnel, qConn *quic.Conn) {
-	authCtx, authCancel := context.WithTimeout(ctx, quicAuthTimeout)
+func (m *QUICMuxManager) dispatchSharedQUICConn(srvCtx context.Context, srv *sharedQUICServer, qConn *quic.Conn) {
+	authCtx, authCancel := context.WithTimeout(srvCtx, quicAuthTimeout)
 	ctrlStream, err := qConn.AcceptStream(authCtx)
 	authCancel()
 	if err != nil {
@@ -665,7 +995,9 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 		return
 	}
 
+	_ = ctrlStream.SetReadDeadline(time.Now().Add(quicAuthTimeout))
 	raw, err := readBoundedControlFrame(ctrlStream, quicControlMaxFrame)
+	_ = ctrlStream.SetReadDeadline(time.Time{})
 	if err != nil {
 		_ = qConn.CloseWithError(0x401, "invalid auth frame")
 		return
@@ -675,7 +1007,9 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 		_ = qConn.CloseWithError(0x401, "invalid auth payload")
 		return
 	}
-	if !m.verifyQUICAuth(mt, authMsg) {
+
+	mt := srv.lookupRoute(authMsg.TunnelID)
+	if mt == nil || !m.verifyQUICAuth(mt, authMsg) {
 		errBytes, _ := json.Marshal(quicControlMessage{Type: "auth_err", Error: "unauthorized"})
 		_ = writeFramedDatagram(ctrlStream, errBytes)
 		_ = ctrlStream.Close()
@@ -683,17 +1017,79 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 		return
 	}
 
-	okBytes, _ := json.Marshal(quicControlMessage{Type: "auth_ok"})
+	if !mt.tryEnterServe() {
+		_ = qConn.CloseWithError(0, "tunnel stopped")
+		return
+	}
+	defer mt.wg.Done()
+
+	m.serveAuthenticatedQUICConn(mt.runCtx, mt, qConn, ctrlStream, authMsg)
+}
+
+func (m *QUICMuxManager) serveAuthenticatedQUICConn(
+	ctx context.Context,
+	mt *quicManagedTunnel,
+	qConn *quic.Conn,
+	ctrlStream *quic.Stream,
+	authMsg quicControlMessage,
+) {
+	negotiatedCaps := intersectCaps(authMsg.Caps, m.advertisedCaps())
+	supportsUDPFrag := hasCap(negotiatedCaps, quicCapUDPFrag)
+	supportsConnPool := hasCap(negotiatedCaps, quicCapConnPool)
+
+	effectivePoolSize := 1
+	poolID := strings.TrimSpace(authMsg.PoolID)
+	if supportsConnPool && poolID != "" {
+		req := authMsg.PoolSize
+		if req < 1 {
+			req = 1
+		}
+		if req > m.connPoolSize {
+			req = m.connPoolSize
+		}
+		effectivePoolSize = req
+	}
+
+	pc := &quicPoolConn{
+		qConn:           qConn,
+		poolID:          poolID,
+		poolIndex:       authMsg.PoolIndex,
+		supportsUDPFrag: supportsUDPFrag,
+	}
+
+	// Register pool connection BEFORE writing auth_ok so workers arriving immediately
+	// after primary auth_ok never race against activePoolID assignment.
+	attached, rejectReason := mt.tryAttachPoolConn(pc, effectivePoolSize)
+	if !attached {
+		if rejectReason == "tunnel stopped" {
+			_ = qConn.CloseWithError(0, "tunnel stopped")
+			return
+		}
+		errBytes, _ := json.Marshal(quicControlMessage{Type: "auth_err", Error: rejectReason})
+		_ = writeFramedDatagram(ctrlStream, errBytes)
+		_ = ctrlStream.Close()
+		_ = qConn.CloseWithError(0x409, rejectReason)
+		return
+	}
+
+	okBytes, _ := json.Marshal(quicControlMessage{
+		Type:     "auth_ok",
+		Caps:     negotiatedCaps,
+		PoolSize: effectivePoolSize,
+	})
 	if err := writeFramedDatagram(ctrlStream, okBytes); err != nil {
+		if mt.clearPoolConn(pc) {
+			mt.setStatus("disconnected", 0, "write auth_ok failed")
+		}
 		_ = qConn.CloseWithError(0x500, "write auth_ok failed")
 		return
 	}
 
-	if !mt.tryAttachConn(qConn) {
-		_ = qConn.CloseWithError(0, "tunnel stopped")
-		return
+	if pc.poolIndex == 0 {
+		mt.setStatus("connected", 0, "")
+	} else {
+		mt.ensureConnectedStatus()
 	}
-	mt.setStatus("connected", 0, "")
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	stopAfter := context.AfterFunc(connCtx, func() {
@@ -703,7 +1099,7 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 		connCancel()
 		stopAfter()
 		_ = qConn.CloseWithError(0, "session closed")
-		if mt.clearActiveConn(qConn) {
+		if mt.clearPoolConn(pc) {
 			mt.setStatus("disconnected", 0, "peer disconnected")
 		}
 	}()
@@ -737,8 +1133,10 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 		}
 	}()
 
-	// Incoming RFC 9221 datagrams from Target (UDP replies).
-	if mt.udpEntry != nil {
+	udpEntry := mt.udpEntry
+
+	// Incoming RFC 9221 datagrams from Target (UDP replies, single 0x02 or fragmented 0x03).
+	if udpEntry != nil {
 		connWG.Add(1)
 		go func() {
 			defer connWG.Done()
@@ -747,16 +1145,26 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 				if dErr != nil {
 					return
 				}
-				if len(dgram) < 5 || dgram[0] != StreamProtoUDP {
+				if len(dgram) == 0 {
 					continue
 				}
-				sid := binary.BigEndian.Uint32(dgram[1:5])
-				mt.udpEntry.writeReplyToClient(sid, dgram[5:])
+				switch dgram[0] {
+				case StreamProtoUDP:
+					if len(dgram) < 5 {
+						continue
+					}
+					sid := binary.BigEndian.Uint32(dgram[1:5])
+					udpEntry.writeReplyToClient(sid, dgram[5:])
+				case StreamProtoUDPFrag:
+					if sid, pkt, ok := udpEntry.reassembler.Add(dgram); ok {
+						udpEntry.writeReplyToClient(sid, pkt)
+					}
+				}
 			}
 		}()
 	}
 
-	// Incoming fallback streams from Target (e.g. oversized UDP replies > MTU).
+	// Incoming fallback streams from Target (e.g. legacy peers or unfragmentable UDP).
 	connWG.Add(1)
 	go func() {
 		defer connWG.Done()
@@ -769,7 +1177,7 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 			go func(stream *quic.Stream) {
 				defer connWG.Done()
 				var hdr [1]byte
-				if _, rErr := io.ReadFull(stream, hdr[:]); rErr != nil || hdr[0] != StreamProtoUDP || mt.udpEntry == nil {
+				if _, rErr := io.ReadFull(stream, hdr[:]); rErr != nil || hdr[0] != StreamProtoUDP || udpEntry == nil {
 					stream.CancelRead(0)
 					_ = stream.Close()
 					return
@@ -790,7 +1198,7 @@ func (m *QUICMuxManager) handleServerQUICConn(ctx context.Context, mt *quicManag
 						return
 					}
 					buf = pkt
-					mt.udpEntry.writeReplyToClient(sid, pkt)
+					udpEntry.writeReplyToClient(sid, pkt)
 				}
 			}(st)
 		}
@@ -815,11 +1223,12 @@ func (m *QUICMuxManager) acceptLocalTCPForwardLoop(ctx context.Context, mt *quic
 			return
 		}
 
-		qConn := mt.getActiveConn()
+		qConn := mt.nextPoolConn()
 		if qConn == nil {
 			_ = localConn.Close()
 			continue
 		}
+		setTCPNoDelay(localConn)
 
 		mt.wg.Add(1)
 		go func(lc net.Conn, qc *quic.Conn) {
@@ -879,22 +1288,81 @@ func (m *QUICMuxManager) runClientLoop(ctx context.Context, mt *quicManagedTunne
 	}
 }
 
+func (m *QUICMuxManager) dialClientQUICConn(ctx context.Context, mt *quicManagedTunnel) (*quic.Conn, func(), error) {
+	tlsCfg := m.buildClientTLSConfig(mt)
+	quicCfg := m.newQUICConfig()
+
+	raddr, err := net.ResolveUDPAddr("udp", mt.endpoint.listenAddr)
+	if err == nil && raddr != nil {
+		network := "udp"
+		if raddr.IP != nil {
+			if raddr.IP.To4() != nil {
+				network = "udp4"
+			} else {
+				network = "udp6"
+			}
+		}
+		udpConn, lErr := net.ListenUDP(network, nil)
+		if lErr == nil {
+			setUDPSocketBuffers(udpConn, tunnelUDPSocketBufSize)
+			tr := &quic.Transport{Conn: udpConn}
+			qConn, dErr := tr.Dial(ctx, raddr, tlsCfg, quicCfg)
+			if dErr != nil {
+				_ = tr.Close()
+				_ = udpConn.Close()
+				return nil, nil, dErr
+			}
+			cleanup := func() {
+				_ = tr.Close()
+				_ = udpConn.Close()
+			}
+			return qConn, cleanup, nil
+		}
+	}
+
+	qConn, err := quic.DialAddr(ctx, mt.endpoint.listenAddr, tlsCfg, quicCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return qConn, func() {}, nil
+}
+
 func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTunnel) (bool, error) {
+	var poolID string
+	if m.connPoolSize > 1 {
+		tok, tErr := crypto.RandomToken(16)
+		if tErr != nil {
+			return false, fmt.Errorf("generate quic pool id: %w", tErr)
+		}
+		poolID = tok
+	}
+
 	dialCtx, dialCancel := context.WithTimeout(ctx, defaultDialTimeout)
-	qConn, err := quic.DialAddr(dialCtx, mt.endpoint.listenAddr, m.buildClientTLSConfig(mt), m.newQUICConfig())
+	qConn, cleanup, err := m.dialClientQUICConn(dialCtx, mt)
 	dialCancel()
 	if err != nil {
 		return false, fmt.Errorf("quic dial %s: %w", mt.endpoint.listenAddr, err)
 	}
+	defer cleanup()
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	stopAfter := context.AfterFunc(sessCtx, func() {
 		_ = qConn.CloseWithError(0, "session closed")
 	})
+
+	var workersWG sync.WaitGroup
+	var sessWG sync.WaitGroup
+	var udpTargetHub *quicUDPTargetHub
 	defer func() {
 		sessCancel()
 		stopAfter()
 		_ = qConn.CloseWithError(0, "session closed")
+		workersWG.Wait()
+		sessWG.Wait()
+		if udpTargetHub != nil {
+			mt.setActiveTargetHub(nil)
+			udpTargetHub.closeAll()
+		}
 	}()
 
 	// Stream 0 control handshake.
@@ -909,6 +1377,14 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 	if err != nil {
 		return false, err
 	}
+	caps := m.advertisedCaps()
+	authMsg.Caps = caps
+	if poolID != "" {
+		authMsg.PoolID = poolID
+		authMsg.PoolIndex = 0
+		authMsg.PoolSize = m.connPoolSize
+	}
+
 	authBytes, _ := json.Marshal(authMsg)
 	if err := writeFramedDatagram(ctrlStream, authBytes); err != nil {
 		return false, fmt.Errorf("quic write auth: %w", err)
@@ -923,6 +1399,20 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 			return false, fmt.Errorf("quic auth rejected: %s", respMsg.Error)
 		}
 		return false, errors.New("quic auth rejected")
+	}
+
+	negotiatedCaps := intersectCaps(caps, respMsg.Caps)
+	supportsUDPFrag := hasCap(negotiatedCaps, quicCapUDPFrag)
+	supportsConnPool := hasCap(negotiatedCaps, quicCapConnPool)
+	effectivePoolSize := 1
+	if supportsConnPool && poolID != "" && respMsg.PoolSize > 1 {
+		effectivePoolSize = respMsg.PoolSize
+		if effectivePoolSize > m.connPoolSize {
+			effectivePoolSize = m.connPoolSize
+		}
+		if effectivePoolSize < 1 {
+			effectivePoolSize = 1
+		}
 	}
 
 	var ctrlWriteMu sync.Mutex
@@ -950,10 +1440,14 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 	rtt := time.Since(time.Unix(0, pongMsg.TS))
 	mt.setStatus("connected", maxInt(0, int(rtt.Milliseconds())), "")
 
-	udpTargetHub := newQUICUDPTargetHub(sessCtx, qConn, mt, m.dialTarget, m.udpIdleTimeout, maxUDPSessions)
-	defer udpTargetHub.closeAll()
-
-	var sessWG sync.WaitGroup
+	primaryPC := &quicPoolConn{
+		qConn:           qConn,
+		poolID:          poolID,
+		poolIndex:       0,
+		supportsUDPFrag: supportsUDPFrag,
+	}
+	udpTargetHub = newQUICUDPTargetHub(sessCtx, primaryPC, mt, m.dialTarget, m.udpIdleTimeout, maxUDPSessions)
+	mt.setActiveTargetHub(udpTargetHub)
 
 	// Control reader loop (updates live RTT latency from pong responses).
 	sessWG.Add(1)
@@ -998,35 +1492,186 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 		}
 	}()
 
-	// Receive RFC 9221 datagrams from Entry.
-	sessWG.Add(1)
+	// Spawn secondary worker connections when conn_pool_v1 is negotiated.
+	for idx := 1; idx < effectivePoolSize; idx++ {
+		workerIdx := idx
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			m.runClientWorkerLoop(sessCtx, mt, poolID, workerIdx, effectivePoolSize, udpTargetHub)
+		}()
+	}
+
+	aErr := m.serveClientQUICData(sessCtx, sessCancel, mt, qConn, udpTargetHub, &sessWG)
+	sessCancel()
+	workersWG.Wait()
+	sessWG.Wait()
+	return true, aErr
+}
+
+func (m *QUICMuxManager) runClientWorkerLoop(
+	sessCtx context.Context,
+	mt *quicManagedTunnel,
+	poolID string,
+	poolIndex int,
+	poolSize int,
+	hub *quicUDPTargetHub,
+) {
+	backoff := m.reconnectMin
+	for {
+		if sessCtx.Err() != nil {
+			return
+		}
+		established := m.runClientWorkerConn(sessCtx, mt, poolID, poolIndex, poolSize, hub)
+		if sessCtx.Err() != nil {
+			return
+		}
+		if established {
+			backoff = m.reconnectMin
+		} else {
+			backoff = nextBackoff(backoff, m.reconnectMax)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-sessCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (m *QUICMuxManager) runClientWorkerConn(
+	sessCtx context.Context,
+	mt *quicManagedTunnel,
+	poolID string,
+	poolIndex int,
+	poolSize int,
+	hub *quicUDPTargetHub,
+) bool {
+	dialCtx, dialCancel := context.WithTimeout(sessCtx, defaultDialTimeout)
+	wConn, wCleanup, err := m.dialClientQUICConn(dialCtx, mt)
+	dialCancel()
+	if err != nil {
+		return false
+	}
+	defer wCleanup()
+
+	wCtx, wCancel := context.WithCancel(sessCtx)
+	stopAfter := context.AfterFunc(wCtx, func() {
+		_ = wConn.CloseWithError(0, "worker closed")
+	})
+	defer func() {
+		wCancel()
+		stopAfter()
+		_ = wConn.CloseWithError(0, "worker closed")
+	}()
+
+	authCtx, authCancel := context.WithTimeout(wCtx, quicAuthTimeout)
+	wCtrl, err := wConn.OpenStreamSync(authCtx)
+	authCancel()
+	if err != nil {
+		return false
+	}
+
+	authMsg, err := buildQUICAuthMessage(mt.spec.ID, mt.spec.Secret)
+	if err != nil {
+		return false
+	}
+	caps := m.advertisedCaps()
+	authMsg.Caps = caps
+	authMsg.PoolID = poolID
+	authMsg.PoolIndex = poolIndex
+	authMsg.PoolSize = poolSize
+
+	authBytes, _ := json.Marshal(authMsg)
+	if err := writeFramedDatagram(wCtrl, authBytes); err != nil {
+		return false
+	}
+	respBytes, err := readBoundedControlFrame(wCtrl, quicControlMaxFrame)
+	if err != nil {
+		return false
+	}
+	var respMsg quicControlMessage
+	if err := json.Unmarshal(respBytes, &respMsg); err != nil || respMsg.Type != "auth_ok" {
+		return false
+	}
+
+	negotiatedCaps := intersectCaps(caps, respMsg.Caps)
+	wPC := &quicPoolConn{
+		qConn:           wConn,
+		poolID:          poolID,
+		poolIndex:       poolIndex,
+		supportsUDPFrag: hasCap(negotiatedCaps, quicCapUDPFrag),
+	}
+	hub.addConn(wPC)
+	defer hub.removeConn(wPC)
+
+	var wWG sync.WaitGroup
+	// Keep worker ctrlStream open until connection teardown; reading detects server-side close.
+	wWG.Add(1)
 	go func() {
-		defer sessWG.Done()
+		defer wWG.Done()
+		defer wCancel()
 		for {
-			dgram, dErr := qConn.ReceiveDatagram(sessCtx)
+			if _, rErr := readBoundedControlFrame(wCtrl, quicControlMaxFrame); rErr != nil {
+				return
+			}
+		}
+	}()
+
+	_ = m.serveClientQUICData(wCtx, wCancel, mt, wConn, hub, &wWG)
+	wCancel()
+	wWG.Wait()
+	return true
+}
+
+func (m *QUICMuxManager) serveClientQUICData(
+	connCtx context.Context,
+	connCancel context.CancelFunc,
+	mt *quicManagedTunnel,
+	qConn *quic.Conn,
+	udpTargetHub *quicUDPTargetHub,
+	wg *sync.WaitGroup,
+) error {
+	// Receive RFC 9221 datagrams from Entry (0x02 single or 0x03 fragmented).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			dgram, dErr := qConn.ReceiveDatagram(connCtx)
 			if dErr != nil {
 				return
 			}
-			if len(dgram) < 5 || dgram[0] != StreamProtoUDP {
+			if len(dgram) == 0 {
 				continue
 			}
-			sid := binary.BigEndian.Uint32(dgram[1:5])
-			udpTargetHub.handleDatagram(sid, dgram[5:], nil)
+			switch dgram[0] {
+			case StreamProtoUDP:
+				if len(dgram) < 5 {
+					continue
+				}
+				sid := binary.BigEndian.Uint32(dgram[1:5])
+				udpTargetHub.handleDatagram(sid, dgram[5:], nil)
+			case StreamProtoUDPFrag:
+				if sid, pkt, ok := udpTargetHub.reassembler.Add(dgram); ok {
+					udpTargetHub.handleDatagram(sid, pkt, nil)
+				}
+			}
 		}
 	}()
 
 	// Accept data streams (0x01 TCP or 0x02 oversized UDP fallback stream).
 	for {
-		stream, aErr := qConn.AcceptStream(sessCtx)
+		stream, aErr := qConn.AcceptStream(connCtx)
 		if aErr != nil {
-			sessCancel()
-			sessWG.Wait()
-			return true, aErr
+			connCancel()
+			return aErr
 		}
 
-		sessWG.Add(1)
+		wg.Add(1)
 		go func(st *quic.Stream) {
-			defer sessWG.Done()
+			defer wg.Done()
 
 			var protoHdr [1]byte
 			if _, rErr := io.ReadFull(st, protoHdr[:]); rErr != nil {
@@ -1044,7 +1689,7 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 					_ = st.Close()
 					return
 				}
-				dCtx, dCancel := context.WithTimeout(sessCtx, defaultTargetDialWait)
+				dCtx, dCancel := context.WithTimeout(connCtx, defaultTargetDialWait)
 				targetConn, dErr := m.dialTarget(dCtx, "tcp", mt.spec.TargetAddr)
 				dCancel()
 				if dErr != nil {
@@ -1053,7 +1698,8 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 					_ = st.Close()
 					return
 				}
-				relayQUICStreamTCP(sessCtx, targetConn, st, qConn)
+				setTCPNoDelay(targetConn)
+				relayQUICStreamTCP(connCtx, targetConn, st, qConn)
 
 			case StreamProtoUDP:
 				var sidBuf [4]byte
@@ -1063,7 +1709,7 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 					return
 				}
 				sid := binary.BigEndian.Uint32(sidBuf[:])
-				udpTargetHub.handleFallbackStream(sid, st)
+				udpTargetHub.handleFallbackStream(sid, st, qConn)
 
 			default:
 				st.CancelRead(0)
@@ -1148,37 +1794,193 @@ func (mt *quicManagedTunnel) recordNonce(nonce string, nowUnix, windowSec int64)
 	return true
 }
 
-func (mt *quicManagedTunnel) tryAttachConn(qConn *quic.Conn) bool {
+func (mt *quicManagedTunnel) tryEnterServe() bool {
+	mt.connMu.Lock()
+	defer mt.connMu.Unlock()
+	if mt.stopped {
+		return false
+	}
+	mt.wg.Add(1)
+	return true
+}
+
+func (mt *quicManagedTunnel) isStopped() bool {
+	mt.connMu.Lock()
+	s := mt.stopped
+	mt.connMu.Unlock()
+	return s
+}
+
+func (mt *quicManagedTunnel) tryAttachPoolConn(pc *quicPoolConn, maxPoolSize int) (bool, string) {
 	mt.connMu.Lock()
 	if mt.stopped {
 		mt.connMu.Unlock()
-		return false
+		return false, "tunnel stopped"
 	}
-	prev := mt.activeConn
-	mt.activeConn = qConn
+
+	var toClose []*quicPoolConn
+	if pc.poolID == "" {
+		mt.poolEpoch++
+		mt.activePoolID = ""
+		toClose = mt.activeConns
+		mt.activeConns = []*quicPoolConn{pc}
+	} else if pc.poolIndex == 0 {
+		if pc.poolID != mt.activePoolID {
+			mt.poolEpoch++
+			mt.activePoolID = pc.poolID
+			toClose = mt.activeConns
+			mt.activeConns = []*quicPoolConn{pc}
+		} else {
+			next := make([]*quicPoolConn, 0, len(mt.activeConns)+1)
+			for _, existing := range mt.activeConns {
+				if existing.poolIndex == 0 {
+					toClose = append(toClose, existing)
+					continue
+				}
+				next = append(next, existing)
+			}
+			next = append(next, pc)
+			sort.Slice(next, func(i, j int) bool {
+				return next[i].poolIndex < next[j].poolIndex
+			})
+			mt.activeConns = next
+		}
+	} else {
+		if pc.poolID != mt.activePoolID || pc.poolIndex < 0 || pc.poolIndex >= maxPoolSize {
+			mt.connMu.Unlock()
+			return false, "stale pool epoch"
+		}
+		next := make([]*quicPoolConn, 0, len(mt.activeConns)+1)
+		for _, existing := range mt.activeConns {
+			if existing.poolIndex == pc.poolIndex {
+				toClose = append(toClose, existing)
+				continue
+			}
+			next = append(next, existing)
+		}
+		next = append(next, pc)
+		sort.Slice(next, func(i, j int) bool {
+			return next[i].poolIndex < next[j].poolIndex
+		})
+		mt.activeConns = next
+	}
 	mt.connMu.Unlock()
 
-	if prev != nil && prev != qConn {
-		_ = prev.CloseWithError(0, "superseded")
+	for _, old := range toClose {
+		if old != nil && old.qConn != nil && old.qConn != pc.qConn {
+			_ = old.qConn.CloseWithError(0, "superseded")
+		}
 	}
-	return true
+	return true, ""
 }
 
 func (mt *quicManagedTunnel) getActiveConn() *quic.Conn {
 	mt.connMu.Lock()
-	c := mt.activeConn
+	var c *quic.Conn
+	if len(mt.activeConns) > 0 {
+		c = mt.activeConns[0].qConn
+	}
 	mt.connMu.Unlock()
 	return c
 }
 
-func (mt *quicManagedTunnel) clearActiveConn(qConn *quic.Conn) bool {
+func (mt *quicManagedTunnel) nextPoolConn() *quic.Conn {
 	mt.connMu.Lock()
-	defer mt.connMu.Unlock()
-	if mt.activeConn == qConn {
-		mt.activeConn = nil
+	n := len(mt.activeConns)
+	if n == 0 {
+		mt.connMu.Unlock()
+		return nil
+	}
+	idx := int((mt.tcpRR.Add(1) - 1) % uint64(n))
+	c := mt.activeConns[idx].qConn
+	mt.connMu.Unlock()
+	return c
+}
+
+func (mt *quicManagedTunnel) getActivePoolSnapshot() ([]*quicPoolConn, uint64) {
+	mt.connMu.Lock()
+	conns := mt.activeConns
+	epoch := mt.poolEpoch
+	mt.connMu.Unlock()
+	return conns, epoch
+}
+
+func (mt *quicManagedTunnel) setActiveTargetHub(hub *quicUDPTargetHub) {
+	mt.connMu.Lock()
+	mt.activeTargetHub = hub
+	mt.connMu.Unlock()
+}
+
+func (mt *quicManagedTunnel) getActiveTargetHub() *quicUDPTargetHub {
+	mt.connMu.Lock()
+	hub := mt.activeTargetHub
+	mt.connMu.Unlock()
+	return hub
+}
+
+func (mt *quicManagedTunnel) poolSnapshot() (poolID string, epoch uint64, conns []*quic.Conn) {
+	mt.connMu.Lock()
+	poolID = mt.activePoolID
+	epoch = mt.poolEpoch
+	if len(mt.activeConns) > 0 {
+		conns = make([]*quic.Conn, len(mt.activeConns))
+		for i, pc := range mt.activeConns {
+			conns[i] = pc.qConn
+		}
+	}
+	mt.connMu.Unlock()
+	return poolID, epoch, conns
+}
+
+func (mt *quicManagedTunnel) clearPoolConn(pc *quicPoolConn) bool {
+	if pc == nil {
+		return false
+	}
+	mt.connMu.Lock()
+	found := false
+	for _, cur := range mt.activeConns {
+		if cur == pc {
+			found = true
+			break
+		}
+	}
+	if !found {
+		mt.connMu.Unlock()
+		return false
+	}
+
+	var toClose []*quicPoolConn
+	if pc.poolIndex == 0 && pc.poolID != "" && mt.activePoolID == pc.poolID {
+		for _, cur := range mt.activeConns {
+			if cur != pc {
+				toClose = append(toClose, cur)
+			}
+		}
+		mt.activeConns = nil
+		mt.activePoolID = ""
+		mt.connMu.Unlock()
+		for _, old := range toClose {
+			if old != nil && old.qConn != nil {
+				_ = old.qConn.CloseWithError(0, "primary closed")
+			}
+		}
 		return true
 	}
-	return false
+
+	next := make([]*quicPoolConn, 0, len(mt.activeConns)-1)
+	for _, cur := range mt.activeConns {
+		if cur == pc {
+			continue
+		}
+		next = append(next, cur)
+	}
+	mt.activeConns = next
+	empty := len(next) == 0
+	if empty {
+		mt.activePoolID = ""
+	}
+	mt.connMu.Unlock()
+	return empty
 }
 
 func (mt *quicManagedTunnel) setStatus(status string, latencyMS int, lastErr string) {
@@ -1186,6 +1988,15 @@ func (mt *quicManagedTunnel) setStatus(status string, latencyMS int, lastErr str
 	mt.status = status
 	mt.latencyMS = latencyMS
 	mt.lastError = lastErr
+	mt.statusMu.Unlock()
+}
+
+func (mt *quicManagedTunnel) ensureConnectedStatus() {
+	mt.statusMu.Lock()
+	if mt.status != "connected" {
+		mt.status = "connected"
+		mt.lastError = ""
+	}
 	mt.statusMu.Unlock()
 }
 
@@ -1222,28 +2033,37 @@ func (mt *quicManagedTunnel) stop() {
 	if mt.cancel != nil {
 		mt.cancel()
 	}
-	if mt.quicLn != nil {
-		_ = mt.quicLn.Close()
-		mt.quicLn = nil
-	}
-	mt.closeLocalListeners()
 	mt.connMu.Lock()
 	mt.stopped = true
-	qc := mt.activeConn
-	mt.activeConn = nil
+	conns := mt.activeConns
+	mt.activeConns = nil
+	mt.activePoolID = ""
 	mt.connMu.Unlock()
-	if qc != nil {
-		_ = qc.CloseWithError(0, "tunnel stopped")
+	for _, pc := range conns {
+		if pc != nil && pc.qConn != nil {
+			_ = pc.qConn.CloseWithError(0, "tunnel stopped")
+		}
 	}
-	if mt.quicTransp != nil {
-		_ = mt.quicTransp.Close()
-		mt.quicTransp = nil
+	if mt.quicUnregister != nil {
+		unreg := mt.quicUnregister
+		mt.quicUnregister = nil
+		unreg()
 	}
-	if mt.quicUDPConn != nil {
-		_ = mt.quicUDPConn.Close()
-		mt.quicUDPConn = nil
+	// Unblock acceptLocalTCPForwardLoop before waiting on mt.wg; keep udpEntry and
+	// localUDPConn alive until all serveAuthenticatedQUICConn goroutines have exited.
+	if mt.localLn != nil {
+		_ = mt.localLn.Close()
+		mt.localLn = nil
 	}
 	mt.wg.Wait()
+	if mt.udpEntry != nil {
+		mt.udpEntry.close()
+		mt.udpEntry = nil
+	}
+	if mt.localUDPConn != nil {
+		_ = mt.localUDPConn.Close()
+		mt.localUDPConn = nil
+	}
 }
 
 func readBoundedControlFrame(r io.Reader, maxLen int) ([]byte, error) {
@@ -1274,6 +2094,8 @@ func relayQUICStreamTCP(ctx context.Context, tcpConn net.Conn, stream *quic.Stre
 		return
 	}
 
+	setTCPNoDelay(tcpConn)
+
 	relayCtx, cancel := context.WithCancel(ctx)
 	stopAfter := context.AfterFunc(relayCtx, func() {
 		_ = tcpConn.Close()
@@ -1294,13 +2116,17 @@ func relayQUICStreamTCP(ctx context.Context, tcpConn net.Conn, stream *quic.Stre
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(stream, tcpConn)
+		bufPtr := tunnelCopyBufPool.Get().(*[]byte)
+		defer tunnelCopyBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(stream, struct{ io.Reader }{tcpConn}, *bufPtr)
 		_ = stream.Close()
 	}()
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(tcpConn, stream)
+		bufPtr := tunnelCopyBufPool.Get().(*[]byte)
+		defer tunnelCopyBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(struct{ io.Writer }{tcpConn}, stream, *bufPtr)
 		if cw, ok := tcpConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -1311,24 +2137,136 @@ func relayQUICStreamTCP(ctx context.Context, tcpConn net.Conn, stream *quic.Stre
 	wg.Wait()
 }
 
-// quicUDPEntryRelay multiplexes local UDP clients over QUIC RFC 9221 datagrams with automatic
-// 0x02 stream fallback whenever payloads exceed the active QUIC path's datagram limit.
+func sendQUICUDPPacket(
+	pool []*quicPoolConn,
+	sid uint32,
+	pkt []byte,
+	nextPktID func() uint32,
+	sendFallback func(qConn *quic.Conn, pkt []byte) error,
+) error {
+	return sendQUICUDPPacketWithSender(pool, sid, pkt, nextPktID, nil, sendFallback)
+}
+
+func sendQUICUDPPacketWithSender(
+	pool []*quicPoolConn,
+	sid uint32,
+	pkt []byte,
+	nextPktID func() uint32,
+	sendDgram func(pc *quicPoolConn, data []byte) error,
+	sendFallback func(qConn *quic.Conn, pkt []byte) error,
+) error {
+	if len(pool) == 0 {
+		return net.ErrClosed
+	}
+	if sendDgram == nil {
+		sendDgram = func(pc *quicPoolConn, data []byte) error {
+			return pc.qConn.SendDatagram(data)
+		}
+	}
+
+	pktID := nextPktID()
+	startIdx := int(pktID % uint32(len(pool)))
+	pc := pool[startIdx]
+
+	// Always try a single RFC 9221 datagram (0x02) first (no latch, no re-probe timer).
+	dgram := make([]byte, 5+len(pkt))
+	dgram[0] = StreamProtoUDP
+	binary.BigEndian.PutUint32(dgram[1:5], sid)
+	copy(dgram[5:], pkt)
+
+	err := sendDgram(pc, dgram)
+	if err == nil {
+		return nil
+	}
+
+	var dtl *quic.DatagramTooLargeError
+	if !errors.As(err, &dtl) {
+		// Retry on another live conn in the current pool epoch if this worker closed mid-flight.
+		if len(pool) > 1 {
+			for off := 1; off < len(pool); off++ {
+				alt := pool[(startIdx+off)%len(pool)]
+				if alt.qConn != nil && alt.qConn.Context().Err() != nil {
+					continue
+				}
+				pc = alt
+				err = sendDgram(pc, dgram)
+				if err == nil {
+					return nil
+				}
+				if errors.As(err, &dtl) {
+					break
+				}
+			}
+		}
+		if !errors.As(err, &dtl) {
+			return err
+		}
+	}
+
+	// DatagramTooLargeError -> immediately fragment via StreamProtoUDPFrag (0x03) if supported.
+	if pc.supportsUDPFrag && dtl != nil && dtl.MaxDatagramPayloadSize > 0 {
+		curPktID := pktID
+		frags, ok := splitUDPFragments(sid, curPktID, pkt, int(dtl.MaxDatagramPayloadSize))
+		if ok {
+			refragmented := false
+			fragFailedToFallback := false
+			for i := 0; i < len(frags); i++ {
+				fErr := sendDgram(pc, frags[i])
+				if fErr == nil {
+					continue
+				}
+				var dtl2 *quic.DatagramTooLargeError
+				if errors.As(fErr, &dtl2) && !refragmented && dtl2.MaxDatagramPayloadSize > 0 {
+					refragmented = true
+					if i > 0 {
+						// Fresh pktID avoids conflicting fragCount collisions in peer reassembler.
+						curPktID = nextPktID()
+					}
+					frags2, ok2 := splitUDPFragments(sid, curPktID, pkt, int(dtl2.MaxDatagramPayloadSize))
+					if ok2 {
+						frags = frags2
+						i = -1
+						continue
+					}
+					fragFailedToFallback = true
+					break
+				}
+				if !errors.As(fErr, &dtl2) {
+					return fErr
+				}
+				fragFailedToFallback = true
+				break
+			}
+			if !fragFailedToFallback {
+				return nil
+			}
+		}
+	}
+
+	return sendFallback(pc.qConn, pkt)
+}
+
+// quicUDPEntryRelay multiplexes local UDP clients over QUIC RFC 9221 datagrams, unordered
+// 0x03 fragments when supported, and 0x02 stream fallback for legacy peers or unfragmentable paths.
 type quicUDPEntryRelay struct {
 	pktConn     net.PacketConn
 	mt          *quicManagedTunnel
 	idleTimeout time.Duration
 	maxSessions int
+	reassembler *udpFragReassembler
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	nextID atomic.Uint32
+	nextID        atomic.Uint32
+	pktSeq        atomic.Uint32
+	fallbackOpens atomic.Int64
 
-	mu       sync.Mutex
-	closed   bool
-	byAddr   map[string]*quicUDPEntrySession
-	byID     map[uint32]*quicUDPEntrySession
+	mu     sync.Mutex
+	closed bool
+	byAddr map[string]*quicUDPEntrySession
+	byID   map[uint32]*quicUDPEntrySession
 }
 
 type quicUDPEntrySession struct {
@@ -1336,15 +2274,15 @@ type quicUDPEntrySession struct {
 	id         uint32
 	key        string
 	clientAddr net.Addr
-	qConn      *quic.Conn
+	poolEpoch  uint64
 	sendCh     chan []byte
 	stopCh     chan struct{}
 	lastActive atomic.Int64
 	closeOnce  sync.Once
 
-	maxDgramPayload atomic.Int64
-	streamMu        sync.Mutex
-	fallbackStream  *quic.Stream
+	streamMu       sync.Mutex
+	fallbackConn   *quic.Conn
+	fallbackStream *quic.Stream
 }
 
 func newQUICUDPEntryRelay(
@@ -1366,6 +2304,7 @@ func newQUICUDPEntryRelay(
 		mt:          mt,
 		idleTimeout: idleTimeout,
 		maxSessions: maxSessions,
+		reassembler: newUDPFragReassembler(defaultUDPFragTTL, maxPendingFragPackets, maxPendingFragBytes, nil),
 		ctx:         ctx,
 		cancel:      cancel,
 		byAddr:      make(map[string]*quicUDPEntrySession),
@@ -1423,8 +2362,8 @@ func (r *quicUDPEntryRelay) readLocalLoop() {
 }
 
 func (r *quicUDPEntryRelay) dispatchClientPacket(clientAddr net.Addr, pkt []byte) {
-	qConn := r.mt.getActiveConn()
-	if qConn == nil {
+	pool, epoch := r.mt.getActivePoolSnapshot()
+	if len(pool) == 0 {
 		return
 	}
 	key := clientAddr.String()
@@ -1435,7 +2374,7 @@ func (r *quicUDPEntryRelay) dispatchClientPacket(clientAddr net.Addr, pkt []byte
 		return
 	}
 	sess := r.byAddr[key]
-	if sess != nil && sess.qConn == qConn {
+	if sess != nil && sess.poolEpoch == epoch {
 		r.mu.Unlock()
 		sess.touch()
 		select {
@@ -1490,7 +2429,7 @@ func (r *quicUDPEntryRelay) dispatchClientPacket(clientAddr net.Addr, pkt []byte
 		id:         sid,
 		key:        key,
 		clientAddr: clientAddr,
-		qConn:      qConn,
+		poolEpoch:  epoch,
 		sendCh:     make(chan []byte, udpSessionSendQueue),
 		stopCh:     make(chan struct{}),
 	}
@@ -1561,6 +2500,7 @@ func (r *quicUDPEntryRelay) reapLoop() {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
+			r.reassembler.SweepExpired()
 			cutoff := time.Now().Add(-r.idleTimeout).UnixNano()
 			var expired []*quicUDPEntrySession
 			r.mu.Lock()
@@ -1589,6 +2529,7 @@ func (s *quicUDPEntrySession) terminate() {
 		s.streamMu.Lock()
 		st := s.fallbackStream
 		s.fallbackStream = nil
+		s.fallbackConn = nil
 		s.streamMu.Unlock()
 		if st != nil {
 			st.CancelRead(0)
@@ -1616,44 +2557,71 @@ func (s *quicUDPEntrySession) writeLoop() {
 }
 
 func (s *quicUDPEntrySession) sendPacket(pkt []byte) error {
-	maxKnown := s.maxDgramPayload.Load()
-	frameLen := int64(5 + len(pkt))
-	if maxKnown <= 0 || frameLen <= maxKnown {
-		dgram := make([]byte, 5+len(pkt))
-		dgram[0] = StreamProtoUDP
-		binary.BigEndian.PutUint32(dgram[1:5], s.id)
-		copy(dgram[5:], pkt)
-		err := s.qConn.SendDatagram(dgram)
-		if err == nil {
-			return nil
-		}
-		var dtl *quic.DatagramTooLargeError
-		if !errors.As(err, &dtl) {
+	pool, epoch := s.relay.mt.getActivePoolSnapshot()
+	if len(pool) == 0 || epoch != s.poolEpoch {
+		return net.ErrClosed
+	}
+
+	return sendQUICUDPPacket(pool, s.id, pkt, func() uint32 {
+		return s.relay.pktSeq.Add(1)
+	}, func(qConn *quic.Conn, payload []byte) error {
+		st, err := s.ensureFallbackStream(qConn)
+		if err != nil {
 			return err
 		}
-		if dtl.MaxDatagramPayloadSize > 0 {
-			s.maxDgramPayload.Store(dtl.MaxDatagramPayloadSize)
+		if wErr := writeFramedDatagram(st, payload); wErr != nil {
+			if s.resetFallbackStreamIfConnClosed(st) {
+				if livePool, liveEpoch := s.relay.mt.getActivePoolSnapshot(); liveEpoch == s.poolEpoch && len(livePool) > 0 {
+					for _, alt := range livePool {
+						if alt.qConn.Context().Err() == nil {
+							if st2, err2 := s.ensureFallbackStream(alt.qConn); err2 == nil {
+								return writeFramedDatagram(st2, payload)
+							}
+						}
+					}
+				}
+			}
+			return wErr
 		}
-	}
-
-	st, err := s.ensureFallbackStream()
-	if err != nil {
-		return err
-	}
-	return writeFramedDatagram(st, pkt)
+		return nil
+	})
 }
 
-func (s *quicUDPEntrySession) ensureFallbackStream() (*quic.Stream, error) {
+func (s *quicUDPEntrySession) resetFallbackStreamIfConnClosed(st *quic.Stream) bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.fallbackStream == st && s.fallbackConn != nil && s.fallbackConn.Context().Err() != nil {
+		s.fallbackStream = nil
+		s.fallbackConn = nil
+		st.CancelRead(0)
+		st.CancelWrite(0)
+		_ = st.Close()
+		return true
+	}
+	return false
+}
+
+func (s *quicUDPEntrySession) ensureFallbackStream(qConn *quic.Conn) (*quic.Stream, error) {
 	s.streamMu.Lock()
 	if s.fallbackStream != nil {
-		st := s.fallbackStream
+		if s.fallbackConn == nil || s.fallbackConn.Context().Err() == nil {
+			st := s.fallbackStream
+			s.streamMu.Unlock()
+			return st, nil
+		}
+		stale := s.fallbackStream
+		s.fallbackStream = nil
+		s.fallbackConn = nil
 		s.streamMu.Unlock()
-		return st, nil
+		stale.CancelRead(0)
+		stale.CancelWrite(0)
+		_ = stale.Close()
+	} else {
+		s.streamMu.Unlock()
 	}
-	s.streamMu.Unlock()
 
 	openCtx, cancel := context.WithTimeout(s.relay.ctx, defaultDialTimeout)
-	st, err := s.qConn.OpenStreamSync(openCtx)
+	st, err := qConn.OpenStreamSync(openCtx)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -1668,7 +2636,7 @@ func (s *quicUDPEntrySession) ensureFallbackStream() (*quic.Stream, error) {
 	}
 
 	s.streamMu.Lock()
-	if s.fallbackStream != nil {
+	if s.fallbackStream != nil && (s.fallbackConn == nil || s.fallbackConn.Context().Err() == nil) {
 		existing := s.fallbackStream
 		s.streamMu.Unlock()
 		st.CancelRead(0)
@@ -1686,6 +2654,8 @@ func (s *quicUDPEntrySession) ensureFallbackStream() (*quic.Stream, error) {
 	default:
 	}
 	s.fallbackStream = st
+	s.fallbackConn = qConn
+	s.relay.fallbackOpens.Add(1)
 	s.streamMu.Unlock()
 
 	// Read oversized fallback replies returned on this same stream.
@@ -1707,39 +2677,45 @@ func (s *quicUDPEntrySession) ensureFallbackStream() (*quic.Stream, error) {
 	return st, nil
 }
 
-// quicUDPTargetHub manages Target-side UDP sockets per sessionID for an active QUIC connection.
+// quicUDPTargetHub manages Target-side UDP sockets per sessionID across a QUIC pool epoch.
 type quicUDPTargetHub struct {
 	ctx         context.Context
-	qConn       *quic.Conn
 	mt          *quicManagedTunnel
 	dialTarget  func(ctx context.Context, network, addr string) (net.Conn, error)
 	idleTimeout time.Duration
 	maxSessions int
+	reassembler *udpFragReassembler
 
-	wg        sync.WaitGroup
-	stopOnce  sync.Once
-	stopCh    chan struct{}
-	mu        sync.Mutex
-	closed    bool
-	sessions  map[uint32]*quicUDPTargetSession
+	poolMu sync.RWMutex
+	pool   []*quicPoolConn
+
+	pktSeq        atomic.Uint32
+	fallbackOpens atomic.Int64
+
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	mu       sync.Mutex
+	closed   bool
+	sessions map[uint32]*quicUDPTargetSession
 }
 
 type quicUDPTargetSession struct {
-	hub             *quicUDPTargetHub
-	id              uint32
-	udpConn         net.Conn
-	lastActive      atomic.Int64
-	maxDgramPayload atomic.Int64
-	closeOnce       sync.Once
+	hub        *quicUDPTargetHub
+	id         uint32
+	udpConn    net.Conn
+	lastActive atomic.Int64
+	closeOnce  sync.Once
 
 	streamMu       sync.Mutex
 	streamWriteMu  sync.Mutex
+	fallbackConn   *quic.Conn
 	fallbackStream *quic.Stream
 }
 
 func newQUICUDPTargetHub(
 	ctx context.Context,
-	qConn *quic.Conn,
+	primaryPC *quicPoolConn,
 	mt *quicManagedTunnel,
 	dialTarget func(ctx context.Context, network, addr string) (net.Conn, error),
 	idleTimeout time.Duration,
@@ -1751,13 +2727,18 @@ func newQUICUDPTargetHub(
 	if maxSessions <= 0 {
 		maxSessions = maxUDPSessions
 	}
+	var initialPool []*quicPoolConn
+	if primaryPC != nil {
+		initialPool = []*quicPoolConn{primaryPC}
+	}
 	h := &quicUDPTargetHub{
 		ctx:         ctx,
-		qConn:       qConn,
 		mt:          mt,
 		dialTarget:  dialTarget,
 		idleTimeout: idleTimeout,
 		maxSessions: maxSessions,
+		reassembler: newUDPFragReassembler(defaultUDPFragTTL, maxPendingFragPackets, maxPendingFragBytes, nil),
+		pool:        initialPool,
 		stopCh:      make(chan struct{}),
 		sessions:    make(map[uint32]*quicUDPTargetSession),
 	}
@@ -1767,6 +2748,49 @@ func newQUICUDPTargetHub(
 		h.reapLoop()
 	}()
 	return h
+}
+
+func (h *quicUDPTargetHub) addConn(pc *quicPoolConn) {
+	if pc == nil {
+		return
+	}
+	h.poolMu.Lock()
+	next := make([]*quicPoolConn, 0, len(h.pool)+1)
+	for _, cur := range h.pool {
+		if cur.poolIndex == pc.poolIndex {
+			continue
+		}
+		next = append(next, cur)
+	}
+	next = append(next, pc)
+	sort.Slice(next, func(i, j int) bool {
+		return next[i].poolIndex < next[j].poolIndex
+	})
+	h.pool = next
+	h.poolMu.Unlock()
+}
+
+func (h *quicUDPTargetHub) removeConn(pc *quicPoolConn) {
+	if pc == nil {
+		return
+	}
+	h.poolMu.Lock()
+	next := make([]*quicPoolConn, 0, len(h.pool))
+	for _, cur := range h.pool {
+		if cur == pc {
+			continue
+		}
+		next = append(next, cur)
+	}
+	h.pool = next
+	h.poolMu.Unlock()
+}
+
+func (h *quicUDPTargetHub) getPoolSnapshot() []*quicPoolConn {
+	h.poolMu.RLock()
+	p := h.pool
+	h.poolMu.RUnlock()
+	return p
 }
 
 func (h *quicUDPTargetHub) closeAll() {
@@ -1788,7 +2812,12 @@ func (h *quicUDPTargetHub) closeAll() {
 	h.wg.Wait()
 }
 
-func (h *quicUDPTargetHub) getOrCreateSession(sid uint32, initialStream *quic.Stream) (*quicUDPTargetSession, error) {
+func (h *quicUDPTargetHub) getOrCreateSession(sid uint32, initialStream *quic.Stream, initialConn ...*quic.Conn) (*quicUDPTargetSession, error) {
+	var streamConn *quic.Conn
+	if len(initialConn) > 0 {
+		streamConn = initialConn[0]
+	}
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -1798,7 +2827,7 @@ func (h *quicUDPTargetHub) getOrCreateSession(sid uint32, initialStream *quic.St
 		h.mu.Unlock()
 		s.touch()
 		if initialStream != nil {
-			s.attachFallbackStream(initialStream)
+			s.attachFallbackStream(initialStream, streamConn)
 		}
 		return s, nil
 	}
@@ -1816,11 +2845,13 @@ func (h *quicUDPTargetHub) getOrCreateSession(sid uint32, initialStream *quic.St
 	if err != nil {
 		return nil, err
 	}
+	setUDPSocketBuffers(udpConn, tunnelUDPSocketBufSize)
 
 	newSess := &quicUDPTargetSession{
 		hub:            h,
 		id:             sid,
 		udpConn:        udpConn,
+		fallbackConn:   streamConn,
 		fallbackStream: initialStream,
 	}
 	newSess.touch()
@@ -1838,7 +2869,7 @@ func (h *quicUDPTargetHub) getOrCreateSession(sid uint32, initialStream *quic.St
 		_ = udpConn.Close()
 		cur.touch()
 		if initialStream != nil {
-			cur.attachFallbackStream(initialStream)
+			cur.attachFallbackStream(initialStream, streamConn)
 		}
 		return cur, nil
 	}
@@ -1893,8 +2924,8 @@ func (h *quicUDPTargetHub) handleDatagram(sid uint32, payload []byte, initialStr
 	_, _ = sess.udpConn.Write(payload)
 }
 
-func (h *quicUDPTargetHub) handleFallbackStream(sid uint32, st *quic.Stream) {
-	sess, err := h.getOrCreateSession(sid, st)
+func (h *quicUDPTargetHub) handleFallbackStream(sid uint32, st *quic.Stream, qConn ...*quic.Conn) {
+	sess, err := h.getOrCreateSession(sid, st, qConn...)
 	if err != nil {
 		st.CancelRead(0)
 		_ = st.Close()
@@ -1952,6 +2983,7 @@ func (h *quicUDPTargetHub) reapLoop() {
 		case <-h.stopCh:
 			return
 		case <-ticker.C:
+			h.reassembler.SweepExpired()
 			cutoff := time.Now().Add(-h.idleTimeout).UnixNano()
 			var expired []*quicUDPTargetSession
 			h.mu.Lock()
@@ -1973,10 +3005,11 @@ func (s *quicUDPTargetSession) touch() {
 	s.lastActive.Store(time.Now().UnixNano())
 }
 
-func (s *quicUDPTargetSession) attachFallbackStream(st *quic.Stream) {
+func (s *quicUDPTargetSession) attachFallbackStream(st *quic.Stream, qConn *quic.Conn) {
 	s.streamMu.Lock()
-	if s.fallbackStream == nil {
+	if s.fallbackStream == nil || (s.fallbackConn != nil && s.fallbackConn.Context().Err() != nil) {
 		s.fallbackStream = st
+		s.fallbackConn = qConn
 	}
 	s.streamMu.Unlock()
 }
@@ -1986,6 +3019,7 @@ func (s *quicUDPTargetSession) detachFallbackStream(st *quic.Stream) bool {
 	defer s.streamMu.Unlock()
 	if s.fallbackStream == st {
 		s.fallbackStream = nil
+		s.fallbackConn = nil
 		return true
 	}
 	return false
@@ -1997,6 +3031,7 @@ func (s *quicUDPTargetSession) terminate() {
 		s.streamMu.Lock()
 		st := s.fallbackStream
 		s.fallbackStream = nil
+		s.fallbackConn = nil
 		s.streamMu.Unlock()
 		if st != nil {
 			st.CancelRead(0)
@@ -2025,46 +3060,77 @@ func (s *quicUDPTargetSession) readTargetLoop() {
 }
 
 func (s *quicUDPTargetSession) sendReply(pkt []byte) error {
-	maxKnown := s.maxDgramPayload.Load()
-	frameLen := int64(5 + len(pkt))
-	if maxKnown <= 0 || frameLen <= maxKnown {
-		dgram := make([]byte, 5+len(pkt))
-		dgram[0] = StreamProtoUDP
-		binary.BigEndian.PutUint32(dgram[1:5], s.id)
-		copy(dgram[5:], pkt)
-		err := s.hub.qConn.SendDatagram(dgram)
-		if err == nil {
-			return nil
-		}
-		var dtl *quic.DatagramTooLargeError
-		if !errors.As(err, &dtl) {
+	pool := s.hub.getPoolSnapshot()
+	if len(pool) == 0 {
+		return net.ErrClosed
+	}
+
+	return sendQUICUDPPacket(pool, s.id, pkt, func() uint32 {
+		return s.hub.pktSeq.Add(1)
+	}, func(qConn *quic.Conn, payload []byte) error {
+		st, err := s.ensureFallbackStream(qConn)
+		if err != nil {
 			return err
 		}
-		if dtl.MaxDatagramPayloadSize > 0 {
-			s.maxDgramPayload.Store(dtl.MaxDatagramPayloadSize)
+		s.streamWriteMu.Lock()
+		wErr := writeFramedDatagram(st, payload)
+		s.streamWriteMu.Unlock()
+		if wErr != nil {
+			if s.resetFallbackStreamIfConnClosed(st) {
+				if livePool := s.hub.getPoolSnapshot(); len(livePool) > 0 {
+					for _, alt := range livePool {
+						if alt.qConn.Context().Err() == nil {
+							if st2, err2 := s.ensureFallbackStream(alt.qConn); err2 == nil {
+								s.streamWriteMu.Lock()
+								errWrite2 := writeFramedDatagram(st2, payload)
+								s.streamWriteMu.Unlock()
+								return errWrite2
+							}
+						}
+					}
+				}
+			}
+			return wErr
 		}
-	}
-
-	st, err := s.ensureFallbackStream()
-	if err != nil {
-		return err
-	}
-	s.streamWriteMu.Lock()
-	defer s.streamWriteMu.Unlock()
-	return writeFramedDatagram(st, pkt)
+		return nil
+	})
 }
 
-func (s *quicUDPTargetSession) ensureFallbackStream() (*quic.Stream, error) {
+func (s *quicUDPTargetSession) resetFallbackStreamIfConnClosed(st *quic.Stream) bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.fallbackStream == st && s.fallbackConn != nil && s.fallbackConn.Context().Err() != nil {
+		s.fallbackStream = nil
+		s.fallbackConn = nil
+		st.CancelRead(0)
+		st.CancelWrite(0)
+		_ = st.Close()
+		return true
+	}
+	return false
+}
+
+func (s *quicUDPTargetSession) ensureFallbackStream(qConn *quic.Conn) (*quic.Stream, error) {
 	s.streamMu.Lock()
 	if s.fallbackStream != nil {
-		st := s.fallbackStream
+		if s.fallbackConn == nil || s.fallbackConn.Context().Err() == nil {
+			st := s.fallbackStream
+			s.streamMu.Unlock()
+			return st, nil
+		}
+		stale := s.fallbackStream
+		s.fallbackStream = nil
+		s.fallbackConn = nil
 		s.streamMu.Unlock()
-		return st, nil
+		stale.CancelRead(0)
+		stale.CancelWrite(0)
+		_ = stale.Close()
+	} else {
+		s.streamMu.Unlock()
 	}
-	s.streamMu.Unlock()
 
 	openCtx, cancel := context.WithTimeout(s.hub.ctx, defaultDialTimeout)
-	st, err := s.hub.qConn.OpenStreamSync(openCtx)
+	st, err := qConn.OpenStreamSync(openCtx)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -2079,7 +3145,7 @@ func (s *quicUDPTargetSession) ensureFallbackStream() (*quic.Stream, error) {
 	}
 
 	s.streamMu.Lock()
-	if s.fallbackStream != nil {
+	if s.fallbackStream != nil && (s.fallbackConn == nil || s.fallbackConn.Context().Err() == nil) {
 		existing := s.fallbackStream
 		s.streamMu.Unlock()
 		st.CancelRead(0)
@@ -2088,6 +3154,8 @@ func (s *quicUDPTargetSession) ensureFallbackStream() (*quic.Stream, error) {
 		return existing, nil
 	}
 	s.fallbackStream = st
+	s.fallbackConn = qConn
+	s.hub.fallbackOpens.Add(1)
 	s.streamMu.Unlock()
 	return st, nil
 }

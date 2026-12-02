@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +53,20 @@ const (
 	defaultDialTimeout    = 10 * time.Second
 	defaultTargetDialWait = 5 * time.Second
 	maxNonceCacheEntries  = 4096
+
+	tunnelYamuxStreamWindow uint32 = 8 << 20
+	tunnelWSBufferSize             = 128 << 10
+	tunnelCopyBufferSize           = 128 << 10
+)
+
+var (
+	wsWriteBufferPool = &sync.Pool{}
+	tunnelCopyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, tunnelCopyBufferSize)
+			return &b
+		},
+	}
 )
 
 // Manager reconciles peer-to-peer reverse tunnels on an edge agent and reports runtime telemetry.
@@ -851,10 +866,7 @@ func (m *WSSYamuxManager) registerServerWSRoute(runCtx context.Context, mt *mana
 		routes: map[string]*managedTunnel{mt.endpoint.wsPath: mt},
 	}
 
-	upgrader := websocket.Upgrader{
-		HandshakeTimeout: defaultDialTimeout,
-		CheckOrigin:      func(*http.Request) bool { return true },
-	}
+	upgrader := newServerWSUpgrader()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -966,6 +978,7 @@ func (m *WSSYamuxManager) acceptLocalForwardLoop(ctx context.Context, mt *manage
 			_ = localConn.Close()
 			continue
 		}
+		setTCPNoDelay(localConn)
 
 		mt.wg.Add(1)
 		go func(lc net.Conn, s *yamux.Session, v2 bool) {
@@ -1125,6 +1138,7 @@ func (m *WSSYamuxManager) runClientSession(ctx context.Context, mt *managedTunne
 					_ = st.Close()
 					return
 				}
+				setTCPNoDelay(targetConn)
 				relayBidirectional(sessCtx, targetConn, st)
 
 			case StreamProtoUDP:
@@ -1161,6 +1175,15 @@ func (m *WSSYamuxManager) clientDialer(mt *managedTunnel) *websocket.Dialer {
 	cp := *m.baseDialer
 	if cp.HandshakeTimeout <= 0 {
 		cp.HandshakeTimeout = defaultDialTimeout
+	}
+	if cp.ReadBufferSize < tunnelWSBufferSize {
+		cp.ReadBufferSize = tunnelWSBufferSize
+	}
+	if cp.WriteBufferSize < tunnelWSBufferSize {
+		cp.WriteBufferSize = tunnelWSBufferSize
+		cp.WriteBufferPool = wsWriteBufferPool
+	} else if cp.WriteBufferSize == tunnelWSBufferSize && cp.WriteBufferPool == nil {
+		cp.WriteBufferPool = wsWriteBufferPool
 	}
 	if m.cfg.TLSConfig != nil {
 		cp.TLSClientConfig = m.cfg.TLSConfig.Clone()
@@ -1408,13 +1431,17 @@ func relayBidirectional(ctx context.Context, tcpConn net.Conn, stream net.Conn) 
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(stream, tcpConn)
+		bufPtr := tunnelCopyBufPool.Get().(*[]byte)
+		defer tunnelCopyBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(stream, struct{ io.Reader }{tcpConn}, *bufPtr)
 		_ = stream.Close()
 	}()
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(tcpConn, stream)
+		bufPtr := tunnelCopyBufPool.Get().(*[]byte)
+		defer tunnelCopyBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(struct{ io.Writer }{tcpConn}, stream, *bufPtr)
 		if cw, ok := tcpConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -1425,8 +1452,39 @@ func relayBidirectional(ctx context.Context, tcpConn net.Conn, stream net.Conn) 
 	wg.Wait()
 }
 
+func newServerWSUpgrader() websocket.Upgrader {
+	return websocket.Upgrader{
+		HandshakeTimeout: defaultDialTimeout,
+		ReadBufferSize:   tunnelWSBufferSize,
+		WriteBufferSize:  tunnelWSBufferSize,
+		WriteBufferPool:  wsWriteBufferPool,
+		CheckOrigin:      func(*http.Request) bool { return true },
+	}
+}
+
+func setTCPNoDelay(conn net.Conn) {
+	for i := 0; i < 8 && conn != nil; i++ {
+		if v := reflect.ValueOf(conn); v.Kind() == reflect.Ptr && v.IsNil() {
+			return
+		}
+		if tc, ok := conn.(interface{ SetNoDelay(bool) error }); ok {
+			_ = tc.SetNoDelay(true)
+			return
+		}
+		switch w := conn.(type) {
+		case interface{ NetConn() net.Conn }:
+			conn = w.NetConn()
+		case interface{ Unwrap() net.Conn }:
+			conn = w.Unwrap()
+		default:
+			return
+		}
+	}
+}
+
 func newYamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
+	cfg.MaxStreamWindowSize = tunnelYamuxStreamWindow
 	cfg.KeepAliveInterval = 10 * time.Second
 	cfg.ConnectionWriteTimeout = 10 * time.Second
 	cfg.LogOutput = io.Discard

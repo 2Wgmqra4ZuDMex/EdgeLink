@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -780,5 +781,437 @@ func TestWSSYamuxUDPRejectsNonLoopbackTarget(t *testing.T) {
 	}
 	if dialCalls.Load() != 0 {
 		t.Fatalf("expected zero DialTarget calls, got %d", dialCalls.Load())
+	}
+}
+
+type noDelaySpyConn struct {
+	net.Conn
+	calls *atomic.Int32
+}
+
+func (c *noDelaySpyConn) SetNoDelay(noDelay bool) error {
+	if noDelay {
+		c.calls.Add(1)
+	}
+	if tc, ok := c.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		return tc.SetNoDelay(noDelay)
+	}
+	return nil
+}
+
+func (c *noDelaySpyConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+type noDelaySpyListener struct {
+	net.Listener
+	calls *atomic.Int32
+}
+
+func (l *noDelaySpyListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &noDelaySpyConn{Conn: c, calls: l.calls}, nil
+}
+
+func TestWSSYamux_HighBDPTuningAndLargeStreamTransfer(t *testing.T) {
+	// 1. Verify BDP tuning constants & configs.
+	yCfg := newYamuxConfig()
+	if yCfg.MaxStreamWindowSize != 8<<20 {
+		t.Fatalf("expected yamux MaxStreamWindowSize == %d (8 MiB), got %d", 8<<20, yCfg.MaxStreamWindowSize)
+	}
+	if err := yamux.VerifyConfig(yCfg); err != nil {
+		t.Fatalf("yamux.VerifyConfig: %v", err)
+	}
+	if udpSessionSendQueue != 1024 {
+		t.Fatalf("expected udpSessionSendQueue == 1024, got %d", udpSessionSendQueue)
+	}
+	if tunnelCopyBufferSize != 128<<10 {
+		t.Fatalf("expected tunnelCopyBufferSize == %d, got %d", 128<<10, tunnelCopyBufferSize)
+	}
+	bufPtr := tunnelCopyBufPool.Get().(*[]byte)
+	if len(*bufPtr) != tunnelCopyBufferSize {
+		t.Fatalf("expected pooled copy buffer len == %d, got %d", tunnelCopyBufferSize, len(*bufPtr))
+	}
+	tunnelCopyBufPool.Put(bufPtr)
+
+	upgrader := newServerWSUpgrader()
+	if upgrader.ReadBufferSize != 128<<10 || upgrader.WriteBufferSize != 128<<10 || upgrader.WriteBufferPool != wsWriteBufferPool {
+		t.Fatalf("unexpected server WS upgrader config: read=%d write=%d pool=%v",
+			upgrader.ReadBufferSize, upgrader.WriteBufferSize, upgrader.WriteBufferPool)
+	}
+
+	defaultMgr := NewWSSYamuxManager(Config{})
+	dDefault := defaultMgr.clientDialer(&managedTunnel{endpoint: parsedEndpoint{scheme: "wss", host: "127.0.0.1"}})
+	if dDefault.ReadBufferSize != 128<<10 || dDefault.WriteBufferSize != 128<<10 || dDefault.WriteBufferPool != wsWriteBufferPool {
+		t.Fatalf("unexpected clientDialer defaults: read=%d write=%d pool=%v",
+			dDefault.ReadBufferSize, dDefault.WriteBufferSize, dDefault.WriteBufferPool)
+	}
+	customMgr := NewWSSYamuxManager(Config{
+		Dialer: &websocket.Dialer{
+			ReadBufferSize:  256 << 10,
+			WriteBufferSize: 256 << 10,
+		},
+	})
+	dCustom := customMgr.clientDialer(&managedTunnel{endpoint: parsedEndpoint{scheme: "wss", host: "127.0.0.1"}})
+	if dCustom.ReadBufferSize != 256<<10 || dCustom.WriteBufferSize != 256<<10 {
+		t.Fatalf("expected custom larger dialer buffers preserved, got read=%d write=%d",
+			dCustom.ReadBufferSize, dCustom.WriteBufferSize)
+	}
+
+	smallPool := &sync.Pool{}
+	smallDialerMgr := NewWSSYamuxManager(Config{
+		Dialer: &websocket.Dialer{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			WriteBufferPool: smallPool,
+		},
+	})
+	dSmall := smallDialerMgr.clientDialer(&managedTunnel{endpoint: parsedEndpoint{scheme: "wss", host: "127.0.0.1"}})
+	if dSmall.ReadBufferSize != tunnelWSBufferSize || dSmall.WriteBufferSize != tunnelWSBufferSize {
+		t.Fatalf("expected small dialer buffers raised to %d, got read=%d write=%d",
+			tunnelWSBufferSize, dSmall.ReadBufferSize, dSmall.WriteBufferSize)
+	}
+	if dSmall.WriteBufferPool != wsWriteBufferPool {
+		t.Fatalf("expected small WriteBufferPool replaced with wsWriteBufferPool when WriteBufferSize raised, got %p want %p",
+			dSmall.WriteBufferPool, wsWriteBufferPool)
+	}
+
+	exactCustomPool := &sync.Pool{}
+	exactCustomMgr := NewWSSYamuxManager(Config{
+		Dialer: &websocket.Dialer{
+			ReadBufferSize:  tunnelWSBufferSize,
+			WriteBufferSize: tunnelWSBufferSize,
+			WriteBufferPool: exactCustomPool,
+		},
+	})
+	dExact := exactCustomMgr.clientDialer(&managedTunnel{endpoint: parsedEndpoint{scheme: "wss", host: "127.0.0.1"}})
+	if dExact.WriteBufferPool != exactCustomPool {
+		t.Fatalf("expected custom WriteBufferPool preserved when WriteBufferSize == %d", tunnelWSBufferSize)
+	}
+
+	largeCustomPool := &sync.Pool{}
+	largeCustomMgr := NewWSSYamuxManager(Config{
+		Dialer: &websocket.Dialer{
+			ReadBufferSize:  256 << 10,
+			WriteBufferSize: 256 << 10,
+			WriteBufferPool: largeCustomPool,
+		},
+	})
+	dLarge := largeCustomMgr.clientDialer(&managedTunnel{endpoint: parsedEndpoint{scheme: "wss", host: "127.0.0.1"}})
+	if dLarge.WriteBufferSize != 256<<10 || dLarge.WriteBufferPool != largeCustomPool {
+		t.Fatalf("expected custom >128KiB WriteBufferSize and WriteBufferPool preserved, got size=%d pool=%p",
+			dLarge.WriteBufferSize, dLarge.WriteBufferPool)
+	}
+
+	// Verify setTCPNoDelay safely ignores nil and typed-nil net.Conn values.
+	setTCPNoDelay(nil)
+	setTCPNoDelay((*net.TCPConn)(nil))
+	setTCPNoDelay(&unwrapTypedNilConn{})
+
+	// 2. End-to-end 10 MiB (> 8 MiB yamux window) stream transfer with SHA-256 & TCP_NODELAY verification.
+	echoAddr, _ := startTCPEchoServer(t)
+	entryWSPort := freeLoopbackPort(t)
+	entryLocalPort := freeLoopbackPort(t)
+	endpoint := fmt.Sprintf("wss://127.0.0.1:%d/tunnel/bdp-large", entryWSPort)
+	const secret = "bdp-large-stream-secret"
+
+	var entryNoDelayCalls atomic.Int32
+	var targetNoDelayCalls atomic.Int32
+
+	entryMgr := NewWSSYamuxManager(Config{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 250 * time.Millisecond,
+		ListenTCP: func(ctx context.Context, network, addr string) (net.Listener, error) {
+			ln, err := (&net.ListenConfig{}).Listen(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if addr == fmt.Sprintf("127.0.0.1:%d", entryLocalPort) {
+				return &noDelaySpyListener{Listener: ln, calls: &entryNoDelayCalls}, nil
+			}
+			return ln, nil
+		},
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	targetMgr := NewWSSYamuxManager(Config{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 250 * time.Millisecond,
+		DialTarget: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &noDelaySpyConn{Conn: c, calls: &targetNoDelayCalls}, nil
+		},
+	})
+	defer func() { _ = targetMgr.Close() }()
+
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:        "tun-bdp",
+			Role:      "server",
+			Transport: "wss_yamux",
+			Endpoint:  endpoint,
+			LocalPort: entryLocalPort,
+			Secret:    secret,
+		},
+	}); err != nil {
+		t.Fatalf("entry Reconcile: %v", err)
+	}
+
+	if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:         "tun-bdp",
+			Role:       "client",
+			Transport:  "wss_yamux",
+			Endpoint:   endpoint,
+			TargetAddr: echoAddr,
+			Secret:     secret,
+		},
+	}); err != nil {
+		t.Fatalf("target Reconcile: %v", err)
+	}
+
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		tTel := targetMgr.Telemetry()
+		eTel := entryMgr.Telemetry()
+		return len(tTel) == 1 && tTel[0].Status == "connected" &&
+			len(eTel) == 1 && eTel[0].Status == "connected"
+	}, "bdp tunnel connected")
+
+	const payloadSize = 10 << 20 // 10 MiB (> 8 MiB stream window)
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i*31 + i>>8)
+	}
+	wantSum := sha256.Sum256(payload)
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", entryLocalPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial entry local port: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		if _, wErr := io.Copy(conn, bytes.NewReader(payload)); wErr != nil {
+			writeErrCh <- wErr
+			return
+		}
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			writeErrCh <- tcpConn.CloseWrite()
+			return
+		}
+		writeErrCh <- nil
+	}()
+
+	hasher := sha256.New()
+	nRead, readErr := io.Copy(hasher, conn)
+	if readErr != nil {
+		t.Fatalf("read echoed large stream: %v", readErr)
+	}
+	if wErr := <-writeErrCh; wErr != nil {
+		t.Fatalf("write large stream: %v", wErr)
+	}
+	if nRead != payloadSize {
+		t.Fatalf("large stream byte count mismatch: got %d, want %d", nRead, payloadSize)
+	}
+	var gotSum [32]byte
+	copy(gotSum[:], hasher.Sum(nil))
+	if gotSum != wantSum {
+		t.Fatalf("large stream SHA-256 mismatch: got %x, want %x", gotSum, wantSum)
+	}
+	if entryNoDelayCalls.Load() < 1 {
+		t.Fatalf("expected setTCPNoDelay called on accepted Entry local conn, got %d", entryNoDelayCalls.Load())
+	}
+	if targetNoDelayCalls.Load() < 1 {
+		t.Fatalf("expected setTCPNoDelay called on dialed Target conn, got %d", targetNoDelayCalls.Load())
+	}
+}
+
+type unwrapTypedNilConn struct {
+	net.Conn
+}
+
+func (c *unwrapTypedNilConn) Unwrap() net.Conn {
+	return (*net.TCPConn)(nil)
+}
+
+type writerToReaderFromSpyConn struct {
+	sendReader      *bytes.Reader
+	recvMu          sync.Mutex
+	recvBuf         bytes.Buffer
+	closeWriteOnce  sync.Once
+	closeWriteCh    chan struct{}
+	closeOnce       sync.Once
+	closedCh        chan struct{}
+	maxReadBufLen   atomic.Int64
+	maxWriteLen     atomic.Int64
+	writeToCalls    atomic.Int32
+	readFromCalls   atomic.Int32
+	closeWriteCalls atomic.Int32
+}
+
+func newWriterToReaderFromSpyConn(sendPayload []byte) *writerToReaderFromSpyConn {
+	return &writerToReaderFromSpyConn{
+		sendReader:   bytes.NewReader(sendPayload),
+		closeWriteCh: make(chan struct{}),
+		closedCh:     make(chan struct{}),
+	}
+}
+
+func recordMaxAtomic(dst *atomic.Int64, n int64) {
+	for {
+		cur := dst.Load()
+		if n <= cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+func (c *writerToReaderFromSpyConn) Read(p []byte) (int, error) {
+	recordMaxAtomic(&c.maxReadBufLen, int64(len(p)))
+	n, err := c.sendReader.Read(p)
+	if n > 0 || (err != nil && err != io.EOF) {
+		return n, err
+	}
+	select {
+	case <-c.closeWriteCh:
+		return 0, io.EOF
+	case <-c.closedCh:
+		return 0, io.EOF
+	}
+}
+
+func (c *writerToReaderFromSpyConn) Write(p []byte) (int, error) {
+	recordMaxAtomic(&c.maxWriteLen, int64(len(p)))
+	c.recvMu.Lock()
+	defer c.recvMu.Unlock()
+	return c.recvBuf.Write(p)
+}
+
+func (c *writerToReaderFromSpyConn) WriteTo(w io.Writer) (int64, error) {
+	c.writeToCalls.Add(1)
+	return io.Copy(w, struct{ io.Reader }{c})
+}
+
+func (c *writerToReaderFromSpyConn) ReadFrom(r io.Reader) (int64, error) {
+	c.readFromCalls.Add(1)
+	return io.Copy(struct{ io.Writer }{c}, r)
+}
+
+func (c *writerToReaderFromSpyConn) CloseWrite() error {
+	c.closeWriteCalls.Add(1)
+	c.closeWriteOnce.Do(func() { close(c.closeWriteCh) })
+	return nil
+}
+
+func (c *writerToReaderFromSpyConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return nil
+}
+
+func (c *writerToReaderFromSpyConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001}
+}
+
+func (c *writerToReaderFromSpyConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10002}
+}
+
+func (c *writerToReaderFromSpyConn) SetDeadline(time.Time) error      { return nil }
+func (c *writerToReaderFromSpyConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *writerToReaderFromSpyConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *writerToReaderFromSpyConn) recvBytes() []byte {
+	c.recvMu.Lock()
+	defer c.recvMu.Unlock()
+	out := make([]byte, c.recvBuf.Len())
+	copy(out, c.recvBuf.Bytes())
+	return out
+}
+
+func TestRelayBidirectional_UsesPooled128KiBBufferWithoutWriterToOrReaderFrom(t *testing.T) {
+	const payloadSize = 300 << 10 // > 2 * 128 KiB
+	sendPayload := make([]byte, payloadSize)
+	recvPayload := make([]byte, payloadSize)
+	for i := 0; i < payloadSize; i++ {
+		sendPayload[i] = byte(i*13 + 7)
+		recvPayload[i] = byte(i*29 + 3)
+	}
+
+	spyTCP := newWriterToReaderFromSpyConn(sendPayload)
+	streamSide, peerSide := net.Pipe()
+	defer func() { _ = peerSide.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		relayBidirectional(ctx, spyTCP, streamSide)
+	}()
+
+	gotFromSpy := make([]byte, payloadSize)
+	var readErr, writeErr error
+	var peerWG sync.WaitGroup
+	peerWG.Add(2)
+	go func() {
+		defer peerWG.Done()
+		_, readErr = io.ReadFull(peerSide, gotFromSpy)
+	}()
+	go func() {
+		defer peerWG.Done()
+		_, writeErr = peerSide.Write(recvPayload)
+	}()
+	peerWG.Wait()
+	_ = peerSide.Close()
+
+	select {
+	case <-relayDone:
+	case <-ctx.Done():
+		t.Fatalf("relayBidirectional timed out: %v", ctx.Err())
+	}
+
+	if readErr != nil {
+		t.Fatalf("read from peerSide: %v", readErr)
+	}
+	if writeErr != nil {
+		t.Fatalf("write to peerSide: %v", writeErr)
+	}
+	if !bytes.Equal(gotFromSpy, sendPayload) {
+		t.Fatalf("stream <- tcpConn payload mismatch")
+	}
+	if !bytes.Equal(spyTCP.recvBytes(), recvPayload) {
+		t.Fatalf("tcpConn <- stream payload mismatch")
+	}
+	if spyTCP.writeToCalls.Load() != 0 {
+		t.Fatalf("expected WriteTo not to be called (bypassed io.CopyBuffer), got %d calls", spyTCP.writeToCalls.Load())
+	}
+	if spyTCP.readFromCalls.Load() != 0 {
+		t.Fatalf("expected ReadFrom not to be called (bypassed io.CopyBuffer), got %d calls", spyTCP.readFromCalls.Load())
+	}
+	if spyTCP.closeWriteCalls.Load() != 1 {
+		t.Fatalf("expected CloseWrite called once, got %d", spyTCP.closeWriteCalls.Load())
+	}
+	if spyTCP.maxReadBufLen.Load() != tunnelCopyBufferSize {
+		t.Fatalf("expected Read buffer size == %d (128 KiB), got %d", tunnelCopyBufferSize, spyTCP.maxReadBufLen.Load())
+	}
+	if spyTCP.maxWriteLen.Load() != tunnelCopyBufferSize {
+		t.Fatalf("expected Write chunk size == %d (128 KiB), got %d", tunnelCopyBufferSize, spyTCP.maxWriteLen.Load())
 	}
 }

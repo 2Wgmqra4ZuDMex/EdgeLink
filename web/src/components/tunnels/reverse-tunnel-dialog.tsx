@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowRightIcon, ChevronDownIcon, Settings2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -35,8 +35,11 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api-client";
+import { matchesCertDomain } from "@/lib/nginx-templates";
 import {
   buildReverseTunnelDefaults,
+  extractTunnelPublicUDPPort,
+  findTunnelPortHoppingConflict,
   generateTunnelWsPath,
   isLoopbackTunnelBindAddr,
   listEntryNginxHttpsDomains,
@@ -67,13 +70,13 @@ export const TUNNEL_TRANSPORT_CARDS: {
     value: "wss_yamux",
     title: "HTTPS/WSS 伪装隧道（推荐跨境）",
     description:
-      "伪装成标准 HTTPS 长连接，可藏在入口机 Nginx 443 站点后，同时承载 TCP 与 UDP。",
+      "伪装成标准 HTTPS 长连接，可藏在入口机 Nginx 443 站点后，已针对高延迟链路优化 8 MiB 流控窗口，同时承载 TCP 与 UDP。",
   },
   {
     value: "quic_mux",
     title: "QUIC 原生双协议隧道（低延迟跨境）",
     description:
-      "基于 TLS 1.3 QUIC 多路复用与原生 UDP 数据报，无队头阻塞，适合 Hysteria2 场景。",
+      "基于 TLS 1.3 QUIC 多连接池与无序 UDP 分片，无队头阻塞，支持多节点共用单 UDP 端口，同时适合 VLESS 与 Hysteria2。",
   },
   {
     value: "wireguard",
@@ -105,12 +108,12 @@ export const INNER_PROTOCOL_CARDS: {
   {
     value: "vless",
     label: "VLESS",
-    hint: "通用轻量 TCP/UDP 回环落地，免额外 TLS 开销",
+    hint: "通用轻量 TCP/UDP 回环落地，免额外 TLS 与拥塞控制叠加（推荐搭配 QUIC / WSS 隧道）",
   },
   {
     value: "hysteria2",
     label: "Hysteria2",
-    hint: "自动启用回环自签 TLS 与 UDP 承载，适合高丢包链路",
+    hint: "自动启用回环自签 TLS 与 UDP 承载，已支持 QUIC 无序分片与 WSS 高窗传输",
   },
   {
     value: "trojan",
@@ -120,9 +123,20 @@ export const INNER_PROTOCOL_CARDS: {
 ];
 
 export function extractEndpointHost(rawEndpoint: string): string {
+  const trimmed = rawEndpoint.trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (!trimmed.includes("://")) {
+    const match = trimmed.match(/^(\[[^\]]+\]|[^:/?#]+)(?::\d+)?$/);
+    if (match) {
+      return match[1].replace(/^\[|\]$/g, "").toLowerCase();
+    }
+    return "";
+  }
   try {
-    const parsed = new URL(rawEndpoint.trim());
-    return parsed.hostname.toLowerCase();
+    const parsed = new URL(trimmed);
+    return parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   } catch {
     return "";
   }
@@ -135,6 +149,41 @@ export function extractEndpointPath(rawEndpoint: string): string {
   } catch {
     return "";
   }
+}
+
+export function extractEndpointPort(rawEndpoint: string): number | null {
+  const raw = rawEndpoint.trim();
+  if (!raw) {
+    return null;
+  }
+  let hostPort = raw;
+  if (raw.includes("://")) {
+    const idx = raw.indexOf("://");
+    const rest = raw.slice(idx + 3);
+    const slashIdx = rest.search(/[/?#]/);
+    hostPort = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  }
+  const match = hostPort.match(/^(?:\[[^\]]+\]|[^:/?#]+):(\d+)$/);
+  if (!match) {
+    return null;
+  }
+  const port = Number(match[1]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+function replaceQuicEndpointPort(
+  rawEndpoint: string,
+  nextPort: number,
+  fallbackHost: string,
+): string {
+  const rawHost = extractEndpointHost(rawEndpoint) || fallbackHost.trim();
+  const cleanHost = rawHost.replace(/^\[|\]$/g, "");
+  const formattedHost =
+    cleanHost && cleanHost.includes(":") ? `[${cleanHost}]` : cleanHost;
+  if (!formattedHost) {
+    return `quic://:${nextPort}`;
+  }
+  return `quic://${formattedHost}:${nextPort}`;
 }
 
 export interface ReverseTunnelDialogProps {
@@ -213,143 +262,175 @@ export function NatTunnelOrchestrationForm({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const initSessionRef = useRef<string | null>(null);
+  const appliedInitialMachinesRef = useRef(false);
+
   useEffect(() => {
     if (!open) {
+      initSessionRef.current = null;
+      appliedInitialMachinesRef.current = false;
       return;
     }
-    if (editing) {
-      const loopbackBehindNginx =
-        editing.transport === "wss_yamux" &&
-        isLoopbackTunnelBindAddr(editing.entry_bind_addr);
+
+    const sessionKey = editing
+      ? `edit:${editing.id}`
+      : `create:${defaultEntryMachineId ?? ""}:${defaultTargetMachineId ?? ""}`;
+
+    const hydrateCreateDefaults = () => {
+      const explicitTarget = defaultTargetMachineId
+        ? machines.find((m) => m.id === defaultTargetMachineId)
+        : undefined;
+      const defaultEntryObj = defaultEntryMachineId
+        ? machines.find((m) => m.id === defaultEntryMachineId)
+        : undefined;
+
+      const targetCandidate =
+        explicitTarget ??
+        (defaultEntryObj?.network_mode === "nat_reverse"
+          ? defaultEntryObj
+          : undefined) ??
+        machines.find(
+          (m) =>
+            m.network_mode === "nat_reverse" &&
+            m.id !== defaultEntryMachineId,
+        ) ??
+        machines.find((m) => m.id !== defaultEntryMachineId) ??
+        machines[0];
+
+      const entryCandidate =
+        (defaultEntryObj &&
+        defaultEntryObj.id !== targetCandidate?.id &&
+        defaultEntryObj.network_mode !== "nat_reverse"
+          ? defaultEntryObj
+          : undefined) ??
+        machines.find(
+          (m) => m.network_mode === "public" && m.id !== targetCandidate?.id,
+        ) ??
+        machines.find(
+          (m) =>
+            m.network_mode !== "nat_reverse" && m.id !== targetCandidate?.id,
+        ) ??
+        (defaultEntryObj && defaultEntryObj.id !== targetCandidate?.id
+          ? defaultEntryObj
+          : undefined) ??
+        machines.find((m) => m.id !== targetCandidate?.id);
+
+      const draft = buildReverseTunnelDefaults({
+        entryMachine: entryCandidate,
+        targetMachine: targetCandidate,
+        targetInbound: undefined,
+        transport: "wss_yamux",
+        entryNginxSites: nginxConfigs,
+        entryInbounds: inbounds,
+        certificates,
+        existingTunnels,
+      });
       const entryDomains = listEntryNginxHttpsDomains(
-        editing.entry_machine_id,
+        draft.entry_machine_id,
         nginxConfigs,
       );
-      const endpointHost = extractEndpointHost(editing.entry_listen_endpoint);
-      const matchedDomain = entryDomains.includes(endpointHost)
-        ? endpointHost
-        : entryDomains[0] ?? "";
+      const hasLoopback = isLoopbackTunnelBindAddr(draft.entry_bind_addr);
 
-      setName(editing.name);
-      setEntryMachineId(editing.entry_machine_id);
-      setTargetMachineId(editing.target_machine_id);
-      setTransport(editing.transport);
+      setName(draft.name);
+      setEntryMachineId(draft.entry_machine_id);
+      setTargetMachineId(draft.target_machine_id);
+      setTransport(draft.transport);
       setInnerProtocol("vless");
-      setAutoCreateTargetInbound(false);
-      setAutoCreateEntryOutbound(false);
-      setEntryOutboundTag("");
+      setAutoCreateTargetInbound(true);
+      setAutoCreateEntryOutbound(true);
+      setEntryOutboundTag(
+        suggestTunnelOutboundTag(
+          targetCandidate?.name ?? "",
+          "vless",
+          outbounds,
+          draft.entry_machine_id,
+        ),
+      );
       setOutboundTagDirty(false);
-      setEndpoint(editing.entry_listen_endpoint);
+      setEndpoint(draft.entry_listen_endpoint);
       setWssPath(
-        editing.transport === "wss_yamux"
-          ? extractEndpointPath(editing.entry_listen_endpoint)
+        draft.transport === "wss_yamux"
+          ? extractEndpointPath(draft.entry_listen_endpoint)
           : "",
       );
-      setEntryBindAddr(editing.entry_bind_addr ?? "");
-      setBehindNginx443(loopbackBehindNginx);
-      setSelectedNginxDomain(matchedDomain);
-      setLocalPort(String(editing.entry_local_port));
-      setTargetInboundId(editing.target_inbound_id);
-      setCertificateId(editing.certificate_id ?? "");
-      setProtocols(editing.protocols || "auto");
-      const initialFp = (editing.tls_fingerprint ?? "").trim();
-      setTlsFingerprint(editing.transport === "wss_yamux" ? initialFp : "");
-      setPreservedFingerprint(initialFp || "chrome");
-      setEnabled(editing.enabled);
+      setEntryBindAddr(draft.entry_bind_addr ?? "");
+      setBehindNginx443(hasLoopback);
+      setSelectedNginxDomain(entryDomains[0] ?? "");
+      setLocalPort("0");
+      setTargetInboundId("");
+      setCertificateId(draft.certificate_id ?? "");
+      setProtocols(draft.protocols ?? "auto");
+      const defaultFp = draft.tls_fingerprint ?? "chrome";
+      setTlsFingerprint(defaultFp);
+      setPreservedFingerprint(defaultFp || "chrome");
+      setEnabled(true);
       setAdvancedOpen(false);
+    };
+
+    if (initSessionRef.current !== sessionKey) {
+      initSessionRef.current = sessionKey;
+      if (editing) {
+        appliedInitialMachinesRef.current = true;
+        const loopbackBehindNginx =
+          editing.transport === "wss_yamux" &&
+          isLoopbackTunnelBindAddr(editing.entry_bind_addr);
+        const entryDomains = listEntryNginxHttpsDomains(
+          editing.entry_machine_id,
+          nginxConfigs,
+        );
+        const endpointHost = extractEndpointHost(editing.entry_listen_endpoint);
+        const matchedDomain = entryDomains.includes(endpointHost)
+          ? endpointHost
+          : entryDomains[0] ?? "";
+
+        setName(editing.name);
+        setEntryMachineId(editing.entry_machine_id);
+        setTargetMachineId(editing.target_machine_id);
+        setTransport(editing.transport);
+        setInnerProtocol("vless");
+        setAutoCreateTargetInbound(false);
+        setAutoCreateEntryOutbound(false);
+        setEntryOutboundTag("");
+        setOutboundTagDirty(false);
+        setEndpoint(editing.entry_listen_endpoint);
+        setWssPath(
+          editing.transport === "wss_yamux"
+            ? extractEndpointPath(editing.entry_listen_endpoint)
+            : "",
+        );
+        setEntryBindAddr(editing.entry_bind_addr ?? "");
+        setBehindNginx443(loopbackBehindNginx);
+        setSelectedNginxDomain(matchedDomain);
+        setLocalPort(String(editing.entry_local_port));
+        setTargetInboundId(editing.target_inbound_id);
+        setCertificateId(editing.certificate_id ?? "");
+        setProtocols(editing.protocols || "auto");
+        const initialFp = (editing.tls_fingerprint ?? "").trim();
+        setTlsFingerprint(editing.transport === "wss_yamux" ? initialFp : "");
+        setPreservedFingerprint(initialFp || "chrome");
+        setEnabled(editing.enabled);
+        setAdvancedOpen(false);
+        return;
+      }
+
+      appliedInitialMachinesRef.current = machines.length > 0;
+      hydrateCreateDefaults();
       return;
     }
 
-    const explicitTarget = defaultTargetMachineId
-      ? machines.find((m) => m.id === defaultTargetMachineId)
-      : undefined;
-    const defaultEntryObj = defaultEntryMachineId
-      ? machines.find((m) => m.id === defaultEntryMachineId)
-      : undefined;
-
-    const targetCandidate =
-      explicitTarget ??
-      (defaultEntryObj?.network_mode === "nat_reverse"
-        ? defaultEntryObj
-        : undefined) ??
-      machines.find(
-        (m) => m.network_mode === "nat_reverse" && m.id !== defaultEntryMachineId,
-      ) ??
-      machines.find((m) => m.id !== defaultEntryMachineId) ??
-      machines[0];
-
-    const entryCandidate =
-      (defaultEntryObj &&
-      defaultEntryObj.id !== targetCandidate?.id &&
-      defaultEntryObj.network_mode !== "nat_reverse"
-        ? defaultEntryObj
-        : undefined) ??
-      machines.find(
-        (m) => m.network_mode === "public" && m.id !== targetCandidate?.id,
-      ) ??
-      machines.find(
-        (m) => m.network_mode !== "nat_reverse" && m.id !== targetCandidate?.id,
-      ) ??
-      (defaultEntryObj && defaultEntryObj.id !== targetCandidate?.id
-        ? defaultEntryObj
-        : undefined) ??
-      machines.find((m) => m.id !== targetCandidate?.id);
-
-    const draft = buildReverseTunnelDefaults({
-      entryMachine: entryCandidate,
-      targetMachine: targetCandidate,
-      targetInbound: undefined,
-      transport: "wss_yamux",
-      entryNginxSites: nginxConfigs,
-      existingTunnels,
-    });
-    const entryDomains = listEntryNginxHttpsDomains(
-      draft.entry_machine_id,
-      nginxConfigs,
-    );
-    const hasLoopback = isLoopbackTunnelBindAddr(draft.entry_bind_addr);
-
-    setName(draft.name);
-    setEntryMachineId(draft.entry_machine_id);
-    setTargetMachineId(draft.target_machine_id);
-    setTransport(draft.transport);
-    setInnerProtocol("vless");
-    setAutoCreateTargetInbound(true);
-    setAutoCreateEntryOutbound(true);
-    setEntryOutboundTag(
-      suggestTunnelOutboundTag(
-        targetCandidate?.name ?? "",
-        "vless",
-        outbounds,
-        draft.entry_machine_id,
-      ),
-    );
-    setOutboundTagDirty(false);
-    setEndpoint(draft.entry_listen_endpoint);
-    setWssPath(
-      draft.transport === "wss_yamux"
-        ? extractEndpointPath(draft.entry_listen_endpoint)
-        : "",
-    );
-    setEntryBindAddr(draft.entry_bind_addr ?? "");
-    setBehindNginx443(hasLoopback);
-    setSelectedNginxDomain(entryDomains[0] ?? "");
-    setLocalPort("0");
-    setTargetInboundId("");
-    setCertificateId("");
-    setProtocols(draft.protocols ?? "auto");
-    const defaultFp = draft.tls_fingerprint ?? "chrome";
-    setTlsFingerprint(defaultFp);
-    setPreservedFingerprint(defaultFp || "chrome");
-    setEnabled(true);
-    setAdvancedOpen(false);
+    if (!editing && !appliedInitialMachinesRef.current && machines.length > 0) {
+      appliedInitialMachinesRef.current = true;
+      hydrateCreateDefaults();
+    }
   }, [
     open,
     editing,
     machines,
+    inbounds,
     existingTunnels,
     outbounds,
     nginxConfigs,
+    certificates,
     defaultEntryMachineId,
     defaultTargetMachineId,
   ]);
@@ -415,6 +496,52 @@ export function NatTunnelOrchestrationForm({
     [certificates],
   );
 
+  const reusableQuicInfo = useMemo(() => {
+    if (transport !== "quic_mux" || !entryMachineId) {
+      return null;
+    }
+    for (const t of existingTunnels) {
+      if (
+        t.enabled === false ||
+        t.transport !== "quic_mux" ||
+        t.entry_machine_id !== entryMachineId ||
+        (editing && t.id === editing.id)
+      ) {
+        continue;
+      }
+      const port = extractTunnelPublicUDPPort(
+        "quic_mux",
+        t.entry_listen_endpoint,
+        t.entry_bind_addr,
+      );
+      if (port !== null) {
+        return { tunnel: t, port };
+      }
+    }
+    return null;
+  }, [transport, entryMachineId, existingTunnels, editing]);
+
+  const currentEndpointPort = useMemo(
+    () => extractEndpointPort(endpoint),
+    [endpoint],
+  );
+
+  const currentUdpPort = useMemo(
+    () =>
+      enabled && (transport === "quic_mux" || transport === "wireguard")
+        ? extractTunnelPublicUDPPort(transport, endpoint, entryBindAddr)
+        : null,
+    [enabled, transport, endpoint, entryBindAddr],
+  );
+
+  const portHoppingConflict = useMemo(
+    () =>
+      currentUdpPort !== null && entryMachineId
+        ? findTunnelPortHoppingConflict(currentUdpPort, entryMachineId, inbounds)
+        : null,
+    [currentUdpPort, entryMachineId, inbounds],
+  );
+
   const applyDefaultsForSelection = (params: {
     nextEntryId: string;
     nextTargetId: string;
@@ -456,8 +583,11 @@ export function NatTunnelOrchestrationForm({
       targetMachine: targetM,
       targetInbound: inb,
       transport: nextTransport,
-      entryNginxSites: shouldUseNginx ? nginxConfigs : undefined,
+      entryNginxSites: nginxConfigs,
       entrySiteDomain: shouldUseNginx ? nextSiteDomain : undefined,
+      behindNginx443: shouldUseNginx,
+      entryInbounds: inbounds,
+      certificates,
       existingTunnels,
     });
     const domainsForEntry = listEntryNginxHttpsDomains(nextEntryId, nginxConfigs);
@@ -477,8 +607,10 @@ export function NatTunnelOrchestrationForm({
     setProtocols(draft.protocols ?? "auto");
     setTlsFingerprint(nextTransport === "wss_yamux" ? "chrome" : "");
     setPreservedFingerprint("chrome");
-    if (nextTransport !== "quic_mux" && hasLoopback) {
+    if (nextTransport === "wireguard" || (nextTransport === "wss_yamux" && hasLoopback)) {
       setCertificateId("");
+    } else {
+      setCertificateId(draft.certificate_id ?? "");
     }
     if (!nextAutoTarget && inb && !nextInboundId) {
       setTargetInboundId(inb.id);
@@ -513,6 +645,9 @@ export function NatTunnelOrchestrationForm({
         transport: "wss_yamux",
         entryNginxSites: nginxConfigs,
         entrySiteDomain: domain,
+        behindNginx443: true,
+        entryInbounds: inbounds,
+        certificates,
         existingTunnels,
       });
       if (domain) {
@@ -530,11 +665,18 @@ export function NatTunnelOrchestrationForm({
         targetMachine: targetM,
         targetInbound: inb,
         transport: "wss_yamux",
+        entryNginxSites: nginxConfigs,
+        behindNginx443: false,
+        entryInbounds: inbounds,
+        certificates,
         existingTunnels,
       });
       if (!isEdit || isLoopbackTunnelBindAddr(entryBindAddr)) {
         setEndpoint(draft.entry_listen_endpoint);
         setWssPath(extractEndpointPath(draft.entry_listen_endpoint));
+      }
+      if (!isEdit || !certificateId) {
+        setCertificateId(draft.certificate_id ?? "");
       }
     }
   };
@@ -561,6 +703,9 @@ export function NatTunnelOrchestrationForm({
           transport: "wss_yamux",
           entryNginxSites: nginxConfigs,
           entrySiteDomain: domain,
+          behindNginx443: true,
+          entryInbounds: inbounds,
+          certificates,
           existingTunnels,
         });
         setEntryBindAddr(draft.entry_bind_addr || "127.0.0.1:28443");
@@ -582,7 +727,9 @@ export function NatTunnelOrchestrationForm({
       machines.find((m) => m.id === entryMachineId)?.public_ip ||
       "";
     if (host) {
-      setEndpoint(`wss://${host}${normalizedPath}`);
+      const formattedHost =
+        host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+      setEndpoint(`wss://${formattedHost}${normalizedPath}`);
     }
   };
 
@@ -593,13 +740,53 @@ export function NatTunnelOrchestrationForm({
       return;
     }
     const cert = certificates.find((c) => c.id === normalizedCertId);
-    const exactDomain = cert?.domains
-      .map((d) => d.trim())
+    if (!cert) {
+      return;
+    }
+    const patterns = cert.domains
+      .map((d) => d.trim().replace(/\.+$/, "").toLowerCase())
+      .filter(Boolean);
+    const currentHost = extractEndpointHost(endpoint);
+    const entryNginxAllDomains = nginxConfigs
+      .filter(
+        (cfg) =>
+          cfg.enabled !== false &&
+          (!entryMachineId || cfg.machine_id === entryMachineId) &&
+          (cfg.kind === "http_site" || cfg.kind === "stream_sni"),
+      )
+      .flatMap((cfg) => cfg.domains ?? [])
+      .map((d) => d.trim().replace(/\.+$/, "").toLowerCase())
+      .filter((d) => Boolean(d) && !d.includes("*"));
+    const entryPublicHost = (
+      machines.find((m) => m.id === entryMachineId)?.public_ip ?? ""
+    )
+      .trim()
+      .replace(/\.+$/, "")
+      .toLowerCase();
+    const candidates = Array.from(
+      new Set(
+        [
+          currentHost,
+          ...entryHttpsDomains,
+          ...entryNginxAllDomains,
+          entryPublicHost,
+        ].filter(Boolean),
+      ),
+    );
+    const matchedConcrete = candidates.find((host) =>
+      patterns.some((pat) => matchesCertDomain(host, pat)),
+    );
+    const fallbackExact = cert.domains
+      .map((d) => d.trim().replace(/\.+$/, ""))
       .find((d) => d && !d.startsWith("*."));
-    if (exactDomain) {
-      const portMatch = endpoint.trim().match(/:(\d+)$/);
-      const port = portMatch ? portMatch[1] : "29443";
-      setEndpoint(`quic://${exactDomain}:${port}`);
+    const nextHost = matchedConcrete || fallbackExact;
+    if (nextHost) {
+      const port = extractEndpointPort(endpoint) ?? 29443;
+      const formattedHost =
+        nextHost.includes(":") && !nextHost.startsWith("[")
+          ? `[${nextHost}]`
+          : nextHost;
+      setEndpoint(`quic://${formattedHost}:${port}`);
     }
   };
 
@@ -683,7 +870,9 @@ export function NatTunnelOrchestrationForm({
             : {}),
         };
 
-    const validationError = validateReverseTunnelDraft(submitPayload);
+    const validationError = validateReverseTunnelDraft(submitPayload, {
+      entryInbounds: inbounds,
+    });
     if (validationError) {
       toast.error(validationError);
       return;
@@ -993,7 +1182,7 @@ export function NatTunnelOrchestrationForm({
               </SelectContent>
             </Select>
             <FieldDescription>
-              选择非泛域名证书时会自动填充下方 QUIC 域名；泛域名证书请手动填写具体子域名，留空则自动自签。
+              已自动匹配入口域名的可用证书；选择泛域名证书时会保留匹配的具体子域名（遵循 RFC 6125，不会降级为裸根域名），留空则自动自签。
             </FieldDescription>
           </Field>
         ) : null}
@@ -1009,6 +1198,7 @@ export function NatTunnelOrchestrationForm({
           <Input
             id="tunnel-endpoint"
             value={endpoint}
+            aria-invalid={Boolean(portHoppingConflict) || undefined}
             onChange={(e) => {
               const nextEp = e.target.value;
               setEndpoint(nextEp);
@@ -1025,6 +1215,37 @@ export function NatTunnelOrchestrationForm({
                   : "wss://edge.example.com/el-tun-xxxx"
             }
           />
+          {portHoppingConflict ? (
+            <p className="text-xs text-destructive">
+              端口 :{currentUdpPort} 与入口节点 Hysteria2 入站「{portHoppingConflict.inboundTag}」的监听/跳跃范围（{portHoppingConflict.rangeText}）冲突，请更换端口。
+            </p>
+          ) : null}
+          {transport === "quic_mux" && reusableQuicInfo ? (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={currentEndpointPort === reusableQuicInfo.port}
+                onClick={() => {
+                  const fallbackHost =
+                    extractEndpointHost(reusableQuicInfo.tunnel.entry_listen_endpoint) ||
+                    entryHttpsDomains[0] ||
+                    machines.find((m) => m.id === entryMachineId)?.public_ip?.trim() ||
+                    "";
+                  setEndpoint(
+                    replaceQuicEndpointPort(
+                      endpoint,
+                      reusableQuicInfo.port,
+                      fallbackHost,
+                    ),
+                  );
+                }}
+              >
+                {`复用已有 QUIC 端口 :${reusableQuicInfo.port}（多节点共用 1 个公网 UDP 端口，免开新防火墙）`}
+              </Button>
+            </div>
+          ) : null}
         </Field>
 
         <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
@@ -1078,6 +1299,7 @@ export function NatTunnelOrchestrationForm({
                             targetMachine: machines.find((m) => m.id === targetMachineId),
                             targetInbound: firstInb,
                             transport,
+                            entryInbounds: inbounds,
                             existingTunnels,
                           });
                           setLocalPort(String(fallbackDraft.entry_local_port));

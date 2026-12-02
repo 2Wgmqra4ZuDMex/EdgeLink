@@ -1153,22 +1153,22 @@ func TestNATOrchestration_BindAddrPortCollisionAvoidance(t *testing.T) {
 			forbidden: map[int]bool{18443: true},
 		},
 		{
-			name:      "localhost-18444",
+			name:      "localhost-28444",
 			endpoint:  "wss://bind.example.com/wsb",
-			bindAddr:  "localhost:18444",
-			forbidden: map[int]bool{18443: true, 18444: true},
+			bindAddr:  "localhost:28444",
+			forbidden: map[int]bool{18443: true, 18444: true, 28444: true},
 		},
 		{
 			name:      "ipv6-loopback-28443",
 			endpoint:  "wss://bind.example.com/wsc",
 			bindAddr:  "[::1]:28443",
-			forbidden: map[int]bool{18443: true, 18444: true, 28443: true},
+			forbidden: map[int]bool{18443: true, 18444: true, 28443: true, 28444: true},
 		},
 		{
-			name:      "ipv6-wildcard-18446",
+			name:      "ipv6-wildcard-28446",
 			endpoint:  "wss://bind.example.com:28444/wsd",
-			bindAddr:  "[::]:18446",
-			forbidden: map[int]bool{18443: true, 18444: true, 18446: true, 28443: true},
+			bindAddr:  "[::]:28446",
+			forbidden: map[int]bool{18443: true, 18444: true, 28443: true, 28444: true, 28446: true},
 		},
 	}
 

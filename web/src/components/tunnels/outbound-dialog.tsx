@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { ChevronDownIcon, CodeIcon } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { AlertTriangleIcon, ChevronDownIcon, CodeIcon, LockIcon } from "lucide-react";
 import { toast } from "sonner";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -20,6 +21,7 @@ import {
 import {
   Field,
   FieldContent,
+  FieldDescription,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
@@ -41,6 +43,7 @@ import {
   applyOutboundTemplatePreset,
   buildOutboundTemplateSettings,
   createDefaultOutboundFormState,
+  isLoopbackTunnelOutbound,
   NON_DETOURABLE_OUTBOUND_TYPES,
   OUTBOUND_TYPE_ITEMS,
   parseOutboundSettingsToForm,
@@ -130,8 +133,12 @@ export function OutboundDialog({
     createDefaultOutboundFormState("direct"),
   );
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [loopbackInsecureUnlocked, setLoopbackInsecureUnlocked] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  const initSessionRef = useRef<string | null>(null);
+  const appliedInitialMachineRef = useRef(false);
 
   const availableMachineTags = useMemo(() => {
     const tags = new Set<string>(["direct"]);
@@ -145,39 +152,63 @@ export function OutboundDialog({
 
   useEffect(() => {
     if (!open) {
+      initSessionRef.current = null;
+      appliedInitialMachineRef.current = false;
       return;
     }
-    if (editing) {
-      setCreateMode("regular");
-      setMachineId(editing.machine_id);
-      setTag(editing.tag);
-      setDetourId(editing.detour_outbound_id ?? "");
-      setEnabled(editing.enabled);
-      setTemplateKind("");
-      const tagsForMachine = [
-        "direct",
-        ...outbounds
-          .filter((o) => o.machine_id === editing.machine_id && o.id !== editing.id)
-          .map((o) => o.tag),
-      ];
-      const parsedForm = parseOutboundSettingsToForm(
-        editing.type,
-        editing.settings_json,
-        tagsForMachine,
-      );
-      setForm(parsedForm);
-      setAdvancedOpen(parsedForm.has_extra_keys);
-    } else {
-      const resolvedMode =
-        defaultMode ?? (defaultTargetMachineId ? "nat_reverse" : "regular");
-      setCreateMode(resolvedMode);
-      setMachineId(defaultMachineId || machines[0]?.id || "");
-      setTag("");
-      setDetourId("");
-      setTemplateKind("");
-      setForm(createDefaultOutboundFormState("direct"));
-      setAdvancedOpen(false);
-      setEnabled(true);
+
+    const sessionKey = editing
+      ? `edit:${editing.id}`
+      : `create:${defaultMode ?? ""}:${defaultMachineId ?? ""}:${defaultTargetMachineId ?? ""}`;
+
+    if (initSessionRef.current !== sessionKey) {
+      initSessionRef.current = sessionKey;
+      if (editing) {
+        appliedInitialMachineRef.current = true;
+        setCreateMode("regular");
+        setMachineId(editing.machine_id);
+        setTag(editing.tag);
+        setDetourId(editing.detour_outbound_id ?? "");
+        setEnabled(editing.enabled);
+        setTemplateKind("");
+        const tagsForMachine = [
+          "direct",
+          ...outbounds
+            .filter((o) => o.machine_id === editing.machine_id && o.id !== editing.id)
+            .map((o) => o.tag),
+        ];
+        const parsedForm = parseOutboundSettingsToForm(
+          editing.type,
+          editing.settings_json,
+          tagsForMachine,
+        );
+        setForm(parsedForm);
+        setAdvancedOpen(parsedForm.has_extra_keys);
+        setLoopbackInsecureUnlocked(false);
+      } else {
+        const resolvedMode =
+          defaultMode ?? (defaultTargetMachineId ? "nat_reverse" : "regular");
+        const initMachineId = defaultMachineId || machines[0]?.id || "";
+        appliedInitialMachineRef.current = Boolean(initMachineId);
+        setCreateMode(resolvedMode);
+        setMachineId(initMachineId);
+        setTag("");
+        setDetourId("");
+        setTemplateKind("");
+        setForm(createDefaultOutboundFormState("direct"));
+        setAdvancedOpen(false);
+        setLoopbackInsecureUnlocked(false);
+        setEnabled(true);
+      }
+      return;
+    }
+
+    if (!editing && !appliedInitialMachineRef.current && machines.length > 0) {
+      const initMachineId = defaultMachineId || machines[0]?.id || "";
+      if (initMachineId) {
+        appliedInitialMachineRef.current = true;
+        setMachineId((prev) => prev || initMachineId);
+      }
     }
   }, [
     open,
@@ -225,6 +256,7 @@ export function OutboundDialog({
     const next = applyOutboundTemplatePreset(kind, form);
     setForm(next);
     setAdvancedOpen(false);
+    setLoopbackInsecureUnlocked(false);
     if (!isEdit && !tag.trim()) {
       const suggestedTags: Record<OutboundTemplateKind, string> = {
         direct: "direct-out",
@@ -251,6 +283,18 @@ export function OutboundDialog({
       return { ...prev, group_outbounds: next };
     });
   };
+
+  const loopbackTunnelInfo = useMemo(
+    () => isLoopbackTunnelOutbound(form, machineId, reverseTunnels),
+    [form, machineId, reverseTunnels],
+  );
+  const isLoopbackTlsActive =
+    !form.use_raw_settings &&
+    loopbackTunnelInfo.isLoopback &&
+    (form.type === "hysteria2" ||
+      ((form.type === "vless" || form.type === "trojan") && form.tls_enabled));
+  const isInsecureLocked =
+    isLoopbackTlsActive && form.insecure && !loopbackInsecureUnlocked;
 
   const handleRegularSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -466,6 +510,7 @@ export function OutboundDialog({
                       if (v) {
                         const nextType = v as OutboundType;
                         const defaults = createDefaultOutboundFormState(nextType);
+                        setLoopbackInsecureUnlocked(false);
                         setForm((prev) => ({
                           ...defaults,
                           use_raw_settings: prev.use_raw_settings,
@@ -843,6 +888,9 @@ export function OutboundDialog({
                           onChange={(e) => updateForm({ down_mbps: e.target.value })}
                         />
                       </Field>
+                      <p className="text-xs text-muted-foreground sm:col-span-2">
+                        留空则回退 BBR；服务端上行 (up_mbps) 对应客户端下载，服务端下行 (down_mbps) 对应客户端上传。
+                      </p>
                       <Field className="sm:col-span-2">
                         <FieldLabel htmlFor="out-hy2-obfs">
                           Salamander 混淆密码 (可选)
@@ -902,19 +950,76 @@ export function OutboundDialog({
                               placeholder="chrome"
                             />
                           </Field>
+                          {isLoopbackTlsActive && form.insecure ? (
+                            <Alert className="sm:col-span-2 border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200">
+                              <LockIcon />
+                              <AlertTitle>本地反向隧道回环 TLS 保护</AlertTitle>
+                              <AlertDescription className="text-xs text-amber-800 dark:text-amber-300">
+                                该出站通过本地反向隧道回环（127.0.0.1
+                                {loopbackTunnelInfo.matchedTunnel
+                                  ? ` · ${loopbackTunnelInfo.matchedTunnel.name}`
+                                  : ""}
+                                ）转发，外层隧道已完成加密与认证；内层回环自签证书必须保持「跳过证书校验」开启，默认已锁定防止日常改带宽时误关闭。
+                              </AlertDescription>
+                            </Alert>
+                          ) : null}
+                          {isLoopbackTlsActive && !form.insecure ? (
+                            <Alert variant="destructive" className="sm:col-span-2">
+                              <AlertTriangleIcon />
+                              <AlertTitle>
+                                警告：回环隧道出站已关闭「跳过证书校验」
+                              </AlertTitle>
+                              <AlertDescription className="flex flex-col gap-2 text-xs">
+                                <span>
+                                  内层回环入站使用本地自签证书，关闭校验会导致 TLS 握手 x509 报错并直接断网。
+                                </span>
+                                <div>
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant="destructive"
+                                    onClick={() => {
+                                      updateForm({ insecure: true });
+                                      setLoopbackInsecureUnlocked(false);
+                                    }}
+                                  >
+                                    一键恢复开启（修复 x509 断网）
+                                  </Button>
+                                </div>
+                              </AlertDescription>
+                            </Alert>
+                          ) : null}
                           <Field orientation="horizontal" className="sm:col-span-2">
                             <FieldContent>
                               <FieldLabel htmlFor="out-insecure">
                                 跳过证书校验 (insecure)
                               </FieldLabel>
+                              {isInsecureLocked ? (
+                                <FieldDescription>
+                                  已锁定保护，防止修改带宽等参数时误关闭导致 x509 断网。
+                                </FieldDescription>
+                              ) : null}
                             </FieldContent>
-                            <Switch
-                              id="out-insecure"
-                              checked={form.insecure}
-                              onCheckedChange={(c) =>
-                                updateForm({ insecure: Boolean(c) })
-                              }
-                            />
+                            <div className="flex items-center gap-2">
+                              {isInsecureLocked ? (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => setLoopbackInsecureUnlocked(true)}
+                                >
+                                  解锁修改
+                                </Button>
+                              ) : null}
+                              <Switch
+                                id="out-insecure"
+                                checked={form.insecure}
+                                disabled={isInsecureLocked}
+                                onCheckedChange={(c) =>
+                                  updateForm({ insecure: Boolean(c) })
+                                }
+                              />
+                            </div>
                           </Field>
                           {form.type === "vless" ? (
                             <>

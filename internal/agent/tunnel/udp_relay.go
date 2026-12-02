@@ -22,7 +22,7 @@ const (
 	MaxUDPPayloadSize     = 65507
 	defaultUDPIdleTimeout = 60 * time.Second
 	maxUDPSessions        = 1024
-	udpSessionSendQueue   = 128
+	udpSessionSendQueue   = 1024
 )
 
 func writeFull(w io.Writer, data []byte) error {

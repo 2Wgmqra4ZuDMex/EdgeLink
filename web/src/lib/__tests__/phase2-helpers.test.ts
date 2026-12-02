@@ -9,11 +9,15 @@ import {
   createDefaultWizardDraft,
   filterOutboundsByMachine,
   findReverseTunnelForOutbound,
+  findTunnelPortHoppingConflict,
   formatTLSModeLabel,
   listEntryNginxHttpsDomains,
+  listMachineHysteria2UDPRanges,
   listNATBoundOutbounds,
   normalizeReverseTunnelSubmitBindAddr,
   parseDNSSettings,
+  parsePortHoppingRanges,
+  pickMatchingCertificateForTunnelEntry,
   resolveInboundDefaultsForMachine,
   resolveInboundRouteSummary,
   resolveMachineCreateDefaults,
@@ -1434,5 +1438,265 @@ test("filterOutboundsByMachine matches owned outbounds and NAT reverse-tunnel ou
   assert.deepEqual(
     filterOutboundsByMachine(outbounds, tunnels, "m-nat-unbound"),
     [],
+  );
+});
+
+test("parsePortHoppingRanges and buildReverseTunnelDefaults avoid HY2 port_hopping ranges for QUIC and WireGuard", () => {
+  assert.deepEqual(parsePortHoppingRanges("20000-40000, 40001:41000; 8443"), [
+    { start: 20000, end: 40000 },
+    { start: 40001, end: 41000 },
+    { start: 8443, end: 8443 },
+  ]);
+  assert.deepEqual(parsePortHoppingRanges("1-65535；8080，9090"), [
+    { start: 1, end: 65535 },
+    { start: 8080, end: 8080 },
+    { start: 9090, end: 9090 },
+  ]);
+  assert.deepEqual(parsePortHoppingRanges("50000-40000, 0-100, 70000, abc"), []);
+
+  const entryInbounds = [
+    {
+      machine_id: "m-entry",
+      tag: "hy2-main",
+      protocol: "hysteria2",
+      listen_port: 8443,
+      settings_json: JSON.stringify({ port_hopping: "20000-40000,40001-41000" }),
+      enabled: true,
+    },
+    {
+      machine_id: "m-entry",
+      tag: "hy2-disabled",
+      protocol: "hysteria2",
+      listen_port: 51820,
+      settings_json: JSON.stringify({ port_hopping: "51820-51825" }),
+      enabled: false,
+    },
+    {
+      machine_id: "m-entry",
+      tag: "vless-in",
+      protocol: "vless",
+      listen_port: 18443,
+      settings_json: "{}",
+      enabled: true,
+    },
+  ];
+
+  const ranges = listMachineHysteria2UDPRanges("m-entry", entryInbounds);
+  assert.equal(ranges.length, 3);
+  assert.equal(findTunnelPortHoppingConflict(29443, "m-entry", entryInbounds)?.inboundTag, "hy2-main");
+  assert.equal(findTunnelPortHoppingConflict(51820, "m-entry", entryInbounds), null);
+
+  const quicDefaults = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-1", listen_port: 10443, tag: "vless-local" },
+    transport: "quic_mux",
+    entryInbounds,
+  });
+  assert.equal(quicDefaults.entry_listen_endpoint, "quic://45.58.52.188:41001");
+  assert.equal(quicDefaults.entry_local_port, 18444);
+  assert.equal(validateReverseTunnelDraft(quicDefaults, { entryInbounds }), null);
+
+  const conflictErr = validateReverseTunnelDraft(
+    {
+      ...quicDefaults,
+      entry_listen_endpoint: "quic://45.58.52.188:29443",
+    },
+    { entryInbounds },
+  );
+  assert.ok(conflictErr?.includes("hy2-main"));
+  assert.ok(conflictErr?.includes("29443"));
+
+  // WireGuard also avoids HY2 port_hopping ranges and rejects collisions
+  const wgInbounds = [
+    {
+      machine_id: "m-entry",
+      tag: "hy2-wg-block",
+      protocol: "hysteria2",
+      listen_port: 8443,
+      settings_json: JSON.stringify({ mport: "51820-51830" }),
+      enabled: true,
+    },
+  ];
+  const wgDefaults = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-1", listen_port: 10443, tag: "vless-local" },
+    transport: "wireguard",
+    entryInbounds: wgInbounds,
+  });
+  assert.equal(wgDefaults.entry_listen_endpoint, "45.58.52.188:51831");
+  assert.equal(validateReverseTunnelDraft(wgDefaults, { entryInbounds: wgInbounds }), null);
+  assert.ok(
+    validateReverseTunnelDraft(
+      { ...wgDefaults, entry_listen_endpoint: "45.58.52.188:51825" },
+      { entryInbounds: wgInbounds },
+    )?.includes("hy2-wg-block"),
+  );
+});
+
+test("pickMatchingCertificateForTunnelEntry matches exact first, then RFC 6125 single-level wildcard preserving concrete subdomain", () => {
+  const wildcardCert = makeTestCert("cert-wild", ["*.mozheyu.top"]);
+  const exactCert = makeTestCert("cert-exact", ["dls.mozheyu.top"]);
+  const expiredCert: CertificateView = {
+    ...makeTestCert("cert-expired", ["dls.mozheyu.top"]),
+    status: "expired",
+    days_remaining: 0,
+    not_after: "2026-01-01T00:00:00Z",
+  };
+  const nginxSites: Pick<
+    NginxConfig,
+    "id" | "machine_id" | "kind" | "domains" | "listen_ports" | "enabled"
+  >[] = [
+    {
+      id: "ngx-1",
+      machine_id: "m-entry",
+      kind: "http_site",
+      domains: ["dls.mozheyu.top"],
+      listen_ports: [443],
+      enabled: true,
+    },
+  ];
+
+  // 1. Exact cert beats wildcard cert even when wildcard appears first
+  assert.deepEqual(
+    pickMatchingCertificateForTunnelEntry({
+      entryMachine: { id: "m-entry", public_ip: "45.58.52.188" },
+      entryNginxSites: nginxSites,
+      certificates: [expiredCert, wildcardCert, exactCert],
+    }),
+    { certificateId: "cert-exact", matchedDomain: "dls.mozheyu.top" },
+  );
+
+  // 2. Wildcard cert auto-binds for concrete subdomain without stripping *.mozheyu.top to apex
+  const quicWithWildcard = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    transport: "quic_mux",
+    entryNginxSites: nginxSites,
+    certificates: [wildcardCert],
+  });
+  assert.equal(quicWithWildcard.certificate_id, "cert-wild");
+  assert.equal(quicWithWildcard.entry_listen_endpoint, "quic://dls.mozheyu.top:29443");
+
+  // 3. Wildcard *.mozheyu.top rejects bare apex mozheyu.top and multi-level a.b.mozheyu.top
+  assert.equal(
+    pickMatchingCertificateForTunnelEntry({
+      entryMachine: { id: "m-entry", public_ip: "45.58.52.188" },
+      certificates: [wildcardCert],
+      endpointHost: "mozheyu.top",
+    }),
+    null,
+  );
+  assert.equal(
+    pickMatchingCertificateForTunnelEntry({
+      entryMachine: { id: "m-entry", public_ip: "45.58.52.188" },
+      certificates: [wildcardCert],
+      endpointHost: "a.b.mozheyu.top",
+    }),
+    null,
+  );
+
+  // 4. Bare IP without Nginx domain returns null (falls back to self-signed)
+  assert.equal(
+    pickMatchingCertificateForTunnelEntry({
+      entryMachine: { id: "m-entry", public_ip: "45.58.52.188" },
+      certificates: [wildcardCert, exactCert],
+    }),
+    null,
+  );
+
+  // 5. Rejects certs with days_remaining <= 0 even without not_after, and past not_after even without days_remaining
+  const zeroDaysNoNotAfter: CertificateView = {
+    ...makeTestCert("cert-zero-days", ["dls.mozheyu.top"]),
+    status: "valid",
+    days_remaining: 0,
+    not_after: undefined,
+  };
+  const pastNotAfterNoDays: CertificateView = {
+    ...makeTestCert("cert-past-date", ["dls.mozheyu.top"]),
+    status: "valid",
+    days_remaining: undefined as unknown as number,
+    not_after: "2020-01-01T00:00:00Z",
+  };
+  assert.equal(
+    pickMatchingCertificateForTunnelEntry({
+      entryMachine: { id: "m-entry", public_ip: "45.58.52.188" },
+      certificates: [zeroDaysNoNotAfter, pastNotAfterNoDays],
+      endpointHost: "dls.mozheyu.top",
+    }),
+    null,
+  );
+});
+
+test("suggestFreeInboundPort skips 443 when Nginx stream_sni or :443 http_site is active and avoids Entry tunnel ports", () => {
+  // Backwards-compatible 3-arg call still returns 443
+  assert.equal(suggestFreeInboundPort("m-entry", "vless", []), 443);
+
+  // edge_443_mode === "nginx_stream_sni" skips 443
+  assert.equal(
+    suggestFreeInboundPort("m-entry", "vless", [], {
+      machine: { edge_443_mode: "nginx_stream_sni" },
+    }),
+    8443,
+  );
+
+  // Enabled :443 http_site skips 443 even if edge_443_mode is singbox_direct; avoids Entry tunnel ports
+  assert.equal(
+    suggestFreeInboundPort("m-entry", "trojan", [], {
+      machine: { edge_443_mode: "singbox_direct" },
+      nginxConfigs: [
+        {
+          machine_id: "m-entry",
+          kind: "http_site",
+          listen_ports: [80, 443],
+          enabled: true,
+        },
+      ],
+      reverseTunnels: [
+        {
+          entry_machine_id: "m-entry",
+          transport: "wss_yamux",
+          entry_listen_endpoint: "wss://45.58.52.188:8443/tunnel",
+          entry_local_port: 8444,
+          enabled: true,
+        },
+      ],
+    }),
+    8445,
+  );
+
+  // Disabled Nginx :443 site does not block 443
+  assert.equal(
+    suggestFreeInboundPort("m-entry", "vless", [], {
+      machine: { edge_443_mode: "singbox_direct" },
+      nginxConfigs: [
+        {
+          machine_id: "m-entry",
+          kind: "http_site",
+          listen_ports: [443],
+          enabled: false,
+        },
+      ],
+    }),
+    443,
+  );
+
+  // Standalone wss_yamux without explicit :443 in endpoint or entry_bind_addr implicitly occupies :443
+  assert.equal(
+    suggestFreeInboundPort("m-entry", "vless", [], {
+      machine: { edge_443_mode: "singbox_direct" },
+      reverseTunnels: [
+        {
+          entry_machine_id: "m-entry",
+          transport: "wss_yamux",
+          entry_listen_endpoint: "wss://edge.example.com/tunnel",
+          entry_bind_addr: "",
+          entry_local_port: 18443,
+          enabled: true,
+        },
+      ],
+    }),
+    8443,
   );
 });

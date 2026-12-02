@@ -3,13 +3,19 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -443,4 +449,1498 @@ func TestQUICMuxReconcileStopAndRestart(t *testing.T) {
 	_ = binary.BigEndian
 	_ = bytes.Equal
 	_ = io.EOF
+}
+
+func TestUDPFragReassembler_BoundsExpiryAndMalformed(t *testing.T) {
+	// 1. Out-of-order + duplicate fragment round-trip across 1400, 4096, and 12000 byte payloads.
+	var nowMu sync.Mutex
+	curTime := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		curTime = curTime.Add(d)
+		nowMu.Unlock()
+	}
+
+	r := newUDPFragReassembler(defaultUDPFragTTL, maxPendingFragPackets, maxPendingFragBytes, nowFn)
+	for idx, size := range []int{1400, 4096, 12000} {
+		payload := make([]byte, size)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatalf("rand.Read: %v", err)
+		}
+		sid := uint32(10 + idx)
+		pktID := uint32(100 + idx)
+		frags, ok := splitUDPFragments(sid, pktID, payload, 1200)
+		if !ok || len(frags) < 2 {
+			t.Fatalf("splitUDPFragments(size=%d) failed: ok=%v len=%d", size, ok, len(frags))
+		}
+		// Deliver in reverse order and duplicate index 0.
+		for i := len(frags) - 1; i >= 1; i-- {
+			if _, _, done := r.Add(frags[i]); done {
+				t.Fatalf("size=%d: completed prematurely at frag %d", size, i)
+			}
+		}
+		if _, _, done := r.Add(frags[len(frags)-1]); done {
+			t.Fatalf("size=%d: duplicate frag should not complete", size)
+		}
+		gotSID, gotPkt, done := r.Add(frags[0])
+		if !done || gotSID != sid || !bytes.Equal(gotPkt, payload) {
+			t.Fatalf("size=%d: reassembly mismatch (done=%v gotSID=%d len=%d)", size, done, gotSID, len(gotPkt))
+		}
+	}
+	if pkts, b := r.stats(); pkts != 0 || b != 0 {
+		t.Fatalf("expected clean reassembler after round-trip, got pkts=%d bytes=%d", pkts, b)
+	}
+
+	// 2. splitUDPFragments boundary rejections.
+	if _, ok := splitUDPFragments(1, 1, nil, 1200); ok {
+		t.Fatal("expected empty payload rejected")
+	}
+	if _, ok := splitUDPFragments(1, 1, make([]byte, MaxUDPPayloadSize+1), 1200); ok {
+		t.Fatal("expected >MaxUDPPayloadSize rejected")
+	}
+	if _, ok := splitUDPFragments(1, 1, make([]byte, 512), udpFragHeaderLen+minUDPFragChunk-1); ok {
+		t.Fatal("expected maxDgram below minUDPFragChunk rejected")
+	}
+	if _, ok := splitUDPFragments(1, 1, make([]byte, 500), 1200); ok {
+		t.Fatal("expected single-datagram payload (<2 fragments) rejected")
+	}
+	if _, ok := splitUDPFragments(1, 1, make([]byte, 65000), udpFragHeaderLen+minUDPFragChunk); ok {
+		t.Fatal("expected >64 fragments rejected")
+	}
+
+	// 3. Malformed frames: < 11 bytes, == 11 bytes, wrong proto, fragCount < 2, fragCount > 64, fragIdx >= fragCount.
+	malformed := [][]byte{
+		{StreamProtoUDPFrag, 0, 0, 0, 1},
+		make([]byte, udpFragHeaderLen),
+		{StreamProtoUDP, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 'a'},
+		{StreamProtoUDPFrag, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 'a'},
+		{StreamProtoUDPFrag, 0, 0, 0, 1, 0, 0, 0, 1, 0, maxUDPFragCount + 1, 'a'},
+		{StreamProtoUDPFrag, 0, 0, 0, 1, 0, 0, 0, 1, 2, 2, 'a'},
+	}
+	for i, m := range malformed {
+		if _, _, done := r.Add(m); done {
+			t.Fatalf("malformed frame %d should not complete", i)
+		}
+	}
+
+	// Conflicting fragCount for the same (sid, pktID) must drop the pending entry cleanly.
+	f1 := make([]byte, udpFragHeaderLen+10)
+	f1[0] = StreamProtoUDPFrag
+	binary.BigEndian.PutUint32(f1[1:5], 77)
+	binary.BigEndian.PutUint32(f1[5:9], 88)
+	f1[9] = 0
+	f1[10] = 2
+	r.Add(f1)
+	fConflict := append([]byte(nil), f1...)
+	fConflict[9] = 1
+	fConflict[10] = 3
+	if _, _, done := r.Add(fConflict); done {
+		t.Fatal("conflicting fragCount must not complete")
+	}
+	if pkts, b := r.stats(); pkts != 0 || b != 0 {
+		t.Fatalf("expected conflicting entry cleared, got pkts=%d bytes=%d", pkts, b)
+	}
+
+	// Assembled size > MaxUDPPayloadSize must be rejected.
+	bigChunk := make([]byte, udpFragHeaderLen+33000)
+	bigChunk[0] = StreamProtoUDPFrag
+	binary.BigEndian.PutUint32(bigChunk[1:5], 91)
+	binary.BigEndian.PutUint32(bigChunk[5:9], 92)
+	bigChunk[9] = 0
+	bigChunk[10] = 2
+	r.Add(bigChunk)
+	bigChunk2 := append([]byte(nil), bigChunk...)
+	bigChunk2[9] = 1
+	if _, _, done := r.Add(bigChunk2); done {
+		t.Fatal("assembled size > MaxUDPPayloadSize must be rejected")
+	}
+	if pkts, _ := r.stats(); pkts != 0 {
+		t.Fatalf("expected oversized pending packet evicted, got pkts=%d", pkts)
+	}
+
+	// 4. TTL expiry via fake clock.
+	incomplete := make([]byte, udpFragHeaderLen+300)
+	incomplete[0] = StreamProtoUDPFrag
+	binary.BigEndian.PutUint32(incomplete[1:5], 501)
+	binary.BigEndian.PutUint32(incomplete[5:9], 502)
+	incomplete[9] = 0
+	incomplete[10] = 2
+	r.Add(incomplete)
+	advance(499 * time.Millisecond)
+	r.SweepExpired()
+	if pkts, _ := r.stats(); pkts != 1 {
+		t.Fatalf("expected 1 pending packet at 499ms, got %d", pkts)
+	}
+	advance(1 * time.Millisecond)
+	r.SweepExpired()
+	if pkts, b := r.stats(); pkts != 0 || b != 0 {
+		t.Fatalf("expected 0 pending packets/bytes after 500ms TTL, got pkts=%d bytes=%d", pkts, b)
+	}
+
+	// Subsequent pktID must complete normally after TTL eviction.
+	nextPayload := bytes.Repeat([]byte{0x5a}, 2048)
+	frags, ok := splitUDPFragments(501, 503, nextPayload, 1200)
+	if !ok {
+		t.Fatal("splitUDPFragments nextPayload failed")
+	}
+	for _, f := range frags[:len(frags)-1] {
+		r.Add(f)
+	}
+	_, got, done := r.Add(frags[len(frags)-1])
+	if !done || !bytes.Equal(got, nextPayload) {
+		t.Fatal("expected subsequent pktID to reassemble after TTL sweep")
+	}
+
+	// 5. Bounded maxPending and maxBytes eviction.
+	bounded := newUDPFragReassembler(defaultUDPFragTTL, 3, 1500, nowFn)
+	for i := uint32(1); i <= 6; i++ {
+		frame := make([]byte, udpFragHeaderLen+400)
+		frame[0] = StreamProtoUDPFrag
+		binary.BigEndian.PutUint32(frame[1:5], 1)
+		binary.BigEndian.PutUint32(frame[5:9], i)
+		frame[9] = 0
+		frame[10] = 2
+		bounded.Add(frame)
+	}
+	pkts, totalBytes := bounded.stats()
+	if pkts > 3 || totalBytes > 1500 {
+		t.Fatalf("expected bounded stats (<=3 pkts, <=1500 bytes), got pkts=%d bytes=%d", pkts, totalBytes)
+	}
+}
+
+func TestQUICMux_OversizedUDPUsesUnorderedFragmentsWithoutFallback(t *testing.T) {
+	udpEchoAddr, _ := startUDPEchoServer(t)
+	entryQUICPort := freeLoopbackUDPPort(t)
+	entryLocalPort := freeLoopbackUDPPort(t)
+	endpoint := fmt.Sprintf("quic://127.0.0.1:%d", entryQUICPort)
+	const secret = "quic-frag-no-fallback-secret"
+
+	entryMgr := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize:   2,
+		DisableUDPFrag: false,
+		PingInterval:   50 * time.Millisecond,
+		ReconnectMin:   50 * time.Millisecond,
+		ReconnectMax:   200 * time.Millisecond,
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	targetMgr := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize:   2,
+		DisableUDPFrag: false,
+		PingInterval:   50 * time.Millisecond,
+		ReconnectMin:   50 * time.Millisecond,
+		ReconnectMax:   200 * time.Millisecond,
+	})
+	defer func() { _ = targetMgr.Close() }()
+
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:        "quic-frag-1",
+			Role:      "server",
+			Transport: "quic_mux",
+			Endpoint:  endpoint,
+			LocalPort: entryLocalPort,
+			Secret:    secret,
+			Protocols: []string{"udp"},
+		},
+	}); err != nil {
+		t.Fatalf("entry Reconcile: %v", err)
+	}
+	if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:         "quic-frag-1",
+			Role:       "client",
+			Transport:  "quic_mux",
+			Endpoint:   endpoint,
+			TargetAddr: udpEchoAddr,
+			Secret:     secret,
+			Protocols:  []string{"udp"},
+		},
+	}); err != nil {
+		t.Fatalf("target Reconcile: %v", err)
+	}
+
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		entryMgr.stateMu.RLock()
+		emt := entryMgr.tunnels["quic-frag-1"]
+		entryMgr.stateMu.RUnlock()
+		targetMgr.stateMu.RLock()
+		tmt := targetMgr.tunnels["quic-frag-1"]
+		targetMgr.stateMu.RUnlock()
+		if emt == nil || tmt == nil {
+			return false
+		}
+		_, _, eConns := emt.poolSnapshot()
+		hub := tmt.getActiveTargetHub()
+		return len(eConns) == 2 && hub != nil && len(hub.getPoolSnapshot()) == 2
+	}, "entry and target 2-conn udp_frag_v1 pool connected")
+
+	// Use a persistent UDP socket so Entry and Target sessions remain inspectable.
+	cli, err := net.DialTimeout("udp", fmt.Sprintf("127.0.0.1:%d", entryLocalPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("DialTimeout udp: %v", err)
+	}
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(5 * time.Second))
+
+	for _, size := range []int{1350, 2048, 8192, 64} {
+		payload := make([]byte, size)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatalf("rand.Read(%d): %v", size, err)
+		}
+		if _, err := cli.Write(payload); err != nil {
+			t.Fatalf("Write(%d): %v", size, err)
+		}
+		buf := make([]byte, size+1024)
+		n, err := cli.Read(buf)
+		if err != nil {
+			t.Fatalf("Read(%d): %v", size, err)
+		}
+		if !bytes.Equal(buf[:n], payload) {
+			t.Fatalf("UDP echo mismatch for size=%d (got %d)", size, n)
+		}
+	}
+
+	entryMgr.stateMu.RLock()
+	emt := entryMgr.tunnels["quic-frag-1"]
+	entryMgr.stateMu.RUnlock()
+	if emt == nil || emt.udpEntry == nil {
+		t.Fatal("expected entry udpEntry relay")
+	}
+	if opens := emt.udpEntry.fallbackOpens.Load(); opens != 0 {
+		t.Fatalf("expected 0 fallback stream opens on entry, got %d", opens)
+	}
+	emt.udpEntry.mu.Lock()
+	if len(emt.udpEntry.byAddr) != 1 {
+		emt.udpEntry.mu.Unlock()
+		t.Fatalf("expected 1 active entry udp session, got %d", len(emt.udpEntry.byAddr))
+	}
+	for _, s := range emt.udpEntry.byAddr {
+		s.streamMu.Lock()
+		fs := s.fallbackStream
+		s.streamMu.Unlock()
+		if fs != nil {
+			emt.udpEntry.mu.Unlock()
+			t.Fatal("expected entry udp session fallbackStream == nil when udp_frag_v1 is active")
+		}
+	}
+	emt.udpEntry.mu.Unlock()
+
+	targetMgr.stateMu.RLock()
+	tmt := targetMgr.tunnels["quic-frag-1"]
+	targetMgr.stateMu.RUnlock()
+	hub := tmt.getActiveTargetHub()
+	if hub == nil {
+		t.Fatal("expected target active hub")
+	}
+	if opens := hub.fallbackOpens.Load(); opens != 0 {
+		t.Fatalf("expected 0 fallback stream opens on target, got %d", opens)
+	}
+	hub.mu.Lock()
+	if len(hub.sessions) != 1 {
+		hub.mu.Unlock()
+		t.Fatalf("expected 1 active target udp session, got %d", len(hub.sessions))
+	}
+	for _, s := range hub.sessions {
+		s.streamMu.Lock()
+		fs := s.fallbackStream
+		s.streamMu.Unlock()
+		if fs != nil {
+			hub.mu.Unlock()
+			t.Fatal("expected target udp session fallbackStream == nil when udp_frag_v1 is active")
+		}
+	}
+	hub.mu.Unlock()
+}
+
+func TestQUICMux_LegacyPeerFallbackWithoutCaps(t *testing.T) {
+	runSubtest := func(t *testing.T, legacyEntry bool) {
+		udpEchoAddr, _ := startUDPEchoServer(t)
+		entryQUICPort := freeLoopbackUDPPort(t)
+		entryLocalPort := freeLoopbackUDPPort(t)
+		endpoint := fmt.Sprintf("quic://127.0.0.1:%d", entryQUICPort)
+		const secret = "quic-legacy-fallback-secret"
+
+		entryCfg := QUICConfig{
+			ConnPoolSize: 4,
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		}
+		targetCfg := QUICConfig{
+			ConnPoolSize: 4,
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		}
+		if legacyEntry {
+			entryCfg.ConnPoolSize = 1
+			entryCfg.DisableUDPFrag = true
+		} else {
+			targetCfg.ConnPoolSize = 1
+			targetCfg.DisableUDPFrag = true
+		}
+
+		entryMgr := NewQUICMuxManager(entryCfg)
+		defer func() { _ = entryMgr.Close() }()
+		targetMgr := NewQUICMuxManager(targetCfg)
+		defer func() { _ = targetMgr.Close() }()
+
+		if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:        "quic-legacy",
+				Role:      "server",
+				Transport: "quic_mux",
+				Endpoint:  endpoint,
+				LocalPort: entryLocalPort,
+				Secret:    secret,
+				Protocols: []string{"udp"},
+			},
+		}); err != nil {
+			t.Fatalf("entry Reconcile: %v", err)
+		}
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:         "quic-legacy",
+				Role:       "client",
+				Transport:  "quic_mux",
+				Endpoint:   endpoint,
+				TargetAddr: udpEchoAddr,
+				Secret:     secret,
+				Protocols:  []string{"udp"},
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile: %v", err)
+		}
+
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			eTel := entryMgr.Telemetry()
+			tTel := targetMgr.Telemetry()
+			return len(eTel) == 1 && eTel[0].Status == "connected" && len(tTel) == 1 && tTel[0].Status == "connected"
+		}, "legacy fallback tunnel connected")
+
+		entryMgr.stateMu.RLock()
+		emt := entryMgr.tunnels["quic-legacy"]
+		entryMgr.stateMu.RUnlock()
+		targetMgr.stateMu.RLock()
+		tmt := targetMgr.tunnels["quic-legacy"]
+		targetMgr.stateMu.RUnlock()
+
+		poolID, _, conns := emt.poolSnapshot()
+		if len(conns) != 1 {
+			t.Fatalf("expected single-connection legacy mode, got %d conns", len(conns))
+		}
+		if !legacyEntry && poolID != "" {
+			t.Fatalf("expected empty poolID from legacy target omitting caps, got %q", poolID)
+		}
+		hub := tmt.getActiveTargetHub()
+		if hub == nil || len(hub.getPoolSnapshot()) != 1 {
+			t.Fatalf("expected single-conn target hub in legacy mode")
+		}
+
+		payload := make([]byte, 4096)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatalf("rand.Read: %v", err)
+		}
+		assertUDPEcho(t, fmt.Sprintf("127.0.0.1:%d", entryLocalPort), payload)
+
+		if emt.udpEntry.fallbackOpens.Load() == 0 {
+			t.Fatal("expected oversized UDP to use fallbackStream when peer lacks udp_frag_v1")
+		}
+	}
+
+	t.Run("legacy_target_to_upgraded_entry", func(t *testing.T) {
+		runSubtest(t, false)
+	})
+	t.Run("upgraded_target_to_legacy_entry", func(t *testing.T) {
+		runSubtest(t, true)
+	})
+}
+
+func TestQUICMux_ConnPoolLifecycleAndFailover(t *testing.T) {
+	tcpEchoAddr, _ := startTCPEchoServer(t)
+	udpEchoAddr, _ := startUDPEchoServer(t)
+	entryQUICPort := freeLoopbackUDPPort(t)
+	entryLocalPort := freeLoopbackTCPUDPPort(t)
+	endpoint := fmt.Sprintf("quic://127.0.0.1:%d", entryQUICPort)
+	const secret = "quic-conn-pool-lifecycle-secret"
+
+	entryMgr := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize: 4,
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	targetMgr := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize: 4,
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+		DialTarget: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network == "udp" {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, udpEchoAddr)
+			}
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, tcpEchoAddr)
+		},
+	})
+	defer func() { _ = targetMgr.Close() }()
+
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:        "quic-pool",
+			Role:      "server",
+			Transport: "quic_mux",
+			Endpoint:  endpoint,
+			LocalPort: entryLocalPort,
+			Secret:    secret,
+			Protocols: []string{"tcp", "udp"},
+		},
+	}); err != nil {
+		t.Fatalf("entry Reconcile: %v", err)
+	}
+	if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:         "quic-pool",
+			Role:       "client",
+			Transport:  "quic_mux",
+			Endpoint:   endpoint,
+			TargetAddr: tcpEchoAddr,
+			Secret:     secret,
+			Protocols:  []string{"tcp", "udp"},
+		},
+	}); err != nil {
+		t.Fatalf("target Reconcile: %v", err)
+	}
+
+	entryMgr.stateMu.RLock()
+	emt := entryMgr.tunnels["quic-pool"]
+	entryMgr.stateMu.RUnlock()
+	targetMgr.stateMu.RLock()
+	tmt := targetMgr.tunnels["quic-pool"]
+	targetMgr.stateMu.RUnlock()
+
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		pid, _, conns := emt.poolSnapshot()
+		hub := tmt.getActiveTargetHub()
+		return pid != "" && len(conns) == 4 && hub != nil && len(hub.getPoolSnapshot()) == 4
+	}, "4-conn pool established")
+
+	origPoolID, origEpoch, origConns := emt.poolSnapshot()
+	origPrimary := origConns[0]
+	workerToDrop := origConns[2]
+
+	localAddr := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
+	runTrafficBatch := func(tag string) {
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(2)
+			go func(idx int) {
+				defer wg.Done()
+				assertTCPEcho(t, localAddr, []byte(fmt.Sprintf("%s-tcp-%d", tag, idx)))
+			}(i)
+			go func(idx int) {
+				defer wg.Done()
+				payload := bytes.Repeat([]byte{byte('A' + idx)}, 2048)
+				assertUDPEcho(t, localAddr, payload)
+			}(i)
+		}
+		wg.Wait()
+	}
+	runTrafficBatch("initial")
+
+	// Drop secondary worker conn[2]: only that worker reconnects under the SAME PoolID & primary.
+	_ = workerToDrop.CloseWithError(0x101, "drop secondary worker")
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		pid, epoch, conns := emt.poolSnapshot()
+		if pid != origPoolID || epoch != origEpoch || len(conns) != 4 {
+			return false
+		}
+		if conns[0] != origPrimary {
+			return false
+		}
+		for _, c := range conns {
+			if c == workerToDrop {
+				return false
+			}
+		}
+		return true
+	}, "secondary worker reconnected under same PoolID")
+
+	if st := emt.telemetry().Status; st != "connected" {
+		t.Fatalf("expected tunnel status connected after secondary drop, got %q", st)
+	}
+	runTrafficBatch("after-worker-drop")
+
+	// Drop primary conn[0]: epoch rotates to a brand-new PoolID with 4 fresh conns.
+	_ = origPrimary.CloseWithError(0x102, "drop primary conn")
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		pid, epoch, conns := emt.poolSnapshot()
+		if pid == "" || pid == origPoolID || epoch <= origEpoch || len(conns) != 4 {
+			return false
+		}
+		return conns[0] != origPrimary
+	}, "primary drop rotated to new PoolID epoch with 4 fresh conns")
+
+	runTrafficBatch("after-primary-rotate")
+}
+
+func TestQUICMux_SharedPortMultiTunnelAndCleanup(t *testing.T) {
+	startTaggedTCP := func(prefix string) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tagged tcp %s: %v", prefix, err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					buf, rErr := io.ReadAll(conn)
+					if rErr != nil {
+						return
+					}
+					_, _ = conn.Write(append([]byte(prefix), buf...))
+				}(c)
+			}
+		}()
+		return ln.Addr().String()
+	}
+
+	startTaggedUDP := func(prefix string) string {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tagged udp %s: %v", prefix, err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		go func() {
+			buf := make([]byte, 65535)
+			for {
+				n, addr, rErr := pc.ReadFrom(buf)
+				if rErr != nil {
+					return
+				}
+				out := make([]byte, len(prefix)+n)
+				copy(out, prefix)
+				copy(out[len(prefix):], buf[:n])
+				_, _ = pc.WriteTo(out, addr)
+			}
+		}()
+		return pc.LocalAddr().String()
+	}
+
+	writeCertFiles := func(dir, name string, dnsNames []string) (certPath, keyPath string, pool *x509.CertPool) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("GenerateKey: %v", err)
+		}
+		serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+		if err != nil {
+			t.Fatalf("rand.Int: %v", err)
+		}
+		now := time.Now().UTC()
+		tmpl := x509.Certificate{
+			SerialNumber:          serial,
+			Subject:               pkix.Name{CommonName: dnsNames[0]},
+			NotBefore:             now.Add(-1 * time.Hour),
+			NotAfter:              now.Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+			DNSNames:              dnsNames,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatalf("CreateCertificate: %v", err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyDER, err := x509.MarshalECPrivateKey(priv)
+		if err != nil {
+			t.Fatalf("MarshalECPrivateKey: %v", err)
+		}
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+		certPath = filepath.Join(dir, name+".crt")
+		keyPath = filepath.Join(dir, name+".key")
+		if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+			t.Fatalf("WriteFile cert: %v", err)
+		}
+		if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+			t.Fatalf("WriteFile key: %v", err)
+		}
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(certPEM) {
+			t.Fatal("AppendCertsFromPEM failed")
+		}
+		return certPath, keyPath, pool
+	}
+
+	assertTaggedTCP := func(addr, prefix string, payload []byte) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial tcp %s: %v", addr, err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write(payload); err != nil {
+			t.Fatalf("write tcp: %v", err)
+		}
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("read tcp: %v", err)
+		}
+		want := append([]byte(prefix), payload...)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("tagged TCP mismatch: got %q want %q", string(got), string(want))
+		}
+	}
+
+	assertTaggedUDP := func(addr, prefix string, payload []byte) {
+		t.Helper()
+		conn, err := net.DialTimeout("udp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial udp %s: %v", addr, err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write(payload); err != nil {
+			t.Fatalf("write udp: %v", err)
+		}
+		buf := make([]byte, len(prefix)+len(payload)+1024)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("read udp: %v", err)
+		}
+		want := append([]byte(prefix), payload...)
+		if !bytes.Equal(buf[:n], want) {
+			t.Fatalf("tagged UDP mismatch: got len=%d want len=%d", n, len(want))
+		}
+	}
+
+	tcpAddrA := startTaggedTCP("A:")
+	udpAddrA := startTaggedUDP("A:")
+	tcpAddrB := startTaggedTCP("B:")
+	udpAddrB := startTaggedUDP("B:")
+
+	certDir := t.TempDir()
+	certA, keyA, poolA := writeCertFiles(certDir, "alpha", []string{"alpha.shared.test"})
+	certB, keyB, poolB := writeCertFiles(certDir, "beta", []string{"*.beta.test"})
+
+	sharedQUICPort := freeLoopbackUDPPort(t)
+	localPortA := freeLoopbackTCPUDPPort(t)
+	localPortB := freeLoopbackTCPUDPPort(t)
+	for localPortB == localPortA {
+		localPortB = freeLoopbackTCPUDPPort(t)
+	}
+
+	sharedEndpoint := fmt.Sprintf("quic://127.0.0.1:%d", sharedQUICPort)
+	sharedBindAddr := fmt.Sprintf("127.0.0.1:%d", sharedQUICPort)
+
+	entryMgr := NewQUICMuxManager(QUICConfig{
+		CertDir:      certDir,
+		ConnPoolSize: 2,
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	targetMgrA := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize:       2,
+		PingInterval:       50 * time.Millisecond,
+		ReconnectMin:       50 * time.Millisecond,
+		ReconnectMax:       200 * time.Millisecond,
+		TLSConfig:          &tls.Config{RootCAs: poolA},
+		InsecureSkipVerify: boolPtr(false),
+		DialTarget: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network == "udp" {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, udpAddrA)
+			}
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, tcpAddrA)
+		},
+	})
+	defer func() { _ = targetMgrA.Close() }()
+
+	targetMgrB := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize:       2,
+		PingInterval:       50 * time.Millisecond,
+		ReconnectMin:       50 * time.Millisecond,
+		ReconnectMax:       200 * time.Millisecond,
+		TLSConfig:          &tls.Config{RootCAs: poolB},
+		InsecureSkipVerify: boolPtr(false),
+		DialTarget: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network == "udp" {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, udpAddrB)
+			}
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, tcpAddrB)
+		},
+	})
+	defer func() { _ = targetMgrB.Close() }()
+
+	tunAEntry := protocol.DesiredTunnel{
+		ID:            "tun-a",
+		Role:          "server",
+		Transport:     "quic_mux",
+		Endpoint:      sharedEndpoint,
+		BindAddr:      sharedBindAddr,
+		LocalPort:     localPortA,
+		Secret:        "shared-secret-a",
+		Protocols:     []string{"tcp", "udp"},
+		TLSServerName: "alpha.shared.test",
+		CertPath:      certA,
+		KeyPath:       keyA,
+	}
+	tunBEntry := protocol.DesiredTunnel{
+		ID:            "tun-b",
+		Role:          "server",
+		Transport:     "quic_mux",
+		Endpoint:      sharedEndpoint,
+		BindAddr:      sharedBindAddr,
+		LocalPort:     localPortB,
+		Secret:        "shared-secret-b",
+		Protocols:     []string{"tcp", "udp"},
+		TLSServerName: "edge.beta.test",
+		CertPath:      certB,
+		KeyPath:       keyB,
+	}
+
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{tunAEntry, tunBEntry}); err != nil {
+		t.Fatalf("entry Reconcile(tun-a, tun-b): %v", err)
+	}
+
+	entryMgr.quicServersMu.Lock()
+	srvCount := len(entryMgr.quicServers)
+	sharedSrv := entryMgr.quicServers[sharedBindAddr]
+	entryMgr.quicServersMu.Unlock()
+	if srvCount != 1 || sharedSrv == nil {
+		t.Fatalf("expected exactly 1 sharedQUICServer for %s, got count=%d", sharedBindAddr, srvCount)
+	}
+
+	// Confirm RFC 6125 matching in sharedQUICServer.getCertificate:
+	// "edge.beta.test" picks wildcard cert B, whereas bare apex "beta.test" does NOT match *.beta.test.
+	cEdge, _ := sharedSrv.getCertificate(&tls.ClientHelloInfo{ServerName: "edge.beta.test"})
+	if cEdge == nil || cEdge.Leaf == nil || cEdge.Leaf.VerifyHostname("edge.beta.test") != nil {
+		t.Fatal("expected sharedQUICServer SNI match for edge.beta.test")
+	}
+	if err := cEdge.Leaf.VerifyHostname("beta.test"); err == nil {
+		t.Fatal("expected wildcard *.beta.test NOT to match bare apex beta.test")
+	}
+
+	if err := targetMgrA.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:            "tun-a",
+			Role:          "client",
+			Transport:     "quic_mux",
+			Endpoint:      sharedEndpoint,
+			TargetAddr:    tcpAddrA,
+			Secret:        "shared-secret-a",
+			Protocols:     []string{"tcp", "udp"},
+			TLSServerName: "alpha.shared.test",
+			TLSInsecure:   boolPtr(false),
+		},
+	}); err != nil {
+		t.Fatalf("targetMgrA Reconcile: %v", err)
+	}
+	if err := targetMgrB.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:            "tun-b",
+			Role:          "client",
+			Transport:     "quic_mux",
+			Endpoint:      sharedEndpoint,
+			TargetAddr:    tcpAddrB,
+			Secret:        "shared-secret-b",
+			Protocols:     []string{"tcp", "udp"},
+			TLSServerName: "edge.beta.test",
+			TLSInsecure:   boolPtr(false),
+		},
+	}); err != nil {
+		t.Fatalf("targetMgrB Reconcile: %v", err)
+	}
+
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		eTel := entryMgr.Telemetry()
+		aTel := targetMgrA.Telemetry()
+		bTel := targetMgrB.Telemetry()
+		if len(eTel) != 2 || len(aTel) != 1 || len(bTel) != 1 {
+			return false
+		}
+		return eTel[0].Status == "connected" && eTel[1].Status == "connected" &&
+			aTel[0].Status == "connected" && bTel[0].Status == "connected"
+	}, "both shared-port tunnels connected with verified SNI certs")
+
+	localAddrA := fmt.Sprintf("127.0.0.1:%d", localPortA)
+	localAddrB := fmt.Sprintf("127.0.0.1:%d", localPortB)
+	oversizedA := bytes.Repeat([]byte("a"), 2048)
+	oversizedB := bytes.Repeat([]byte("b"), 2048)
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		assertTaggedTCP(localAddrA, "A:", []byte("hello-a"))
+	}()
+	go func() {
+		defer wg.Done()
+		assertTaggedUDP(localAddrA, "A:", oversizedA)
+	}()
+	go func() {
+		defer wg.Done()
+		assertTaggedTCP(localAddrB, "B:", []byte("hello-b"))
+	}()
+	go func() {
+		defer wg.Done()
+		assertTaggedUDP(localAddrB, "B:", oversizedB)
+	}()
+	wg.Wait()
+
+	// Remove tun-a only: tun-b must stay connected and keep forwarding uninterrupted.
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{tunBEntry}); err != nil {
+		t.Fatalf("entry Reconcile(tun-b only): %v", err)
+	}
+	_ = targetMgrA.Reconcile(context.Background(), nil)
+
+	entryMgr.quicServersMu.Lock()
+	srvCount = len(entryMgr.quicServers)
+	entryMgr.quicServersMu.Unlock()
+	if srvCount != 1 {
+		t.Fatalf("expected sharedQUICServer to remain open with tun-b active, got count=%d", srvCount)
+	}
+	if conn, dErr := net.DialTimeout("tcp", localAddrA, 250*time.Millisecond); dErr == nil {
+		_ = conn.Close()
+		t.Fatalf("expected tun-a localPortA %d closed after removal", localPortA)
+	}
+
+	assertTaggedTCP(localAddrB, "B:", []byte("still-alive-after-a-removed"))
+	assertTaggedUDP(localAddrB, "B:", oversizedB)
+
+	// Remove final tun-b: sharedQUICServer must close and release sharedQUICPort immediately.
+	if err := entryMgr.Reconcile(context.Background(), nil); err != nil {
+		t.Fatalf("entry Reconcile(nil): %v", err)
+	}
+	_ = targetMgrB.Reconcile(context.Background(), nil)
+
+	entryMgr.quicServersMu.Lock()
+	srvCount = len(entryMgr.quicServers)
+	entryMgr.quicServersMu.Unlock()
+	if srvCount != 0 {
+		t.Fatalf("expected 0 sharedQUICServers after last route removed, got %d", srvCount)
+	}
+
+	pc, err := net.ListenPacket("udp", sharedBindAddr)
+	if err != nil {
+		t.Fatalf("expected shared UDP port %s released after last tunnel removed: %v", sharedBindAddr, err)
+	}
+	_ = pc.Close()
+}
+
+func TestQUICMux_MidBurstMTUShrinkRefragmentAndFallback(t *testing.T) {
+	const sid uint32 = 42
+	payload := make([]byte, 2400)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+
+	newMockEnv := func() (
+		*atomic.Uint32,
+		func() uint32,
+		*udpFragReassembler,
+		func(d time.Duration),
+	) {
+		var seq atomic.Uint32
+		nextPktID := func() uint32 {
+			return seq.Add(1)
+		}
+		var nowMu sync.Mutex
+		curTime := time.Unix(1_700_000_000, 0)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curTime
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			curTime = curTime.Add(d)
+			nowMu.Unlock()
+		}
+		r := newUDPFragReassembler(defaultUDPFragTTL, maxPendingFragPackets, maxPendingFragBytes, nowFn)
+		return &seq, nextPktID, r, advance
+	}
+
+	t.Run("dtl2_at_frag_0_keeps_pktID", func(t *testing.T) {
+		seq, nextPktID, r, _ := newMockEnv()
+		pc := &quicPoolConn{supportsUDPFrag: true}
+		var calls int
+		var sentFrags [][]byte
+		var fallbackCalls int
+
+		err := sendQUICUDPPacketWithSender(
+			[]*quicPoolConn{pc},
+			sid,
+			payload,
+			nextPktID,
+			func(_ *quicPoolConn, data []byte) error {
+				calls++
+				switch calls {
+				case 1:
+					if data[0] != StreamProtoUDP {
+						t.Fatalf("call 1 expected StreamProtoUDP, got 0x%02x", data[0])
+					}
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+				case 2:
+					if data[0] != StreamProtoUDPFrag || data[9] != 0 {
+						t.Fatalf("call 2 expected fragIdx=0, got proto=0x%02x idx=%d", data[0], data[9])
+					}
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 700}
+				default:
+					cp := append([]byte(nil), data...)
+					sentFrags = append(sentFrags, cp)
+					return nil
+				}
+			},
+			func(_ *quic.Conn, _ []byte) error {
+				fallbackCalls++
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("sendQUICUDPPacketWithSender error: %v", err)
+		}
+		if fallbackCalls != 0 {
+			t.Fatalf("expected 0 fallbackCalls, got %d", fallbackCalls)
+		}
+		if gotSeq := seq.Load(); gotSeq != 1 {
+			t.Fatalf("expected pktSeq == 1 (keep pktID at frag 0), got %d", gotSeq)
+		}
+		if len(sentFrags) != 4 {
+			t.Fatalf("expected 4 refragmented frames, got %d", len(sentFrags))
+		}
+		var completed bool
+		var gotSID uint32
+		var gotPkt []byte
+		for idx, f := range sentFrags {
+			pktID := binary.BigEndian.Uint32(f[5:9])
+			if pktID != 1 {
+				t.Fatalf("frag %d expected pktID=1, got %d", idx, pktID)
+			}
+			if f[10] != 4 {
+				t.Fatalf("frag %d expected fragCount=4, got %d", idx, f[10])
+			}
+			s, p, done := r.Add(f)
+			if idx < len(sentFrags)-1 && done {
+				t.Fatalf("frag %d completed prematurely", idx)
+			}
+			if done {
+				completed = true
+				gotSID = s
+				gotPkt = p
+			}
+		}
+		if !completed || gotSID != sid || !bytes.Equal(gotPkt, payload) {
+			t.Fatalf("reassembly mismatch: completed=%v sid=%d len=%d", completed, gotSID, len(gotPkt))
+		}
+	})
+
+	t.Run("dtl2_mid_burst_i_gt_0_rotates_pktID_and_avoids_reassembler_collision", func(t *testing.T) {
+		seq, nextPktID, r, advance := newMockEnv()
+		pc := &quicPoolConn{supportsUDPFrag: true}
+		var calls int
+		var recorded [][]byte
+		var fallbackCalls int
+
+		err := sendQUICUDPPacketWithSender(
+			[]*quicPoolConn{pc},
+			sid,
+			payload,
+			nextPktID,
+			func(_ *quicPoolConn, data []byte) error {
+				calls++
+				switch calls {
+				case 1:
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+				case 2:
+					// First fragment (i == 0, pktID=1, fragCount=3) succeeds on wire.
+					recorded = append(recorded, append([]byte(nil), data...))
+					return nil
+				case 3:
+					// Second fragment (i == 1 > 0) hits narrower MTU.
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 700}
+				default:
+					recorded = append(recorded, append([]byte(nil), data...))
+					return nil
+				}
+			},
+			func(_ *quic.Conn, _ []byte) error {
+				fallbackCalls++
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("sendQUICUDPPacketWithSender error: %v", err)
+		}
+		if fallbackCalls != 0 {
+			t.Fatalf("expected 0 fallbackCalls, got %d", fallbackCalls)
+		}
+		if gotSeq := seq.Load(); gotSeq != 2 {
+			t.Fatalf("expected pktSeq == 2 (rotated pktID on i>0), got %d", gotSeq)
+		}
+		if len(recorded) != 5 {
+			t.Fatalf("expected 5 recorded frames (1 orphan + 4 refrags), got %d", len(recorded))
+		}
+		if pktID := binary.BigEndian.Uint32(recorded[0][5:9]); pktID != 1 || recorded[0][9] != 0 || recorded[0][10] != 3 {
+			t.Fatalf("unexpected orphan frame: pktID=%d idx=%d count=%d", pktID, recorded[0][9], recorded[0][10])
+		}
+		for j := 1; j < len(recorded); j++ {
+			f := recorded[j]
+			if pktID := binary.BigEndian.Uint32(f[5:9]); pktID != 2 || f[10] != 4 {
+				t.Fatalf("refrag %d unexpected header: pktID=%d count=%d", j-1, pktID, f[10])
+			}
+		}
+
+		// Feed orphan frame + all 4 rotated-pktID frames into reassembler.
+		var completed bool
+		var gotSID uint32
+		var gotPkt []byte
+		for idx, f := range recorded {
+			s, p, done := r.Add(f)
+			if idx < len(recorded)-1 && done {
+				t.Fatalf("frame %d should not complete prematurely", idx)
+			}
+			if done {
+				completed = true
+				gotSID = s
+				gotPkt = p
+			}
+		}
+		if !completed || gotSID != sid || !bytes.Equal(gotPkt, payload) {
+			t.Fatalf("reassembly mismatch after mid-burst rotation: completed=%v sid=%d len=%d", completed, gotSID, len(gotPkt))
+		}
+		if pkts, _ := r.stats(); pkts != 1 {
+			t.Fatalf("expected exactly 1 orphaned pending packet (pktID=1), got %d", pkts)
+		}
+		advance(defaultUDPFragTTL)
+		r.SweepExpired()
+		if pkts, b := r.stats(); pkts != 0 || b != 0 {
+			t.Fatalf("expected orphaned pktID=1 swept after TTL, got pkts=%d bytes=%d", pkts, b)
+		}
+	})
+
+	t.Run("second_dtl_after_refragment_falls_back_to_stream", func(t *testing.T) {
+		_, nextPktID, _, _ := newMockEnv()
+		pc := &quicPoolConn{supportsUDPFrag: true}
+		var calls int
+		var fallbackCalls int
+		var fallbackPayload []byte
+
+		err := sendQUICUDPPacketWithSender(
+			[]*quicPoolConn{pc},
+			sid,
+			payload,
+			nextPktID,
+			func(_ *quicPoolConn, _ []byte) error {
+				calls++
+				switch calls {
+				case 1:
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+				case 2:
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 700}
+				case 3:
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 400}
+				default:
+					return errors.New("unexpected extra datagram call")
+				}
+			},
+			func(_ *quic.Conn, pkt []byte) error {
+				fallbackCalls++
+				fallbackPayload = append([]byte(nil), pkt...)
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("sendQUICUDPPacketWithSender error: %v", err)
+		}
+		if fallbackCalls != 1 || !bytes.Equal(fallbackPayload, payload) {
+			t.Fatalf("expected single fallback with original payload, calls=%d len=%d", fallbackCalls, len(fallbackPayload))
+		}
+	})
+
+	t.Run("dtl2_unfragmentable_tiny_mtu_falls_back_to_stream", func(t *testing.T) {
+		_, nextPktID, _, _ := newMockEnv()
+		pc := &quicPoolConn{supportsUDPFrag: true}
+		var calls int
+		var fallbackCalls int
+		var fallbackPayload []byte
+
+		err := sendQUICUDPPacketWithSender(
+			[]*quicPoolConn{pc},
+			sid,
+			payload,
+			nextPktID,
+			func(_ *quicPoolConn, _ []byte) error {
+				calls++
+				if calls == 1 {
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+				}
+				return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 100}
+			},
+			func(_ *quic.Conn, pkt []byte) error {
+				fallbackCalls++
+				fallbackPayload = append([]byte(nil), pkt...)
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("sendQUICUDPPacketWithSender error: %v", err)
+		}
+		if fallbackCalls != 1 || !bytes.Equal(fallbackPayload, payload) {
+			t.Fatalf("expected fallback on unfragmentable tiny MTU, calls=%d len=%d", fallbackCalls, len(fallbackPayload))
+		}
+	})
+
+	t.Run("non_dtl_error_during_frag_returns_error_without_fallback", func(t *testing.T) {
+		_, nextPktID, _, _ := newMockEnv()
+		pc := &quicPoolConn{supportsUDPFrag: true}
+		var calls int
+		var fallbackCalls int
+
+		err := sendQUICUDPPacketWithSender(
+			[]*quicPoolConn{pc},
+			sid,
+			payload,
+			nextPktID,
+			func(_ *quicPoolConn, _ []byte) error {
+				calls++
+				switch calls {
+				case 1:
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+				case 2:
+					return nil
+				default:
+					return net.ErrClosed
+				}
+			},
+			func(_ *quic.Conn, _ []byte) error {
+				fallbackCalls++
+				return nil
+			},
+		)
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed, got %v", err)
+		}
+		if fallbackCalls != 0 {
+			t.Fatalf("expected 0 fallbackCalls on non-DTL error, got %d", fallbackCalls)
+		}
+	})
+
+	t.Run("pool_retry_on_closed_worker_then_dtl", func(t *testing.T) {
+		_, nextPktID, r, _ := newMockEnv()
+		pool := []*quicPoolConn{
+			{poolIndex: 0, supportsUDPFrag: true},
+			{poolIndex: 1, supportsUDPFrag: true},
+		}
+		var calls int
+		var fallbackCalls int
+		var sentFrags [][]byte
+
+		// nextPktID() == 1 -> startIdx == 1 (pool[1]). Fail pool[1], retry pool[0], hit DTL, send 0x03 frags on pool[0].
+		err := sendQUICUDPPacketWithSender(
+			pool,
+			sid,
+			payload,
+			nextPktID,
+			func(pc *quicPoolConn, data []byte) error {
+				calls++
+				switch calls {
+				case 1:
+					if pc.poolIndex != 1 {
+						t.Fatalf("expected startIdx=1 (poolIndex 1), got %d", pc.poolIndex)
+					}
+					return errors.New("conn closed")
+				case 2:
+					if pc.poolIndex != 0 {
+						t.Fatalf("expected retry on poolIndex 0, got %d", pc.poolIndex)
+					}
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+				default:
+					if pc.poolIndex != 0 {
+						t.Fatalf("expected fragments on retried poolIndex 0, got %d", pc.poolIndex)
+					}
+					sentFrags = append(sentFrags, append([]byte(nil), data...))
+					return nil
+				}
+			},
+			func(_ *quic.Conn, _ []byte) error {
+				fallbackCalls++
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("sendQUICUDPPacketWithSender error: %v", err)
+		}
+		if fallbackCalls != 0 {
+			t.Fatalf("expected 0 fallbackCalls, got %d", fallbackCalls)
+		}
+		if len(sentFrags) != 3 {
+			t.Fatalf("expected 3 fragments on retried worker, got %d", len(sentFrags))
+		}
+		var gotSID uint32
+		var gotPkt []byte
+		var completed bool
+		for _, f := range sentFrags {
+			if s, p, done := r.Add(f); done {
+				completed = true
+				gotSID = s
+				gotPkt = p
+			}
+		}
+		if !completed || gotSID != sid || !bytes.Equal(gotPkt, payload) {
+			t.Fatalf("reassembly mismatch after pool retry: completed=%v sid=%d len=%d", completed, gotSID, len(gotPkt))
+		}
+	})
+}
+
+func TestQUICMux_SharedPortUDPStartupTeardownRace(t *testing.T) {
+	udpEchoAddr, _ := startUDPEchoServer(t)
+	sharedQUICPort := freeLoopbackUDPPort(t)
+	localPortAnchor := freeLoopbackUDPPort(t)
+	for localPortAnchor == sharedQUICPort {
+		localPortAnchor = freeLoopbackUDPPort(t)
+	}
+	localPortHammer := freeLoopbackUDPPort(t)
+	for localPortHammer == sharedQUICPort || localPortHammer == localPortAnchor {
+		localPortHammer = freeLoopbackUDPPort(t)
+	}
+
+	sharedEndpoint := fmt.Sprintf("quic://127.0.0.1:%d", sharedQUICPort)
+	sharedBindAddr := fmt.Sprintf("127.0.0.1:%d", sharedQUICPort)
+	baseGoroutines := runtime.NumGoroutine()
+
+	entryMgr := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize:   2,
+		PingInterval:   25 * time.Millisecond,
+		ReconnectMin:   10 * time.Millisecond,
+		ReconnectMax:   25 * time.Millisecond,
+		UDPIdleTimeout: 500 * time.Millisecond,
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	targetAnchorMgr := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize:   2,
+		PingInterval:   25 * time.Millisecond,
+		ReconnectMin:   10 * time.Millisecond,
+		ReconnectMax:   25 * time.Millisecond,
+		UDPIdleTimeout: 500 * time.Millisecond,
+	})
+	defer func() { _ = targetAnchorMgr.Close() }()
+
+	targetHammerMgr := NewQUICMuxManager(QUICConfig{
+		ConnPoolSize:   2,
+		PingInterval:   25 * time.Millisecond,
+		ReconnectMin:   10 * time.Millisecond,
+		ReconnectMax:   25 * time.Millisecond,
+		UDPIdleTimeout: 500 * time.Millisecond,
+	})
+	defer func() { _ = targetHammerMgr.Close() }()
+
+	tunAnchorEntry := protocol.DesiredTunnel{
+		ID:        "tun-anchor",
+		Role:      "server",
+		Transport: "quic_mux",
+		Endpoint:  sharedEndpoint,
+		BindAddr:  sharedBindAddr,
+		LocalPort: localPortAnchor,
+		Secret:    "race-anchor-secret",
+		Protocols: []string{"udp"},
+	}
+	tunAnchorTarget := protocol.DesiredTunnel{
+		ID:         "tun-anchor",
+		Role:       "client",
+		Transport:  "quic_mux",
+		Endpoint:   sharedEndpoint,
+		TargetAddr: udpEchoAddr,
+		Secret:     "race-anchor-secret",
+		Protocols:  []string{"udp"},
+	}
+	tunHammerEntry := protocol.DesiredTunnel{
+		ID:        "tun-hammer",
+		Role:      "server",
+		Transport: "quic_mux",
+		Endpoint:  sharedEndpoint,
+		BindAddr:  sharedBindAddr,
+		LocalPort: localPortHammer,
+		Secret:    "race-hammer-secret",
+		Protocols: []string{"udp"},
+	}
+	tunHammerTarget := protocol.DesiredTunnel{
+		ID:         "tun-hammer",
+		Role:       "client",
+		Transport:  "quic_mux",
+		Endpoint:   sharedEndpoint,
+		TargetAddr: udpEchoAddr,
+		Secret:     "race-hammer-secret",
+		Protocols:  []string{"udp"},
+	}
+
+	ctx := context.Background()
+	if err := entryMgr.Reconcile(ctx, []protocol.DesiredTunnel{tunAnchorEntry}); err != nil {
+		t.Fatalf("entry Reconcile(anchor): %v", err)
+	}
+	if err := targetAnchorMgr.Reconcile(ctx, []protocol.DesiredTunnel{tunAnchorTarget}); err != nil {
+		t.Fatalf("targetAnchorMgr Reconcile: %v", err)
+	}
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		eTel := entryMgr.Telemetry()
+		aTel := targetAnchorMgr.Telemetry()
+		return len(eTel) == 1 && eTel[0].ID == "tun-anchor" && eTel[0].Status == "connected" &&
+			len(aTel) == 1 && aTel[0].ID == "tun-anchor" && aTel[0].Status == "connected"
+	}, "tun-anchor connected")
+	assertUDPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPortAnchor), bytes.Repeat([]byte("A"), 2048))
+
+	// Keep hammering Target running continuously against sharedQUICPort across all churn cycles.
+	if err := targetHammerMgr.Reconcile(ctx, []protocol.DesiredTunnel{tunHammerTarget}); err != nil {
+		t.Fatalf("targetHammerMgr Reconcile: %v", err)
+	}
+
+	blastConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket blaster: %v", err)
+	}
+	blastStopCh := make(chan struct{})
+	var blastWG sync.WaitGroup
+	hammerAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: localPortHammer}
+	smallPayload := bytes.Repeat([]byte("S"), 128)
+	bigPayload := bytes.Repeat([]byte("B"), 2048)
+
+	blastWG.Add(2)
+	go func() {
+		defer blastWG.Done()
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		var seq int
+		for {
+			select {
+			case <-blastStopCh:
+				return
+			case <-ticker.C:
+				seq++
+				if seq%2 == 0 {
+					_, _ = blastConn.WriteTo(smallPayload, hammerAddr)
+				} else {
+					_, _ = blastConn.WriteTo(bigPayload, hammerAddr)
+				}
+			}
+		}
+	}()
+	go func() {
+		defer blastWG.Done()
+		buf := make([]byte, 4096)
+		for {
+			select {
+			case <-blastStopCh:
+				return
+			default:
+			}
+			_ = blastConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			_, _, _ = blastConn.ReadFrom(buf)
+		}
+	}()
+
+	const cycles = 8
+	for i := 0; i < cycles; i++ {
+		if err := entryMgr.Reconcile(ctx, []protocol.DesiredTunnel{tunAnchorEntry, tunHammerEntry}); err != nil {
+			t.Fatalf("cycle %d add hammer: %v", i, err)
+		}
+		if i%2 == 0 {
+			// Mid-handshake / mid-startup churn.
+			time.Sleep(time.Duration(2+i) * time.Millisecond)
+		} else {
+			waitTunnelCond(t, 5*time.Second, func() bool {
+				var eConn, tConn bool
+				for _, tel := range entryMgr.Telemetry() {
+					if tel.ID == "tun-hammer" && tel.Status == "connected" {
+						eConn = true
+					}
+				}
+				for _, tel := range targetHammerMgr.Telemetry() {
+					if tel.ID == "tun-hammer" && tel.Status == "connected" {
+						tConn = true
+					}
+				}
+				return eConn && tConn
+			}, fmt.Sprintf("cycle %d tun-hammer connected", i))
+			assertUDPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPortHammer), bytes.Repeat([]byte{byte('H' + i)}, 2048))
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := entryMgr.Reconcile(ctx, []protocol.DesiredTunnel{tunAnchorEntry}); err != nil {
+			t.Fatalf("cycle %d remove hammer: %v", i, err)
+		}
+	}
+
+	close(blastStopCh)
+	_ = blastConn.Close()
+	blastWG.Wait()
+
+	// Anchor tunnel must remain healthy and sharedQUICServer ref-count == 1.
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		eTel := entryMgr.Telemetry()
+		aTel := targetAnchorMgr.Telemetry()
+		return len(eTel) == 1 && eTel[0].ID == "tun-anchor" && eTel[0].Status == "connected" &&
+			len(aTel) == 1 && aTel[0].ID == "tun-anchor" && aTel[0].Status == "connected"
+	}, "tun-anchor still connected after churn")
+	assertUDPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPortAnchor), bytes.Repeat([]byte("A"), 2048))
+
+	entryMgr.quicServersMu.Lock()
+	srvCount := len(entryMgr.quicServers)
+	entryMgr.quicServersMu.Unlock()
+	if srvCount != 1 {
+		t.Fatalf("expected 1 sharedQUICServer with anchor active, got %d", srvCount)
+	}
+
+	// Clean teardown of all managers and verify UDP ports & goroutines settle cleanly.
+	if err := targetHammerMgr.Reconcile(ctx, nil); err != nil {
+		t.Fatalf("targetHammerMgr Reconcile(nil): %v", err)
+	}
+	if err := targetAnchorMgr.Reconcile(ctx, nil); err != nil {
+		t.Fatalf("targetAnchorMgr Reconcile(nil): %v", err)
+	}
+	if err := entryMgr.Reconcile(ctx, nil); err != nil {
+		t.Fatalf("entryMgr Reconcile(nil): %v", err)
+	}
+
+	entryMgr.quicServersMu.Lock()
+	srvCount = len(entryMgr.quicServers)
+	entryMgr.quicServersMu.Unlock()
+	if srvCount != 0 {
+		t.Fatalf("expected 0 sharedQUICServers after teardown, got %d", srvCount)
+	}
+
+	for _, addr := range []string{
+		sharedBindAddr,
+		fmt.Sprintf("127.0.0.1:%d", localPortAnchor),
+		fmt.Sprintf("127.0.0.1:%d", localPortHammer),
+	} {
+		pc, lErr := net.ListenPacket("udp", addr)
+		if lErr != nil {
+			t.Fatalf("expected UDP port %s released after teardown: %v", addr, lErr)
+		}
+		_ = pc.Close()
+	}
+
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		return runtime.NumGoroutine() <= baseGoroutines+6
+	}, "goroutines settled after shared-port UDP hammering")
 }

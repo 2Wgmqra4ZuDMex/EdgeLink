@@ -1072,6 +1072,56 @@ export function buildOutboundTemplateSettings(
   }
 }
 
+export function isLoopbackTunnelOutbound<
+  TTunnel extends Pick<
+    ReverseTunnel,
+    "id" | "name" | "entry_machine_id" | "entry_local_port"
+  > &
+    Partial<Pick<ReverseTunnel, "enabled">> = ReverseTunnel,
+>(
+  form: Pick<OutboundFormState, "type" | "server" | "server_port">,
+  machineId?: string,
+  reverseTunnels?: readonly TTunnel[],
+): { isLoopback: boolean; matchedTunnel: TTunnel | null } {
+  const isTunnelInnerType =
+    form.type === "hysteria2" ||
+    form.type === "vless" ||
+    form.type === "trojan";
+  const server = form.server.trim().toLowerCase();
+  const isLoopbackHost =
+    server === "127.0.0.1" ||
+    server === "localhost" ||
+    server === "::1" ||
+    server === "[::1]";
+  const portText = form.server_port.trim();
+  const port = Number(portText);
+  const isValidPort =
+    portText !== "" && Number.isInteger(port) && port >= 1 && port <= 65535;
+  const isLoopback = isTunnelInnerType && isLoopbackHost && isValidPort;
+
+  if (!isLoopback || !reverseTunnels || reverseTunnels.length === 0) {
+    return { isLoopback, matchedTunnel: null };
+  }
+
+  let fallbackMatch: TTunnel | null = null;
+  for (const t of reverseTunnels) {
+    if (machineId && t.entry_machine_id !== machineId) {
+      continue;
+    }
+    if (t.entry_local_port !== port) {
+      continue;
+    }
+    if (t.enabled !== false) {
+      return { isLoopback: true, matchedTunnel: t };
+    }
+    if (!fallbackMatch) {
+      fallbackMatch = t;
+    }
+  }
+
+  return { isLoopback: true, matchedTunnel: fallbackMatch };
+}
+
 export function isOutboundTrueDirect(outbound?: Outbound | null): boolean {
   if (!outbound || outbound.type !== "direct") {
     return false;

@@ -1159,12 +1159,18 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 				usedTargetTags[in.Tag] = struct{}{}
 			}
 			for _, t := range targetTunnels {
+				if t.EntryMachineID != targetID {
+					continue
+				}
 				if t.EntryLocalPort > 0 {
 					usedTargetPorts[t.EntryLocalPort] = struct{}{}
 				}
-				if t.EntryMachineID == targetID {
-					if p, hasPort := extractBindAddrPort(t.EntryBindAddr); hasPort {
-						usedTargetPorts[p] = struct{}{}
+				if p, hasPort := extractBindAddrPort(t.EntryBindAddr); hasPort {
+					usedTargetPorts[p] = struct{}{}
+				}
+				if t.Enabled && innerProto == domain.ProtocolHysteria2 {
+					if pubPort, hasPub := extractReverseTunnelEntryPublicUDPPort(t); hasPub {
+						usedTargetPorts[pubPort] = struct{}{}
 					}
 				}
 			}
@@ -1202,6 +1208,10 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 				TransportJSON: "{}",
 				SettingsJSON:  "{}",
 				Enabled:       true,
+			}
+			if err := checkInboundPortConflictsWithTunnels(targetTunnels, *plannedTargetInb); err != nil {
+				writeDomainError(w, err)
+				return
 			}
 			tun.TargetInboundID = plannedTargetInb.ID
 		}
@@ -1578,14 +1588,12 @@ func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain
 	if err != nil {
 		return nil, err
 	}
-	for _, existing := range entryTunnels {
-		if excludeID != "" && existing.ID == excludeID {
-			continue
-		}
-		if existing.EntryMachineID == tun.EntryMachineID && existing.EntryLocalPort == tun.EntryLocalPort {
-			return nil, fmt.Errorf("%w: entry_local_port %d is already used by tunnel %q on machine %s",
-				domain.ErrConflict, tun.EntryLocalPort, existing.Name, tun.EntryMachineID)
-		}
+	entryInbounds, err := s.store.ListInboundsByMachine(ctx, tun.EntryMachineID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTunnelPortConflicts(entryInbounds, entryTunnels, tun, excludeID); err != nil {
+		return nil, err
 	}
 
 	return targetInb, nil

@@ -139,8 +139,8 @@ func TestMigrationV5ToV6ForwardCompat(t *testing.T) {
 	})
 
 	var migCount int
-	if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil || migCount != 6 {
-		t.Fatalf("expected 6 migrations after upgrade, got %d, err=%v", migCount, err)
+	if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil || migCount < 6 {
+		t.Fatalf("expected at least 6 migrations after upgrade, got %d, err=%v", migCount, err)
 	}
 
 	// Ensure system-pending-plan was NOT pre-seeded during V6 migration.

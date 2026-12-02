@@ -83,8 +83,14 @@ func TestEnumValidators(t *testing.T) {
 	if !TLSModeNone.Valid() || !TLSModeACMECert.Valid() || !TLSModeReality.Valid() || TLSMode("ssl").Valid() {
 		t.Fatal("unexpected TLSMode.Valid() result")
 	}
-	if !TunnelTransportWireGuard.Valid() || !TunnelTransportWSSYamux.Valid() || TunnelTransport("kcp").Valid() {
+	if !TunnelTransportWireGuard.Valid() || !TunnelTransportWSSYamux.Valid() || !TunnelTransportQUICMux.Valid() || TunnelTransport("kcp").Valid() {
 		t.Fatal("unexpected TunnelTransport.Valid() result")
+	}
+	if !NetTuneProfileOff.Valid() || !NetTuneProfileBBRFQ.Valid() || !NetTuneProfileBBRCake.Valid() || NetTuneProfile("other").Valid() || NetTuneProfile("").Valid() {
+		t.Fatal("unexpected NetTuneProfile.Valid() result")
+	}
+	if !TunnelProtocolAuto.Valid() || !TunnelProtocolTCP.Valid() || !TunnelProtocolUDP.Valid() || !TunnelProtocolTCPUDP.Valid() || TunnelProtocolMode("quic").Valid() || TunnelProtocolMode("").Valid() {
+		t.Fatal("unexpected TunnelProtocolMode.Valid() result")
 	}
 	if !GrantSourceOrder.Valid() || !GrantSourceManual.Valid() || !GrantSourceGiftcard.Valid() || GrantSourceType("promo").Valid() {
 		t.Fatal("unexpected GrantSourceType.Valid() result")

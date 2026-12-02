@@ -97,6 +97,11 @@ type HeartbeatTelemetryPayload struct {
 	ActiveConns    int               `json:"active_conns"`
 	AppliedVersion int64             `json:"applied_version"`
 	Tunnels        []TunnelTelemetry `json:"tunnels,omitempty"`
+	NetTuneProfile string            `json:"net_tune_profile,omitempty"`
+	NetTuneCC      string            `json:"net_tune_cc,omitempty"`
+	NetTuneQdisc   string            `json:"net_tune_qdisc,omitempty"`
+	NetTuneRmemMax int64             `json:"net_tune_rmem_max,omitempty"`
+	NetTuneNote    string            `json:"net_tune_note,omitempty"`
 }
 
 // DesiredCert describes a TLS certificate bundle synced to an edge node.
@@ -134,13 +139,26 @@ type DesiredDNS struct {
 
 // DesiredTunnel describes a point-to-point reverse tunnel specification for an edge node.
 type DesiredTunnel struct {
-	ID         string `json:"id"`
-	Role       string `json:"role"`
-	Transport  string `json:"transport"`
-	Endpoint   string `json:"endpoint"`
-	LocalPort  int    `json:"local_port"`
-	TargetAddr string `json:"target_addr"`
-	Secret     string `json:"secret"`
+	ID             string   `json:"id"`
+	Role           string   `json:"role"`
+	Transport      string   `json:"transport"`
+	Endpoint       string   `json:"endpoint"`
+	BindAddr       string   `json:"bind_addr,omitempty"`
+	LocalPort      int      `json:"local_port"`
+	TargetAddr     string   `json:"target_addr"`
+	Secret         string   `json:"secret"`
+	Protocols      []string `json:"protocols,omitempty"`
+	TLSServerName  string   `json:"tls_server_name,omitempty"`
+	TLSFingerprint string   `json:"tls_fingerprint,omitempty"`
+	CertPath       string   `json:"cert_path,omitempty"`
+	KeyPath        string   `json:"key_path,omitempty"`
+	TLSInsecure    *bool    `json:"tls_insecure,omitempty"`
+}
+
+// DesiredNetTune describes host-level TCP/UDP network tuning parameters for an edge node.
+type DesiredNetTune struct {
+	Profile string `json:"profile"`
+	SHA256  string `json:"sha256"`
 }
 
 // DesiredPortHop describes an edge UDP port-hopping DNAT/REDIRECT mapping for Hysteria2.
@@ -165,6 +183,7 @@ type SyncDesiredStatePayload struct {
 	Tunnels        []DesiredTunnel  `json:"tunnels,omitempty"`
 	PortHops       []DesiredPortHop `json:"port_hops,omitempty"`
 	Singbox        *DesiredSingbox  `json:"singbox,omitempty"`
+	NetTune        *DesiredNetTune  `json:"net_tune,omitempty"`
 }
 
 // ApplyStepResult captures the outcome of a single subsystem reconciliation step.

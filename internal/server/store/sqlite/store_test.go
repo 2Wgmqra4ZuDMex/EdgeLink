@@ -106,8 +106,8 @@ func TestOpenPRAGMAsAndIdempotentMigrations(t *testing.T) {
 	if err := st2.readDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations failed: %v", err)
 	}
-	if migCount != 6 {
-		t.Fatalf("expected 6 applied migrations, got %d", migCount)
+	if migCount != 7 {
+		t.Fatalf("expected 7 applied migrations, got %d", migCount)
 	}
 }
 
@@ -1517,5 +1517,261 @@ func TestSummarizeAndPruneTrafficLogs(t *testing.T) {
 	userAfter, _ := st.GetUser(ctx, u.ID)
 	if userAfter.TrafficUsedUp != 300 || userAfter.TrafficUsedDown != 700 {
 		t.Fatalf("pruning logs must not alter user quota counters: got up=%d down=%d", userAfter.TrafficUsedUp, userAfter.TrafficUsedDown)
+	}
+}
+
+func TestMigrationV7TunnelsAndNetTune(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v6_upgrade.db")
+	rawDB, err := sql.Open(driverName, dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open v6 failed: %v", err)
+	}
+	v6DDL := `
+		PRAGMA foreign_keys=ON;
+		CREATE TABLE schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			name       TEXT NOT NULL,
+			applied_at INTEGER NOT NULL
+		);
+		INSERT INTO schema_migrations (version, name, applied_at) VALUES
+			(1, 'initial_schema', 1),
+			(2, 'machines_forward_compat', 1),
+			(3, 'auth_replay_and_revoked_jtis', 1),
+			(4, 'machine_dns_settings_and_ops_audit', 1),
+			(5, 'alerts_and_monitoring', 1),
+			(6, 'portal_and_plans_v6', 1);
+		CREATE TABLE machines (
+			id                TEXT PRIMARY KEY,
+			name              TEXT NOT NULL,
+			region            TEXT NOT NULL DEFAULT '',
+			public_ip         TEXT NOT NULL DEFAULT '',
+			network_mode      TEXT NOT NULL DEFAULT 'public',
+			edge_443_mode     TEXT NOT NULL DEFAULT 'nginx_stream_sni',
+			dns_mode          TEXT NOT NULL DEFAULT 'system',
+			dns_settings_json TEXT NOT NULL DEFAULT '{}',
+			ops_ssh_enabled   INTEGER NOT NULL DEFAULT 0,
+			token_hash        TEXT NOT NULL UNIQUE,
+			status            TEXT NOT NULL DEFAULT 'offline',
+			capabilities_json TEXT NOT NULL DEFAULT '{}',
+			desired_version   INTEGER NOT NULL DEFAULT 1,
+			applied_version   INTEGER NOT NULL DEFAULT 0,
+			last_error        TEXT NOT NULL DEFAULT '',
+			last_seen_at      INTEGER NULL,
+			telemetry_json    TEXT NOT NULL DEFAULT '{}',
+			created_at        INTEGER NOT NULL,
+			updated_at        INTEGER NOT NULL
+		);
+		CREATE TABLE access_credentials (
+			id            TEXT PRIMARY KEY,
+			name          TEXT NOT NULL,
+			provider_type TEXT NOT NULL,
+			secret_enc    TEXT NOT NULL,
+			created_at    INTEGER NOT NULL
+		);
+		CREATE TABLE certificates (
+			id               TEXT PRIMARY KEY,
+			domains          TEXT NOT NULL DEFAULT '[]',
+			sans_hash        TEXT NOT NULL DEFAULT '',
+			acme_provider    TEXT NOT NULL DEFAULT '',
+			challenge_type   TEXT NOT NULL DEFAULT '',
+			access_id        TEXT NULL REFERENCES access_credentials(id) ON DELETE SET NULL,
+			cert_pem         TEXT NOT NULL DEFAULT '',
+			private_key_enc  TEXT NOT NULL DEFAULT '',
+			issuer           TEXT NOT NULL DEFAULT '',
+			not_before       INTEGER NULL,
+			not_after        INTEGER NULL,
+			auto_renew       INTEGER NOT NULL DEFAULT 1,
+			last_renew_error TEXT NOT NULL DEFAULT '',
+			status           TEXT NOT NULL DEFAULT 'pending',
+			created_at       INTEGER NOT NULL,
+			updated_at       INTEGER NOT NULL
+		);
+		CREATE TABLE inbounds (
+			id             TEXT PRIMARY KEY,
+			machine_id     TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+			tag            TEXT NOT NULL,
+			protocol       TEXT NOT NULL,
+			listen         TEXT NOT NULL DEFAULT '0.0.0.0',
+			listen_port    INTEGER NOT NULL,
+			tls_mode       TEXT NOT NULL DEFAULT 'none',
+			certificate_id TEXT NULL REFERENCES certificates(id) ON DELETE SET NULL,
+			transport_json TEXT NOT NULL DEFAULT '{}',
+			settings_json  TEXT NOT NULL DEFAULT '{}',
+			enabled        INTEGER NOT NULL DEFAULT 1,
+			version        INTEGER NOT NULL DEFAULT 1,
+			created_at     INTEGER NOT NULL,
+			updated_at     INTEGER NOT NULL,
+			UNIQUE(machine_id, tag)
+		);
+		CREATE TABLE reverse_tunnels (
+			id                    TEXT PRIMARY KEY,
+			name                  TEXT NOT NULL,
+			entry_machine_id      TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+			target_machine_id     TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+			transport             TEXT NOT NULL DEFAULT 'wireguard',
+			entry_listen_endpoint TEXT NOT NULL DEFAULT '',
+			entry_local_port      INTEGER NOT NULL,
+			target_inbound_id     TEXT NOT NULL REFERENCES inbounds(id) ON DELETE CASCADE,
+			secret_enc            TEXT NOT NULL DEFAULT '',
+			status                TEXT NOT NULL DEFAULT 'pending',
+			latency_ms            INTEGER NOT NULL DEFAULT 0,
+			last_connected_at     INTEGER NULL,
+			enabled               INTEGER NOT NULL DEFAULT 1,
+			created_at            INTEGER NOT NULL,
+			updated_at            INTEGER NOT NULL
+		);
+		INSERT INTO machines (id, name, token_hash, created_at, updated_at) VALUES
+			('m-v6-entry', 'legacy-entry', 'tok-v6-1', 1, 1),
+			('m-v6-target', 'legacy-target', 'tok-v6-2', 1, 1);
+		INSERT INTO inbounds (id, machine_id, tag, protocol, listen_port, created_at, updated_at) VALUES
+			('inb-v6', 'm-v6-target', 'vless-v6', 'vless', 10443, 1, 1);
+		INSERT INTO reverse_tunnels (id, name, entry_machine_id, target_machine_id, transport, entry_listen_endpoint, entry_local_port, target_inbound_id, created_at, updated_at) VALUES
+			('tun-v6', 'legacy-tun', 'm-v6-entry', 'm-v6-target', 'wss_yamux', 'wss://old.example/ws', 20001, 'inb-v6', 1, 1);
+	`
+	if _, err := rawDB.Exec(v6DDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v6 schema failed: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v6 db failed: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open v6->v7 upgrade failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("Close failed: %v", err)
+		}
+	})
+
+	var migName string
+	if err := st.readDB.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version = 7`).Scan(&migName); err != nil || migName != "tunnels_and_net_tune_v7" {
+		t.Fatalf("expected v7 migration recorded, got name=%q err=%v", migName, err)
+	}
+
+	legacyM, err := st.GetMachine(ctx, "m-v6-entry")
+	if err != nil {
+		t.Fatalf("GetMachine legacy: %v", err)
+	}
+	if legacyM.NetTuneProfile != domain.NetTuneProfileOff {
+		t.Fatalf("expected legacy NetTuneProfile='off', got %q", legacyM.NetTuneProfile)
+	}
+
+	legacyTun, err := st.GetReverseTunnel(ctx, "tun-v6")
+	if err != nil {
+		t.Fatalf("GetReverseTunnel legacy: %v", err)
+	}
+	if legacyTun.EntryBindAddr != "" || legacyTun.CertificateID != nil || legacyTun.Protocols != domain.TunnelProtocolAuto || legacyTun.TLSFingerprint != "" {
+		t.Fatalf("unexpected legacy ReverseTunnel V7 defaults: %+v", legacyTun)
+	}
+
+	// Update machine net_tune_profile and create a new machine with bbr_cake.
+	legacyM.NetTuneProfile = domain.NetTuneProfileBBRFQ
+	if err := st.UpdateMachine(ctx, legacyM); err != nil {
+		t.Fatalf("UpdateMachine(bbr_fq): %v", err)
+	}
+	gotM, err := st.GetMachine(ctx, legacyM.ID)
+	if err != nil || gotM.NetTuneProfile != domain.NetTuneProfileBBRFQ {
+		t.Fatalf("expected NetTuneProfile=bbr_fq, got %+v err=%v", gotM, err)
+	}
+
+	mNew := &domain.Machine{
+		Name:           "new-cake-node",
+		TokenHash:      crypto.HashToken("tok-new-cake"),
+		NetTuneProfile: domain.NetTuneProfileBBRCake,
+	}
+	if err := st.CreateMachine(ctx, mNew); err != nil {
+		t.Fatalf("CreateMachine(bbr_cake): %v", err)
+	}
+	listedMachines, err := st.ListMachines(ctx)
+	if err != nil || len(listedMachines) != 3 {
+		t.Fatalf("ListMachines failed: len=%d err=%v", len(listedMachines), err)
+	}
+	var foundNew bool
+	for _, item := range listedMachines {
+		if item.ID == mNew.ID && item.NetTuneProfile == domain.NetTuneProfileBBRCake {
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Fatalf("expected ListMachines to include new machine with NetTuneProfile=bbr_cake")
+	}
+
+	// Create certificate, bind to new quic_mux reverse tunnel, verify scan & ON DELETE SET NULL.
+	cert := &domain.Certificate{
+		Domains: []string{"quic.example.com"},
+		Status:  "active",
+	}
+	if err := st.CreateCertificate(ctx, cert); err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	certID := cert.ID
+	tunNew := &domain.ReverseTunnel{
+		Name:                  "quic-tun",
+		EntryMachineID:        legacyM.ID,
+		TargetMachineID:       "m-v6-target",
+		Transport:             domain.TunnelTransportQUICMux,
+		EntryListenEndpoint:   "quic://quic.example.com:29443",
+		EntryBindAddr:         "0.0.0.0:29443",
+		EntryLocalPort:        20002,
+		TargetInboundID:       "inb-v6",
+		CertificateID:         &certID,
+		Protocols:             domain.TunnelProtocolTCPUDP,
+		TLSFingerprint:        "chrome",
+		Enabled:               true,
+	}
+	if err := st.CreateReverseTunnel(ctx, tunNew); err != nil {
+		t.Fatalf("CreateReverseTunnel(quic_mux): %v", err)
+	}
+	gotTun, err := st.GetReverseTunnel(ctx, tunNew.ID)
+	if err != nil {
+		t.Fatalf("GetReverseTunnel(quic_mux): %v", err)
+	}
+	if gotTun.Transport != domain.TunnelTransportQUICMux || gotTun.EntryBindAddr != "0.0.0.0:29443" ||
+		gotTun.CertificateID == nil || *gotTun.CertificateID != certID ||
+		gotTun.Protocols != domain.TunnelProtocolTCPUDP || gotTun.TLSFingerprint != "chrome" {
+		t.Fatalf("unexpected created ReverseTunnel: %+v", gotTun)
+	}
+
+	gotTun.EntryBindAddr = "127.0.0.1:28443"
+	gotTun.Protocols = domain.TunnelProtocolUDP
+	gotTun.TLSFingerprint = ""
+	if err := st.UpdateReverseTunnel(ctx, gotTun); err != nil {
+		t.Fatalf("UpdateReverseTunnel: %v", err)
+	}
+	byMachine, err := st.ListReverseTunnelsByMachine(ctx, legacyM.ID)
+	if err != nil || len(byMachine) != 2 {
+		t.Fatalf("ListReverseTunnelsByMachine failed: len=%d err=%v", len(byMachine), err)
+	}
+	allTuns, err := st.ListReverseTunnels(ctx)
+	if err != nil || len(allTuns) != 2 {
+		t.Fatalf("ListReverseTunnels failed: len=%d err=%v", len(allTuns), err)
+	}
+	var updatedFound bool
+	for _, item := range allTuns {
+		if item.ID == tunNew.ID {
+			updatedFound = true
+			if item.EntryBindAddr != "127.0.0.1:28443" || item.Protocols != domain.TunnelProtocolUDP || item.TLSFingerprint != "" {
+				t.Fatalf("unexpected updated ReverseTunnel in list: %+v", item)
+			}
+		}
+	}
+	if !updatedFound {
+		t.Fatalf("updated tunnel %s not found in ListReverseTunnels", tunNew.ID)
+	}
+
+	// Verify ON DELETE SET NULL on reverse_tunnels.certificate_id.
+	if err := st.DeleteCertificate(ctx, certID); err != nil {
+		t.Fatalf("DeleteCertificate: %v", err)
+	}
+	afterCertDel, err := st.GetReverseTunnel(ctx, tunNew.ID)
+	if err != nil {
+		t.Fatalf("GetReverseTunnel after DeleteCertificate: %v", err)
+	}
+	if afterCertDel.CertificateID != nil {
+		t.Fatalf("expected CertificateID == nil after DeleteCertificate, got %v", *afterCertDel.CertificateID)
 	}
 }

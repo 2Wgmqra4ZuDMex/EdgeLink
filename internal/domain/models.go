@@ -139,10 +139,36 @@ type TunnelTransport string
 const (
 	TunnelTransportWireGuard TunnelTransport = "wireguard"
 	TunnelTransportWSSYamux  TunnelTransport = "wss_yamux"
+	TunnelTransportQUICMux   TunnelTransport = "quic_mux"
 )
 
 func (t TunnelTransport) Valid() bool {
-	return t == TunnelTransportWireGuard || t == TunnelTransportWSSYamux
+	return t == TunnelTransportWireGuard || t == TunnelTransportWSSYamux || t == TunnelTransportQUICMux
+}
+
+type NetTuneProfile string
+
+const (
+	NetTuneProfileOff     NetTuneProfile = "off"
+	NetTuneProfileBBRFQ   NetTuneProfile = "bbr_fq"
+	NetTuneProfileBBRCake NetTuneProfile = "bbr_cake"
+)
+
+func (p NetTuneProfile) Valid() bool {
+	return p == NetTuneProfileOff || p == NetTuneProfileBBRFQ || p == NetTuneProfileBBRCake
+}
+
+type TunnelProtocolMode string
+
+const (
+	TunnelProtocolAuto   TunnelProtocolMode = "auto"
+	TunnelProtocolTCP    TunnelProtocolMode = "tcp"
+	TunnelProtocolUDP    TunnelProtocolMode = "udp"
+	TunnelProtocolTCPUDP TunnelProtocolMode = "tcp_udp"
+)
+
+func (m TunnelProtocolMode) Valid() bool {
+	return m == TunnelProtocolAuto || m == TunnelProtocolTCP || m == TunnelProtocolUDP || m == TunnelProtocolTCPUDP
 }
 
 type UserRole string
@@ -269,9 +295,10 @@ type Machine struct {
 	PublicIP         string        `json:"public_ip"`
 	NetworkMode      NetworkMode   `json:"network_mode"`
 	Edge443Mode      Edge443Mode   `json:"edge_443_mode"`
-	DNSMode          DNSMode       `json:"dns_mode"`
-	DNSSettingsJSON  string        `json:"dns_settings_json"`
-	OpsSSHEnabled    bool          `json:"ops_ssh_enabled"`
+	DNSMode          DNSMode        `json:"dns_mode"`
+	DNSSettingsJSON  string         `json:"dns_settings_json"`
+	NetTuneProfile   NetTuneProfile `json:"net_tune_profile"`
+	OpsSSHEnabled    bool           `json:"ops_ssh_enabled"`
 	TokenHash        string        `json:"-"`
 	Status           MachineStatus `json:"status"`
 	CapabilitiesJSON string        `json:"capabilities_json"`
@@ -431,11 +458,15 @@ type ReverseTunnel struct {
 	Name                string          `json:"name"`
 	EntryMachineID      string          `json:"entry_machine_id"`
 	TargetMachineID     string          `json:"target_machine_id"`
-	Transport           TunnelTransport `json:"transport"`
-	EntryListenEndpoint string          `json:"entry_listen_endpoint"`
-	EntryLocalPort      int             `json:"entry_local_port"`
-	TargetInboundID     string          `json:"target_inbound_id"`
-	SecretEnc           string          `json:"-"`
+	Transport           TunnelTransport    `json:"transport"`
+	EntryListenEndpoint string             `json:"entry_listen_endpoint"`
+	EntryBindAddr       string             `json:"entry_bind_addr"`
+	EntryLocalPort      int                `json:"entry_local_port"`
+	TargetInboundID     string             `json:"target_inbound_id"`
+	CertificateID       *string            `json:"certificate_id,omitempty"`
+	Protocols           TunnelProtocolMode `json:"protocols"`
+	TLSFingerprint      string             `json:"tls_fingerprint"`
+	SecretEnc           string             `json:"-"`
 	Status              string          `json:"status"`
 	LatencyMS           int             `json:"latency_ms"`
 	LastConnectedAt     *time.Time      `json:"last_connected_at,omitempty"`

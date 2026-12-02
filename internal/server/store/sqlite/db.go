@@ -259,6 +259,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			name:    "portal_and_plans_v6",
 			apply:   applyMigrationV6PortalAndPlans,
 		},
+		{
+			version: 7,
+			name:    "tunnels_and_net_tune_v7",
+			apply:   applyMigrationV7TunnelsAndNetTune,
+		},
 	}
 
 	for _, m := range migrations {
@@ -537,6 +542,54 @@ func applyMigrationV6PortalAndPlans(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+func applyMigrationV7TunnelsAndNetTune(ctx context.Context, tx *sql.Tx) error {
+	var hasMachines int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'machines'`).Scan(&hasMachines); err != nil {
+		return fmt.Errorf("sqlite: check machines existence for v7: %w", err)
+	}
+	if hasMachines > 0 {
+		mCols, err := tableColumns(ctx, tx, "machines")
+		if err != nil {
+			return fmt.Errorf("sqlite: inspect machines columns for v7: %w", err)
+		}
+		if !mCols["net_tune_profile"] {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE machines ADD COLUMN net_tune_profile TEXT NOT NULL DEFAULT 'off'`); err != nil {
+				return fmt.Errorf("sqlite: add machines.net_tune_profile: %w", err)
+			}
+		}
+	}
+
+	var hasTunnels int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'reverse_tunnels'`).Scan(&hasTunnels); err != nil {
+		return fmt.Errorf("sqlite: check reverse_tunnels existence for v7: %w", err)
+	}
+	if hasTunnels > 0 {
+		tCols, err := tableColumns(ctx, tx, "reverse_tunnels")
+		if err != nil {
+			return fmt.Errorf("sqlite: inspect reverse_tunnels columns for v7: %w", err)
+		}
+		adds := []struct {
+			name string
+			ddl  string
+		}{
+			{"entry_bind_addr", "ALTER TABLE reverse_tunnels ADD COLUMN entry_bind_addr TEXT NOT NULL DEFAULT ''"},
+			{"certificate_id", "ALTER TABLE reverse_tunnels ADD COLUMN certificate_id TEXT NULL REFERENCES certificates(id) ON DELETE SET NULL"},
+			{"protocols", "ALTER TABLE reverse_tunnels ADD COLUMN protocols TEXT NOT NULL DEFAULT 'auto'"},
+			{"tls_fingerprint", "ALTER TABLE reverse_tunnels ADD COLUMN tls_fingerprint TEXT NOT NULL DEFAULT ''"},
+		}
+		for _, col := range adds {
+			if tCols[col.name] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("sqlite: add reverse_tunnels.%s: %w", col.name, err)
+			}
+		}
+	}
+
+	return nil
+}
+
 func tableColumns(ctx context.Context, q dbRunner, table string) (map[string]bool, error) {
 	rows, err := q.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
 	if err != nil {
@@ -736,6 +789,7 @@ CREATE TABLE IF NOT EXISTS machines (
 	edge_443_mode     TEXT NOT NULL DEFAULT 'nginx_stream_sni',
 	dns_mode          TEXT NOT NULL DEFAULT 'system',
 	dns_settings_json TEXT NOT NULL DEFAULT '{}',
+	net_tune_profile  TEXT NOT NULL DEFAULT 'off',
 	ops_ssh_enabled   INTEGER NOT NULL DEFAULT 0,
 	token_hash        TEXT NOT NULL UNIQUE,
 	status            TEXT NOT NULL DEFAULT 'offline',
@@ -873,8 +927,12 @@ CREATE TABLE IF NOT EXISTS reverse_tunnels (
 	target_machine_id     TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
 	transport             TEXT NOT NULL DEFAULT 'wireguard',
 	entry_listen_endpoint TEXT NOT NULL DEFAULT '',
+	entry_bind_addr       TEXT NOT NULL DEFAULT '',
 	entry_local_port      INTEGER NOT NULL,
 	target_inbound_id     TEXT NOT NULL REFERENCES inbounds(id) ON DELETE CASCADE,
+	certificate_id        TEXT NULL REFERENCES certificates(id) ON DELETE SET NULL,
+	protocols             TEXT NOT NULL DEFAULT 'auto',
+	tls_fingerprint       TEXT NOT NULL DEFAULT '',
 	secret_enc            TEXT NOT NULL DEFAULT '',
 	status                TEXT NOT NULL DEFAULT 'pending',
 	latency_ms            INTEGER NOT NULL DEFAULT 0,

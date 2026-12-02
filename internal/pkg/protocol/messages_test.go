@@ -395,4 +395,127 @@ func TestAdditiveFieldsBackwardsCompatibility(t *testing.T) {
 	if openP.SessionToken != "" || openP.SessionID != "s1" {
 		t.Fatalf("unexpected legacy OpsSessionOpenPayload: %+v", openP)
 	}
+
+	// Legacy SyncDesiredStatePayload without net_tune or new DesiredTunnel fields decodes cleanly.
+	legacyDesired := `{"proto_version":1,"id":"e3","type":"sync.desired_state","ts":1700000000,"machine_id":"m1","payload":{"desired_version":2,"tunnels":[{"id":"tun1","role":"server","transport":"wss_yamux","endpoint":"wss://a.example/ws","local_port":20001,"target_addr":"127.0.0.1:10001","secret":"sec"}]}}`
+	envDesired, err := DecodeEnvelope([]byte(legacyDesired))
+	if err != nil {
+		t.Fatalf("DecodeEnvelope legacy sync.desired_state failed: %v", err)
+	}
+	ds, err := DecodePayload[SyncDesiredStatePayload](envDesired)
+	if err != nil {
+		t.Fatalf("DecodePayload legacy sync.desired_state failed: %v", err)
+	}
+	if ds.NetTune != nil || len(ds.Tunnels) != 1 || ds.Tunnels[0].BindAddr != "" || len(ds.Tunnels[0].Protocols) != 0 || ds.Tunnels[0].TLSInsecure != nil {
+		t.Fatalf("unexpected legacy SyncDesiredStatePayload decoded: %+v", ds)
+	}
+
+	// Zero-valued NetTune, new DesiredTunnel fields, and Heartbeat NetTune* fields are omitted when marshaled.
+	dsBytes, err := json.Marshal(SyncDesiredStatePayload{
+		DesiredVersion: 2,
+		Tunnels:        []DesiredTunnel{{ID: "tun1", Role: "server", Transport: "wss_yamux", Endpoint: "wss://a.example/ws", LocalPort: 20001, TargetAddr: "127.0.0.1:10001", Secret: "sec"}},
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal SyncDesiredStatePayload failed: %v", err)
+	}
+	var dsMap map[string]any
+	if err := json.Unmarshal(dsBytes, &dsMap); err != nil {
+		t.Fatalf("json.Unmarshal SyncDesiredStatePayload map failed: %v", err)
+	}
+	if _, ok := dsMap["net_tune"]; ok {
+		t.Fatalf("expected net_tune omitted when nil, got %s", string(dsBytes))
+	}
+	tunSlice := dsMap["tunnels"].([]any)
+	tunMap := tunSlice[0].(map[string]any)
+	for _, k := range []string{"bind_addr", "protocols", "tls_server_name", "tls_fingerprint", "cert_path", "key_path", "tls_insecure"} {
+		if _, ok := tunMap[k]; ok {
+			t.Fatalf("expected DesiredTunnel.%s omitted when zero, got %s", k, string(dsBytes))
+		}
+	}
+	for _, k := range []string{"net_tune_profile", "net_tune_cc", "net_tune_qdisc", "net_tune_rmem_max", "net_tune_note"} {
+		if _, ok := hbMap[k]; ok {
+			t.Fatalf("expected HeartbeatTelemetryPayload.%s omitted when zero, got %s", k, string(hbBytes))
+		}
+	}
+
+	// New fields round-trip cleanly.
+	tlsInsecure := false
+	fullDS := SyncDesiredStatePayload{
+		DesiredVersion: 7,
+		Tunnels: []DesiredTunnel{{
+			ID:             "tun-quic",
+			Role:           "client",
+			Transport:      "quic_mux",
+			Endpoint:       "quic://edge.example:29443",
+			BindAddr:       "127.0.0.1:28443",
+			LocalPort:      20002,
+			TargetAddr:     "127.0.0.1:10002",
+			Secret:         "sec2",
+			Protocols:      []string{"tcp", "udp"},
+			TLSServerName:  "edge.example",
+			TLSFingerprint: "chrome",
+			CertPath:       "/etc/edgelink/certs/c1/fullchain.pem",
+			KeyPath:        "/etc/edgelink/certs/c1/privkey.pem",
+			TLSInsecure:    &tlsInsecure,
+		}},
+		NetTune: &DesiredNetTune{
+			Profile: "bbr_fq",
+			SHA256:  "deadbeef",
+		},
+	}
+	envFull, err := NewEnvelope(TypeSyncDesiredState, "m1", fullDS)
+	if err != nil {
+		t.Fatalf("NewEnvelope fullDS failed: %v", err)
+	}
+	rawFull, err := EncodeEnvelope(envFull)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope fullDS failed: %v", err)
+	}
+	decFullEnv, err := DecodeEnvelope(rawFull)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope fullDS failed: %v", err)
+	}
+	decFull, err := DecodePayload[SyncDesiredStatePayload](decFullEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload fullDS failed: %v", err)
+	}
+	if decFull.NetTune == nil || decFull.NetTune.Profile != "bbr_fq" || decFull.NetTune.SHA256 != "deadbeef" {
+		t.Fatalf("unexpected NetTune roundtrip: %+v", decFull.NetTune)
+	}
+	gotTun := decFull.Tunnels[0]
+	if gotTun.BindAddr != "127.0.0.1:28443" || len(gotTun.Protocols) != 2 || gotTun.Protocols[0] != "tcp" || gotTun.Protocols[1] != "udp" ||
+		gotTun.TLSServerName != "edge.example" || gotTun.TLSFingerprint != "chrome" ||
+		gotTun.CertPath != "/etc/edgelink/certs/c1/fullchain.pem" || gotTun.KeyPath != "/etc/edgelink/certs/c1/privkey.pem" ||
+		gotTun.TLSInsecure == nil || *gotTun.TLSInsecure != false {
+		t.Fatalf("unexpected DesiredTunnel roundtrip: %+v", gotTun)
+	}
+
+	fullHB := HeartbeatTelemetryPayload{
+		ActiveConns:    3,
+		NetTuneProfile: "bbr_cake",
+		NetTuneCC:      "bbr",
+		NetTuneQdisc:   "fq",
+		NetTuneRmemMax: 16777216,
+		NetTuneNote:    "sch_cake unavailable, fallback to fq",
+	}
+	envHB, err := NewEnvelope(TypeHeartbeatTelemetry, "m1", fullHB)
+	if err != nil {
+		t.Fatalf("NewEnvelope fullHB failed: %v", err)
+	}
+	rawHB, err := EncodeEnvelope(envHB)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope fullHB failed: %v", err)
+	}
+	decHBEnv, err := DecodeEnvelope(rawHB)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope fullHB failed: %v", err)
+	}
+	decHB, err := DecodePayload[HeartbeatTelemetryPayload](decHBEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload fullHB failed: %v", err)
+	}
+	if decHB.NetTuneProfile != "bbr_cake" || decHB.NetTuneCC != "bbr" || decHB.NetTuneQdisc != "fq" ||
+		decHB.NetTuneRmemMax != 16777216 || decHB.NetTuneNote != "sch_cake unavailable, fallback to fq" {
+		t.Fatalf("unexpected HeartbeatTelemetryPayload NetTune roundtrip: %+v", decHB)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -2228,7 +2229,7 @@ func TestClient_PersistsAndRestoresTunnelsAcrossRestart(t *testing.T) {
 	if err := json.Unmarshal(rawState1, &st1); err != nil {
 		t.Fatalf("unmarshal state.json: %v", err)
 	}
-	if len(st1.Tunnels) != 1 || st1.Tunnels[0] != wantTun {
+	if len(st1.Tunnels) != 1 || !reflect.DeepEqual(st1.Tunnels[0], wantTun) {
 		t.Fatalf("persisted Tunnels = %+v, want [%+v]", st1.Tunnels, wantTun)
 	}
 
@@ -2291,7 +2292,7 @@ func TestClient_PersistsAndRestoresTunnelsAcrossRestart(t *testing.T) {
 	tunMock2.mu.Lock()
 	restoredTunnels := append([]protocol.DesiredTunnel(nil), tunMock2.lastDesired...)
 	tunMock2.mu.Unlock()
-	if len(restoredTunnels) != 1 || restoredTunnels[0] != wantTun {
+	if len(restoredTunnels) != 1 || !reflect.DeepEqual(restoredTunnels[0], wantTun) {
 		t.Fatalf("startup tunnelMgr.Reconcile got %+v, want [%+v]", restoredTunnels, wantTun)
 	}
 
@@ -2339,7 +2340,7 @@ func TestClient_PersistsAndRestoresTunnelsAcrossRestart(t *testing.T) {
 	if err := json.Unmarshal(rawAfterWarn, &stAfterWarn); err != nil {
 		t.Fatalf("unmarshal state.json after warn: %v", err)
 	}
-	if len(stAfterWarn.Tunnels) != 1 || stAfterWarn.Tunnels[0] != wantTun {
+	if len(stAfterWarn.Tunnels) != 1 || !reflect.DeepEqual(stAfterWarn.Tunnels[0], wantTun) {
 		t.Fatalf("state.json tunnels wiped on startup warning: %+v", stAfterWarn.Tunnels)
 	}
 
@@ -2405,7 +2406,7 @@ func TestClient_PersistsAndRestoresTunnelsAcrossRestart(t *testing.T) {
 	rawAfterV3, _ := os.ReadFile(stateFile)
 	var stAfterV3 LocalState
 	_ = json.Unmarshal(rawAfterV3, &stAfterV3)
-	if len(stAfterV3.Tunnels) != 1 || stAfterV3.Tunnels[0] != wantTun2 {
+	if len(stAfterV3.Tunnels) != 1 || !reflect.DeepEqual(stAfterV3.Tunnels[0], wantTun2) {
 		t.Fatalf("expected tun-persist-2 persisted on singbox skip path, got %+v", stAfterV3.Tunnels)
 	}
 

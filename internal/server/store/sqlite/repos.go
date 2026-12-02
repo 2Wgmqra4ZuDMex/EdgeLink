@@ -185,20 +185,21 @@ func (s *Store) IsJWTRevoked(ctx context.Context, jti string, nowUnix int64) (bo
 
 const machineSelectCols = `
 	id, name, region, public_ip, network_mode, edge_443_mode, dns_mode, dns_settings_json,
-	ops_ssh_enabled, token_hash, status, capabilities_json, desired_version, applied_version,
+	net_tune_profile, ops_ssh_enabled, token_hash, status, capabilities_json, desired_version, applied_version,
 	last_error, last_seen_at, telemetry_json, created_at, updated_at`
 
 func scanMachine(sc scanner) (*domain.Machine, error) {
 	var (
-		m           domain.Machine
-		networkMode string
-		edge443Mode string
-		dnsMode     string
-		opsSSH      int
-		status      string
-		lastSeenNs  sql.NullInt64
-		createdNs   int64
-		updatedNs   int64
+		m              domain.Machine
+		networkMode    string
+		edge443Mode    string
+		dnsMode        string
+		netTuneProfile string
+		opsSSH         int
+		status         string
+		lastSeenNs     sql.NullInt64
+		createdNs      int64
+		updatedNs      int64
 	)
 	err := sc.Scan(
 		&m.ID,
@@ -209,6 +210,7 @@ func scanMachine(sc scanner) (*domain.Machine, error) {
 		&edge443Mode,
 		&dnsMode,
 		&m.DNSSettingsJSON,
+		&netTuneProfile,
 		&opsSSH,
 		&m.TokenHash,
 		&status,
@@ -227,6 +229,10 @@ func scanMachine(sc scanner) (*domain.Machine, error) {
 	m.NetworkMode = domain.NetworkMode(networkMode)
 	m.Edge443Mode = domain.Edge443Mode(edge443Mode)
 	m.DNSMode = domain.DNSMode(dnsMode)
+	m.NetTuneProfile = domain.NetTuneProfile(netTuneProfile)
+	if m.NetTuneProfile == "" {
+		m.NetTuneProfile = domain.NetTuneProfileOff
+	}
 	m.OpsSSHEnabled = intToBool(opsSSH)
 	m.Status = domain.MachineStatus(status)
 	m.LastSeenAt = nullInt64ToTimePtr(lastSeenNs)
@@ -260,6 +266,12 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 	if strings.TrimSpace(m.DNSSettingsJSON) == "" {
 		m.DNSSettingsJSON = "{}"
 	}
+	if m.NetTuneProfile == "" {
+		m.NetTuneProfile = domain.NetTuneProfileOff
+	}
+	if !m.NetTuneProfile.Valid() {
+		return fmt.Errorf("%w: invalid net_tune_profile %q", domain.ErrInvalidInput, m.NetTuneProfile)
+	}
 	if m.Status == "" {
 		m.Status = domain.MachineStatusOffline
 	}
@@ -280,9 +292,9 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 	const q = `
 		INSERT INTO machines (
 			id, name, region, public_ip, network_mode, edge_443_mode, dns_mode, dns_settings_json,
-			ops_ssh_enabled, token_hash, status, capabilities_json, desired_version, applied_version,
+			net_tune_profile, ops_ssh_enabled, token_hash, status, capabilities_json, desired_version, applied_version,
 			last_error, last_seen_at, telemetry_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.writeDB.ExecContext(
 		ctx, q,
 		m.ID,
@@ -293,6 +305,7 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 		string(m.Edge443Mode),
 		string(m.DNSMode),
 		m.DNSSettingsJSON,
+		string(m.NetTuneProfile),
 		boolToInt(m.OpsSSHEnabled),
 		m.TokenHash,
 		string(m.Status),
@@ -378,6 +391,12 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 	if strings.TrimSpace(m.DNSSettingsJSON) == "" {
 		m.DNSSettingsJSON = "{}"
 	}
+	if m.NetTuneProfile == "" {
+		m.NetTuneProfile = domain.NetTuneProfileOff
+	}
+	if !m.NetTuneProfile.Valid() {
+		return fmt.Errorf("%w: invalid net_tune_profile %q", domain.ErrInvalidInput, m.NetTuneProfile)
+	}
 	if m.Status == "" {
 		m.Status = domain.MachineStatusOffline
 	}
@@ -386,7 +405,7 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 	const q = `
 		UPDATE machines SET
 			name = ?, region = ?, public_ip = ?, network_mode = ?, edge_443_mode = ?,
-			dns_mode = ?, dns_settings_json = ?, ops_ssh_enabled = ?, token_hash = ?, status = ?,
+			dns_mode = ?, dns_settings_json = ?, net_tune_profile = ?, ops_ssh_enabled = ?, token_hash = ?, status = ?,
 			capabilities_json = ?, desired_version = ?, applied_version = ?, last_error = ?,
 			last_seen_at = ?, telemetry_json = ?, updated_at = ?
 		WHERE id = ?`
@@ -399,6 +418,7 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 		string(m.Edge443Mode),
 		string(m.DNSMode),
 		m.DNSSettingsJSON,
+		string(m.NetTuneProfile),
 		boolToInt(m.OpsSSHEnabled),
 		m.TokenHash,
 		string(m.Status),
@@ -1145,13 +1165,16 @@ func (s *Store) DeleteRouteRule(ctx context.Context, id string) error {
 
 const reverseTunnelSelectCols = `
 	id, name, entry_machine_id, target_machine_id, transport, entry_listen_endpoint,
-	entry_local_port, target_inbound_id, secret_enc, status, latency_ms, last_connected_at,
+	entry_bind_addr, entry_local_port, target_inbound_id, certificate_id, protocols,
+	tls_fingerprint, secret_enc, status, latency_ms, last_connected_at,
 	enabled, created_at, updated_at`
 
 func scanReverseTunnel(sc scanner) (*domain.ReverseTunnel, error) {
 	var (
 		tun        domain.ReverseTunnel
 		transport  string
+		certID     sql.NullString
+		protocols  string
 		lastConnNs sql.NullInt64
 		enabled    int
 		createdNs  int64
@@ -1164,8 +1187,12 @@ func scanReverseTunnel(sc scanner) (*domain.ReverseTunnel, error) {
 		&tun.TargetMachineID,
 		&transport,
 		&tun.EntryListenEndpoint,
+		&tun.EntryBindAddr,
 		&tun.EntryLocalPort,
 		&tun.TargetInboundID,
+		&certID,
+		&protocols,
+		&tun.TLSFingerprint,
 		&tun.SecretEnc,
 		&tun.Status,
 		&tun.LatencyMS,
@@ -1178,6 +1205,11 @@ func scanReverseTunnel(sc scanner) (*domain.ReverseTunnel, error) {
 		return nil, err
 	}
 	tun.Transport = domain.TunnelTransport(transport)
+	tun.CertificateID = strPtrFromNull(certID)
+	tun.Protocols = domain.TunnelProtocolMode(protocols)
+	if tun.Protocols == "" {
+		tun.Protocols = domain.TunnelProtocolAuto
+	}
 	tun.LastConnectedAt = nullInt64ToTimePtr(lastConnNs)
 	tun.Enabled = intToBool(enabled)
 	tun.CreatedAt = int64ToTime(createdNs)
@@ -1197,6 +1229,12 @@ func (s *Store) CreateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 	if !tun.Transport.Valid() {
 		return fmt.Errorf("%w: invalid tunnel transport %q", domain.ErrInvalidInput, tun.Transport)
 	}
+	if tun.Protocols == "" {
+		tun.Protocols = domain.TunnelProtocolAuto
+	}
+	if !tun.Protocols.Valid() {
+		return fmt.Errorf("%w: invalid tunnel protocols %q", domain.ErrInvalidInput, tun.Protocols)
+	}
 	if tun.Status == "" {
 		tun.Status = "pending"
 	}
@@ -1214,9 +1252,10 @@ func (s *Store) CreateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 	const q = `
 		INSERT INTO reverse_tunnels (
 			id, name, entry_machine_id, target_machine_id, transport, entry_listen_endpoint,
-			entry_local_port, target_inbound_id, secret_enc, status, latency_ms,
-			last_connected_at, enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			entry_bind_addr, entry_local_port, target_inbound_id, certificate_id, protocols,
+			tls_fingerprint, secret_enc, status, latency_ms, last_connected_at, enabled,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.writeDB.ExecContext(
 		ctx, q,
 		tun.ID,
@@ -1225,8 +1264,12 @@ func (s *Store) CreateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 		tun.TargetMachineID,
 		string(tun.Transport),
 		tun.EntryListenEndpoint,
+		tun.EntryBindAddr,
 		tun.EntryLocalPort,
 		tun.TargetInboundID,
+		nullStrFromPtr(tun.CertificateID),
+		string(tun.Protocols),
+		tun.TLSFingerprint,
 		tun.SecretEnc,
 		tun.Status,
 		tun.LatencyMS,
@@ -1309,12 +1352,19 @@ func (s *Store) UpdateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 		tun.EntryLocalPort < 0 || tun.EntryLocalPort > 65535 {
 		return fmt.Errorf("%w: invalid reverse tunnel update fields", domain.ErrInvalidInput)
 	}
+	if tun.Protocols == "" {
+		tun.Protocols = domain.TunnelProtocolAuto
+	}
+	if !tun.Protocols.Valid() {
+		return fmt.Errorf("%w: invalid tunnel protocols %q", domain.ErrInvalidInput, tun.Protocols)
+	}
 	tun.UpdatedAt = time.Now().UTC()
 
 	const q = `
 		UPDATE reverse_tunnels SET
 			name = ?, entry_machine_id = ?, target_machine_id = ?, transport = ?,
-			entry_listen_endpoint = ?, entry_local_port = ?, target_inbound_id = ?,
+			entry_listen_endpoint = ?, entry_bind_addr = ?, entry_local_port = ?, target_inbound_id = ?,
+			certificate_id = ?, protocols = ?, tls_fingerprint = ?,
 			secret_enc = ?, status = ?, latency_ms = ?, last_connected_at = ?,
 			enabled = ?, updated_at = ?
 		WHERE id = ?`
@@ -1325,8 +1375,12 @@ func (s *Store) UpdateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 		tun.TargetMachineID,
 		string(tun.Transport),
 		tun.EntryListenEndpoint,
+		tun.EntryBindAddr,
 		tun.EntryLocalPort,
 		tun.TargetInboundID,
+		nullStrFromPtr(tun.CertificateID),
+		string(tun.Protocols),
+		tun.TLSFingerprint,
 		tun.SecretEnc,
 		tun.Status,
 		tun.LatencyMS,

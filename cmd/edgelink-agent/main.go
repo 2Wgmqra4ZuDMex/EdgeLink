@@ -159,7 +159,10 @@ func main() {
 		AllowOpsSSH:  allowOpsSSHFlag,
 	})
 
-	tunnelMgr := tunnel.NewWSSYamuxManager(tunnel.Config{})
+	tunnelMgr := tunnel.NewCompositeManager(
+		tunnel.NewWSSYamuxManager(tunnel.Config{CertDir: certDir}),
+		tunnel.NewQUICMuxManager(tunnel.QUICConfig{CertDir: certDir}),
+	)
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()

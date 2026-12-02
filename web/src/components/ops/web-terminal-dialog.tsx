@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangleIcon,
   RotateCwIcon,
+  ShieldAlertIcon,
   SquareTerminalIcon,
   XCircleIcon,
 } from "lucide-react";
@@ -9,6 +10,7 @@ import { toast } from "sonner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CopyButton } from "@/components/shared/copy-button";
 import {
   Dialog,
   DialogContent,
@@ -28,7 +30,10 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { buildApiUrl } from "@/lib/admin-path";
 import { api } from "@/lib/api-client";
-import { buildOpsWebSocketUrl } from "@/lib/phase2-helpers";
+import {
+  buildOpsWebSocketUrl,
+  EDGE_ALLOW_OPS_SSH_COMMAND,
+} from "@/lib/phase2-helpers";
 import type { Machine, OpsSessionInfo } from "@/types/api";
 
 interface WebTerminalDialogProps {
@@ -318,6 +323,28 @@ export function WebTerminalDialog({
             通过中心服务器临时 Ops 通道直连边缘服务器交互式 Shell，受限时长 TTL 与审计日志管控。
           </DialogDescription>
         </DialogHeader>
+
+        <Alert>
+          <ShieldAlertIcon />
+          <AlertTitle>双开关安全提示</AlertTitle>
+          <AlertDescription className="flex flex-col gap-2">
+            <span>
+              为防止单侧失守，远程终端需<strong>同时</strong>满足：1) 中心面板已开启该节点的「允许远程运维」；2) 目标边缘服务器本地配置文件中已放行{" "}
+              <code className="font-mono">ALLOW_OPS_SSH=true</code>。若连接被拒绝，可在目标服务器上执行以下命令一键放行：
+            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-2.5 py-1.5">
+              <code className="font-mono text-xs break-all">
+                {EDGE_ALLOW_OPS_SSH_COMMAND}
+              </code>
+              <CopyButton
+                value={EDGE_ALLOW_OPS_SSH_COMMAND}
+                label="复制命令"
+                size="xs"
+                successMessage="已复制边缘放行命令"
+              />
+            </div>
+          </AlertDescription>
+        </Alert>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">

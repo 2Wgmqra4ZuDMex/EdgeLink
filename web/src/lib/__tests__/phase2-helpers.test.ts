@@ -7,13 +7,16 @@ import {
   buildReverseTunnelDefaults,
   buildWizardRequestPayload,
   createDefaultWizardDraft,
+  listEntryNginxHttpsDomains,
   parseDNSSettings,
+  resolveInboundDefaultsForMachine,
+  resolveMachineCreateDefaults,
   validateReverseTunnelDraft,
   validateWildcardSNI,
   validateWizardDomainAgainstCert,
   validateWizardStep,
 } from "../phase2-helpers.ts";
-import type { CertificateView } from "../../types/api.ts";
+import type { CertificateView, NginxConfig } from "../../types/api.ts";
 
 test("parseDNSSettings and buildDNSSettingsJSON apply Go compiler defaults and clamping", () => {
   assert.deepEqual(parseDNSSettings(""), {
@@ -462,4 +465,206 @@ test("validateWizardDomainAgainstCert accepts trailing-dot wildcard cert SANs", 
     "*.example.com.",
   ]);
   assert.equal(apexRes.valid, false);
+});
+
+test("buildReverseTunnelDefaults defaults to wss_yamux, supports Nginx 443 hidden path, and supports quic_mux", () => {
+  const nginxSites: Pick<
+    NginxConfig,
+    "id" | "machine_id" | "kind" | "domains" | "listen_ports" | "enabled"
+  >[] = [
+    {
+      id: "ngx-1",
+      machine_id: "m-entry",
+      kind: "http_site",
+      domains: ["*.example.com", "dls.mozheyu.top"],
+      listen_ports: [443, 80],
+      enabled: true,
+    },
+    {
+      id: "ngx-disabled",
+      machine_id: "m-entry",
+      kind: "http_site",
+      domains: ["disabled.mozheyu.top"],
+      listen_ports: [443],
+      enabled: false,
+    },
+    {
+      id: "ngx-stream",
+      machine_id: "m-entry",
+      kind: "stream_sni",
+      domains: ["stream.mozheyu.top"],
+      listen_ports: [443],
+      enabled: true,
+    },
+  ];
+
+  assert.deepEqual(listEntryNginxHttpsDomains("m-entry", nginxSites), [
+    "dls.mozheyu.top",
+  ]);
+
+  const defaultWss = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-hy2", listen_port: 18443, tag: "hy2-local" },
+    entryNginxSites: nginxSites,
+    existingTunnels: [
+      {
+        entry_machine_id: "m-entry",
+        entry_local_port: 18443,
+        transport: "wss_yamux",
+        entry_bind_addr: "127.0.0.1:28443",
+      },
+    ],
+  });
+  assert.equal(defaultWss.transport, "wss_yamux");
+  assert.match(
+    defaultWss.entry_listen_endpoint,
+    /^wss:\/\/dls\.mozheyu\.top\/el-tun-[0-9a-f]{16}$/,
+  );
+  assert.equal(defaultWss.entry_bind_addr, "127.0.0.1:28444");
+  assert.equal(defaultWss.tls_fingerprint, "chrome");
+  assert.equal(defaultWss.protocols, "auto");
+  assert.equal(defaultWss.entry_local_port, 18444);
+  assert.equal(validateReverseTunnelDraft(defaultWss), null);
+
+  const quicDraft = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-hy2", listen_port: 18443, tag: "hy2-local" },
+    transport: "quic_mux",
+    existingTunnels: [
+      {
+        entry_machine_id: "m-entry",
+        entry_local_port: 18443,
+        transport: "quic_mux",
+        entry_listen_endpoint: "quic://45.58.52.188:29443",
+      },
+    ],
+  });
+  assert.equal(quicDraft.transport, "quic_mux");
+  assert.equal(quicDraft.entry_listen_endpoint, "quic://45.58.52.188:29444");
+  assert.equal(quicDraft.entry_bind_addr, "");
+  assert.equal(quicDraft.protocols, "auto");
+  assert.equal(validateReverseTunnelDraft(quicDraft), null);
+});
+
+test("validateReverseTunnelDraft validates quic_mux, entry_bind_addr, protocols, tls_fingerprint, and loopback wss path", () => {
+  const base = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-1", listen_port: 10443, tag: "vless" },
+    transport: "quic_mux",
+  });
+
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...base,
+      entry_listen_endpoint: "45.58.52.188:29443",
+      protocols: "tcp_udp",
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...base,
+      entry_listen_endpoint: "wss://dls.example.com:29443",
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...base,
+      entry_listen_endpoint: "quic://dls.example.com:29443/bad",
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...base,
+      entry_bind_addr: "127.0.0.1:28443;bad",
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...base,
+      entry_bind_addr: "http://127.0.0.1:28443",
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...base,
+      protocols: "icmp" as never,
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...base,
+      tls_fingerprint: "invalid_fp",
+    }),
+    null,
+  );
+  assert.notEqual(
+    validateReverseTunnelDraft({
+      ...base,
+      transport: "wss_yamux",
+      entry_listen_endpoint: "wss://dls.example.com/",
+      entry_bind_addr: "127.0.0.1:28443",
+    }),
+    null,
+  );
+});
+
+test("resolveMachineCreateDefaults and resolveInboundDefaultsForMachine provide NAT-safe defaults", () => {
+  assert.deepEqual(resolveMachineCreateDefaults("nat_reverse"), {
+    network_mode: "nat_reverse",
+    edge_443_mode: "singbox_direct",
+    dns_mode: "system",
+    net_tune_profile: "off",
+  });
+  assert.deepEqual(resolveMachineCreateDefaults("public"), {
+    network_mode: "public",
+    edge_443_mode: "nginx_stream_sni",
+    dns_mode: "system",
+    net_tune_profile: "off",
+  });
+
+  assert.deepEqual(
+    resolveInboundDefaultsForMachine(
+      { name: "cmcc-nat", network_mode: "nat_reverse", public_ip: "" },
+      "vless",
+    ),
+    {
+      listen: "127.0.0.1",
+      tlsMode: "none",
+      autoPublishNode: false,
+      routeServerAddr: "",
+    },
+  );
+  assert.deepEqual(
+    resolveInboundDefaultsForMachine(
+      { name: "cmcc-nat", network_mode: "nat_reverse", public_ip: "" },
+      "hysteria2",
+    ),
+    {
+      listen: "127.0.0.1",
+      tlsMode: "acme_cert",
+      autoPublishNode: false,
+      routeServerAddr: "",
+    },
+  );
+  assert.deepEqual(
+    resolveInboundDefaultsForMachine(
+      { name: "dallas-pub", network_mode: "public", public_ip: "45.58.52.188" },
+      "vless",
+    ),
+    {
+      listen: "0.0.0.0",
+      tlsMode: "reality",
+      autoPublishNode: true,
+      routeServerAddr: "45.58.52.188",
+    },
+  );
 });

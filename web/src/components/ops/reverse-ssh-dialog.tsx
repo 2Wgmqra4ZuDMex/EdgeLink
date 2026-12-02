@@ -26,7 +26,10 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CopyButton } from "@/components/shared/copy-button";
 import { buildApiUrl } from "@/lib/admin-path";
 import { api } from "@/lib/api-client";
-import { buildReverseSSHProxyCommand } from "@/lib/phase2-helpers";
+import {
+  buildReverseSSHProxyCommand,
+  EDGE_ALLOW_OPS_SSH_COMMAND,
+} from "@/lib/phase2-helpers";
 import type { Machine, OpsSessionInfo } from "@/types/api";
 
 interface ReverseSSHDialogProps {
@@ -146,9 +149,23 @@ export function ReverseSSHDialog({
 
         <Alert>
           <ShieldAlertIcon />
-          <AlertTitle>安全护栏说明</AlertTitle>
-          <AlertDescription>
-            边缘节点仅允许转发至本机 <code>127.0.0.1:22</code>，单次凭据有效期严格受限于 60–3600 秒，所有会话自动记入审计日志。
+          <AlertTitle>双开关安全提示与护栏</AlertTitle>
+          <AlertDescription className="flex flex-col gap-2">
+            <span>
+              边缘节点仅允许转发至本机 <code className="font-mono">127.0.0.1:22</code>，凭据有效期受限于 60–3600 秒并自动记入审计日志。发起会话需<strong>同时</strong>在面板开启「允许远程运维」，并在边缘服务器本地环境文件中启用{" "}
+              <code className="font-mono">ALLOW_OPS_SSH=true</code>：
+            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-2.5 py-1.5">
+              <code className="font-mono text-xs break-all">
+                {EDGE_ALLOW_OPS_SSH_COMMAND}
+              </code>
+              <CopyButton
+                value={EDGE_ALLOW_OPS_SSH_COMMAND}
+                label="复制放行命令"
+                size="xs"
+                successMessage="已复制边缘放行命令"
+              />
+            </div>
           </AlertDescription>
         </Alert>
 

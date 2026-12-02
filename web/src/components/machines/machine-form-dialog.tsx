@@ -38,6 +38,7 @@ import {
   buildDNSSettingsJSON,
   DEFAULT_DNS_SETTINGS,
   parseDNSSettings,
+  resolveMachineCreateDefaults,
 } from "@/lib/phase2-helpers";
 import type {
   CreateMachineResponse,
@@ -45,6 +46,7 @@ import type {
   DNSPreviewResponse,
   Edge443Mode,
   Machine,
+  NetTuneProfile,
   NetworkMode,
 } from "@/types/api";
 
@@ -69,7 +71,9 @@ export function MachineFormDialog({
   const [publicIP, setPublicIP] = useState("");
   const [networkMode, setNetworkMode] = useState<NetworkMode>("public");
   const [edge443Mode, setEdge443Mode] = useState<Edge443Mode>("nginx_stream_sni");
+  const [nat443OverrideOpen, setNat443OverrideOpen] = useState(false);
   const [dnsMode, setDnsMode] = useState<DNSMode>("system");
+  const [netTuneProfile, setNetTuneProfile] = useState<NetTuneProfile>("off");
   const [opsSSHEnabled, setOpsSSHEnabled] = useState(false);
 
   // Unbound DNS graphical settings
@@ -110,7 +114,9 @@ export function MachineFormDialog({
       setPublicIP(machine.public_ip);
       setNetworkMode(machine.network_mode);
       setEdge443Mode(machine.edge_443_mode);
+      setNat443OverrideOpen(false);
       setDnsMode(machine.dns_mode);
+      setNetTuneProfile(machine.net_tune_profile ?? "off");
       setOpsSSHEnabled(machine.ops_ssh_enabled);
       const parsedDNS = parseDNSSettings(machine.dns_settings_json);
       setCacheLimitMB(String(parsedDNS.cache_limit_mb));
@@ -121,12 +127,15 @@ export function MachineFormDialog({
       setCustomConf(parsedDNS.custom_conf);
       setDnsAdvancedOpen(parsedDNS.custom_conf.trim().length > 0);
     } else {
+      const defaults = resolveMachineCreateDefaults("public");
       setName("");
       setRegion("");
       setPublicIP("");
-      setNetworkMode("public");
-      setEdge443Mode("nginx_stream_sni");
-      setDnsMode("system");
+      setNetworkMode(defaults.network_mode);
+      setEdge443Mode(defaults.edge_443_mode);
+      setNat443OverrideOpen(false);
+      setDnsMode(defaults.dns_mode);
+      setNetTuneProfile(defaults.net_tune_profile);
       setOpsSSHEnabled(false);
       setCacheLimitMB(String(DEFAULT_DNS_SETTINGS.cache_limit_mb));
       setEdnsBufferSize(String(DEFAULT_DNS_SETTINGS.edns_buffer_size));
@@ -199,6 +208,7 @@ export function MachineFormDialog({
           dnsMode === "unbound_local"
             ? buildCurrentDNSSettingsJSON()
             : machine?.dns_settings_json || "{}",
+        net_tune_profile: netTuneProfile,
         ops_ssh_enabled: opsSSHEnabled,
       };
       if (machine) {
@@ -224,18 +234,18 @@ export function MachineFormDialog({
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle>{isEdit ? "编辑边缘节点" : "新增边缘节点"}</DialogTitle>
+            <DialogTitle>{isEdit ? "编辑边缘服务器" : "新增边缘服务器"}</DialogTitle>
             <DialogDescription>
               {isEdit
-                ? "修改边缘节点配置将自动递增期望版本并下发增量同步。"
-                : "创建边缘节点后将生成一次性 machine_token 用于裸机接入。"}
+                ? "修改边缘服务器配置后将自动递增配置版本并下发增量同步。"
+                : "创建边缘服务器后将生成一次性接入密钥，用于一键安装边缘节点客户端。"}
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
             <FieldGroup>
               <Field>
-                <FieldLabel htmlFor="machine-name">节点名称</FieldLabel>
+                <FieldLabel htmlFor="machine-name">服务器名称</FieldLabel>
                 <Input
                   id="machine-name"
                   value={name}
@@ -247,63 +257,114 @@ export function MachineFormDialog({
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field>
-                  <FieldLabel htmlFor="machine-region">区域标识 (Region)</FieldLabel>
+                  <FieldLabel htmlFor="machine-region">地区标签</FieldLabel>
                   <Input
                     id="machine-region"
                     value={region}
                     onChange={(e) => setRegion(e.target.value)}
-                    placeholder="例如: HK / US / JP"
+                    placeholder="例如: 香港 / 美国 / 日本"
                   />
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="machine-ip">公网 IP / 域名</FieldLabel>
+                  <FieldLabel htmlFor="machine-ip">公网 IP 或域名</FieldLabel>
                   <Input
                     id="machine-ip"
                     value={publicIP}
                     onChange={(e) => setPublicIP(e.target.value)}
-                    placeholder="无公网 IP 可留空"
+                    placeholder="NAT 无公网 IP 可留空"
                   />
                 </Field>
               </div>
 
               <Field>
-                <FieldTitle id="network-mode-label">网络模式 (network_mode)</FieldTitle>
+                <FieldTitle id="network-mode-label">接入网络类型</FieldTitle>
                 <ToggleGroup
                   aria-labelledby="network-mode-label"
                   variant="outline"
                   spacing={2}
                   value={[networkMode]}
                   onValueChange={(vals) => {
-                    if (vals[0]) {
-                      setNetworkMode(vals[0] as NetworkMode);
+                    const nextMode = vals[0] as NetworkMode | undefined;
+                    if (!nextMode) {
+                      return;
+                    }
+                    setNetworkMode(nextMode);
+                    if (!isEdit) {
+                      const defaults = resolveMachineCreateDefaults(nextMode);
+                      setEdge443Mode(defaults.edge_443_mode);
+                      setNat443OverrideOpen(false);
                     }
                   }}
                 >
-                  <ToggleGroupItem value="public">公网直连 (public)</ToggleGroupItem>
-                  <ToggleGroupItem value="nat_reverse">NAT 反向中转 (nat_reverse)</ToggleGroupItem>
+                  <ToggleGroupItem value="public">公网直连（有独立公网 IP）</ToggleGroupItem>
+                  <ToggleGroupItem value="nat_reverse">NAT 反向中转（无公网 IP）</ToggleGroupItem>
                 </ToggleGroup>
               </Field>
 
-              <Field>
-                <FieldTitle id="edge-443-label">443 端口模式 (edge_443_mode)</FieldTitle>
-                <ToggleGroup
-                  aria-labelledby="edge-443-label"
-                  variant="outline"
-                  spacing={2}
-                  value={[edge443Mode]}
-                  onValueChange={(vals) => {
-                    if (vals[0]) {
-                      setEdge443Mode(vals[0] as Edge443Mode);
-                    }
-                  }}
-                >
-                  <ToggleGroupItem value="nginx_stream_sni">Nginx SNI 分流</ToggleGroupItem>
-                  <ToggleGroupItem value="singbox_direct">sing-box 直管</ToggleGroupItem>
-                </ToggleGroup>
-              </Field>
+              {networkMode === "nat_reverse" && !isEdit ? (
+                <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3 text-xs">
+                  <div className="text-muted-foreground">
+                    NAT 反向中转节点无需公网 443 分流，已自动设为「代理核心直接监听（回环端口）」，通过反向隧道与入口服务器对接。
+                  </div>
+                  <Collapsible
+                    open={nat443OverrideOpen}
+                    onOpenChange={setNat443OverrideOpen}
+                  >
+                    <CollapsibleTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="w-fit px-1.5 text-muted-foreground"
+                        />
+                      }
+                    >
+                      <ChevronDownIcon
+                        data-icon="inline-start"
+                        className={`transition-transform ${nat443OverrideOpen ? "rotate-180" : ""}`}
+                      />
+                      高级调整：手动更改 443 端口接管方式
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="pt-2">
+                      <ToggleGroup
+                        variant="outline"
+                        spacing={2}
+                        value={[edge443Mode]}
+                        onValueChange={(vals) => {
+                          if (vals[0]) {
+                            setEdge443Mode(vals[0] as Edge443Mode);
+                          }
+                        }}
+                      >
+                        <ToggleGroupItem value="nginx_stream_sni">Nginx 443 分流</ToggleGroupItem>
+                        <ToggleGroupItem value="singbox_direct">代理核心直管</ToggleGroupItem>
+                      </ToggleGroup>
+                    </CollapsibleContent>
+                  </Collapsible>
+                </div>
+              ) : (
+                <Field>
+                  <FieldTitle id="edge-443-label">443 端口接管方式</FieldTitle>
+                  <ToggleGroup
+                    aria-labelledby="edge-443-label"
+                    variant="outline"
+                    spacing={2}
+                    value={[edge443Mode]}
+                    onValueChange={(vals) => {
+                      if (vals[0]) {
+                        setEdge443Mode(vals[0] as Edge443Mode);
+                      }
+                    }}
+                  >
+                    <ToggleGroupItem value="nginx_stream_sni">Nginx 443 伪装与分流（推荐）</ToggleGroupItem>
+                    <ToggleGroupItem value="singbox_direct">代理核心直接监听</ToggleGroupItem>
+                  </ToggleGroup>
+                </Field>
+              )}
 
               <Field>
-                <FieldTitle id="dns-mode-label">出口 DNS 模式 (dns_mode)</FieldTitle>
+                <FieldTitle id="dns-mode-label">出口域名解析方式</FieldTitle>
                 <ToggleGroup
                   aria-labelledby="dns-mode-label"
                   variant="outline"
@@ -315,9 +376,11 @@ export function MachineFormDialog({
                     }
                   }}
                 >
-                  <ToggleGroupItem value="system">system</ToggleGroupItem>
-                  <ToggleGroupItem value="unbound_local">unbound_local (127.0.0.1:53)</ToggleGroupItem>
-                  <ToggleGroupItem value="knot_local">knot_local</ToggleGroupItem>
+                  <ToggleGroupItem value="system">跟随系统 DNS</ToggleGroupItem>
+                  <ToggleGroupItem value="unbound_local">本机安全递归解析（Unbound）</ToggleGroupItem>
+                  {isEdit && machine?.dns_mode === "knot_local" ? (
+                    <ToggleGroupItem value="knot_local">Knot（旧版兼容）</ToggleGroupItem>
+                  ) : null}
                 </ToggleGroup>
               </Field>
 
@@ -326,10 +389,10 @@ export function MachineFormDialog({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-col">
                       <span className="text-sm font-medium">
-                        Unbound 本地递归 DNS 参数
+                        本地递归解析参数
                       </span>
                       <span className="text-xs text-muted-foreground">
-                        边缘节点将仅在 127.0.0.1:53 监听，供 sing-box 出站本地递归解析。
+                        仅在本机 127.0.0.1:53 监听，为代理出站提供独立无污染的本机递归 DNS 解析。
                       </span>
                     </div>
                     {isEdit ? (
@@ -340,7 +403,7 @@ export function MachineFormDialog({
                         onClick={() => void handlePreviewDNS()}
                       >
                         <EyeIcon data-icon="inline-start" />
-                        预览 Unbound 配置
+                        预览解析配置
                       </Button>
                     ) : null}
                   </div>
@@ -348,7 +411,7 @@ export function MachineFormDialog({
                   <div className="grid gap-3 sm:grid-cols-2">
                     <Field>
                       <FieldLabel htmlFor="dns-cache-limit">
-                        缓存上限 (MB, 8–256)
+                        缓存内存上限 (MB, 8–256)
                       </FieldLabel>
                       <Input
                         id="dns-cache-limit"
@@ -361,7 +424,7 @@ export function MachineFormDialog({
                     </Field>
                     <Field>
                       <FieldLabel htmlFor="dns-edns-buffer">
-                        EDNS 缓冲大小 (512–4096)
+                        UDP 分片缓冲上限 (512–4096)
                       </FieldLabel>
                       <Input
                         id="dns-edns-buffer"
@@ -377,7 +440,7 @@ export function MachineFormDialog({
                   <div className="grid gap-3 sm:grid-cols-3">
                     <Field orientation="horizontal">
                       <FieldContent>
-                        <FieldLabel htmlFor="dns-do-ip6">启用 IPv6 (do-ip6)</FieldLabel>
+                        <FieldLabel htmlFor="dns-do-ip6">启用 IPv6 解析</FieldLabel>
                       </FieldContent>
                       <Switch
                         id="dns-do-ip6"
@@ -387,7 +450,7 @@ export function MachineFormDialog({
                     </Field>
                     <Field orientation="horizontal">
                       <FieldContent>
-                        <FieldLabel htmlFor="dns-qname-min">QNAME 最小化</FieldLabel>
+                        <FieldLabel htmlFor="dns-qname-min">隐私最小化查询</FieldLabel>
                       </FieldContent>
                       <Switch
                         id="dns-qname-min"
@@ -399,7 +462,7 @@ export function MachineFormDialog({
                     </Field>
                     <Field orientation="horizontal">
                       <FieldContent>
-                        <FieldLabel htmlFor="dns-prefetch">热点预取 (prefetch)</FieldLabel>
+                        <FieldLabel htmlFor="dns-prefetch">热点域名预取</FieldLabel>
                       </FieldContent>
                       <Switch
                         id="dns-prefetch"
@@ -427,12 +490,12 @@ export function MachineFormDialog({
                         data-icon="inline-start"
                         className={`transition-transform ${dnsAdvancedOpen ? "rotate-180" : ""}`}
                       />
-                      高级模式：自定义 Unbound 白名单指令 (custom_conf)
+                      高级模式：自定义安全调优参数
                     </CollapsibleTrigger>
                     <CollapsibleContent className="pt-2">
                       <Field>
                         <FieldLabel htmlFor="dns-custom-conf">
-                          自定义安全调优指令 (每行 key: value)
+                          自定义白名单解析指令（每行一条 键: 值）
                         </FieldLabel>
                         <Textarea
                           id="dns-custom-conf"
@@ -443,7 +506,7 @@ export function MachineFormDialog({
                           placeholder={"# 仅允许安全白名单调优参数，例如:\nserve-expired: yes\nnum-threads: 2"}
                         />
                         <FieldDescription>
-                          中心服务器会对每条指令执行白名单与范围校验，禁止覆盖 interface/port/access-control 等核心隔离项。
+                          中心服务器会对每条指令执行白名单与安全范围校验，禁止修改监听地址或访问控制隔离项。
                         </FieldDescription>
                       </Field>
                     </CollapsibleContent>
@@ -451,11 +514,33 @@ export function MachineFormDialog({
                 </div>
               ) : null}
 
+              <Field>
+                <FieldTitle id="net-tune-label">网络性能调优</FieldTitle>
+                <ToggleGroup
+                  aria-labelledby="net-tune-label"
+                  variant="outline"
+                  spacing={2}
+                  value={[netTuneProfile]}
+                  onValueChange={(vals) => {
+                    if (vals[0]) {
+                      setNetTuneProfile(vals[0] as NetTuneProfile);
+                    }
+                  }}
+                >
+                  <ToggleGroupItem value="off">关闭（系统默认）</ToggleGroupItem>
+                  <ToggleGroupItem value="bbr_fq">标准均衡（BBR + FQ，推荐）</ToggleGroupItem>
+                  <ToggleGroupItem value="bbr_cake">抗拥堵低延迟（BBR + CAKE）</ToggleGroupItem>
+                </ToggleGroup>
+                <FieldDescription>
+                  免换内核、免重启，边缘节点按可用内存自动计算安全缓冲并原子回滚保护；若内核不支持 CAKE 会自动降级为 FQ。
+                </FieldDescription>
+              </Field>
+
               <Field orientation="horizontal">
                 <FieldContent>
-                  <FieldLabel htmlFor="machine-ops-ssh">允许按需反向运维 SSH</FieldLabel>
+                  <FieldLabel htmlFor="machine-ops-ssh">允许远程运维终端与临时 SSH</FieldLabel>
                   <FieldDescription>
-                    仅绑定 127.0.0.1:22，默认关闭，开启后受限时长 TTL 审计管控。
+                    仅连接本机安全回环 SSH（127.0.0.1:22），默认关闭；需与边缘节点本地环境开关同时开启才可建立会话。
                   </FieldDescription>
                 </FieldContent>
                 <Switch

@@ -1,6 +1,7 @@
 export type NetworkMode = "public" | "nat_reverse";
 export type Edge443Mode = "nginx_stream_sni" | "singbox_direct";
 export type DNSMode = "system" | "unbound_local" | "knot_local";
+export type NetTuneProfile = "off" | "bbr_fq" | "bbr_cake";
 export type MachineStatus = "online" | "offline";
 
 export type InboundProtocol = "vless" | "hysteria2" | "trojan";
@@ -19,6 +20,7 @@ export interface Machine {
   edge_443_mode: Edge443Mode;
   dns_mode: DNSMode;
   dns_settings_json?: string;
+  net_tune_profile?: NetTuneProfile;
   ops_ssh_enabled: boolean;
   status: MachineStatus;
   capabilities_json: string;
@@ -64,6 +66,11 @@ export interface MachineTelemetry {
   active_conns?: number;
   applied_version?: number;
   tunnels?: TunnelTelemetry[];
+  net_tune_profile?: NetTuneProfile | string;
+  net_tune_cc?: string;
+  net_tune_qdisc?: string;
+  net_tune_rmem_max?: number;
+  net_tune_note?: string;
 }
 
 export interface DNSSettings {
@@ -541,7 +548,8 @@ export interface RouteRulePayload {
   enabled?: boolean;
 }
 
-export type TunnelTransport = "wireguard" | "wss_yamux";
+export type TunnelTransport = "wireguard" | "wss_yamux" | "quic_mux";
+export type TunnelProtocolMode = "auto" | "tcp" | "udp" | "tcp_udp";
 
 export interface ReverseTunnel {
   id: string;
@@ -550,8 +558,12 @@ export interface ReverseTunnel {
   target_machine_id: string;
   transport: TunnelTransport;
   entry_listen_endpoint: string;
+  entry_bind_addr?: string;
   entry_local_port: number;
   target_inbound_id: string;
+  certificate_id?: string | null;
+  protocols?: TunnelProtocolMode;
+  tls_fingerprint?: string;
   status: string;
   latency_ms: number;
   last_connected_at?: string;
@@ -566,8 +578,12 @@ export interface ReverseTunnelPayload {
   target_machine_id: string;
   transport: TunnelTransport;
   entry_listen_endpoint: string;
+  entry_bind_addr?: string;
   entry_local_port: number;
   target_inbound_id: string;
+  certificate_id?: string | null;
+  protocols?: TunnelProtocolMode;
+  tls_fingerprint?: string;
   enabled?: boolean;
 }
 

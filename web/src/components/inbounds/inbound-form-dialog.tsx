@@ -50,6 +50,7 @@ import {
   buildStructuredTransport as buildTransportObj,
   supportsStructuredTransport,
 } from "@/lib/inbound-transport";
+import { resolveInboundDefaultsForMachine } from "@/lib/phase2-helpers";
 import type {
   CertificateView,
   Inbound,
@@ -358,16 +359,17 @@ export function InboundFormDialog({
     } else {
       const initMachId = defaultMachineId || machines[0]?.id || "";
       const initMach = machines.find((m) => m.id === initMachId);
+      const natDefaults = resolveInboundDefaultsForMachine(initMach, "vless");
       setMachineId(initMachId);
-      setTag("vless-reality-443");
+      setTag(initMach?.network_mode === "nat_reverse" ? "vless-nat-10443" : "vless-reality-443");
       setProtocol("vless");
-      setListen("0.0.0.0");
-      setListenPort("443");
-      setTlsMode("reality");
+      setListen(natDefaults.listen);
+      setListenPort(initMach?.network_mode === "nat_reverse" ? "10443" : "443");
+      setTlsMode(natDefaults.tlsMode);
       setCertificateId("");
       setEnabled(true);
 
-      setFlow("xtls-rprx-vision");
+      setFlow(initMach?.network_mode === "nat_reverse" ? "" : "xtls-rprx-vision");
       setServerName("www.microsoft.com");
       setHandshakePort("443");
       setPrivateKey("");
@@ -385,9 +387,9 @@ export function InboundFormDialog({
       setPortHopping("");
       setHopInterval("30");
 
-      setAutoPublishNode(true);
+      setAutoPublishNode(natDefaults.autoPublishNode);
       setRouteName(initMach ? `${initMach.name}-vless` : "");
-      setRouteServerAddr(initMach?.public_ip ?? "");
+      setRouteServerAddr(natDefaults.routeServerAddr);
       setRouteRate("1");
       setSelectedGroupIds(groups.length > 0 ? [groups[0].id] : []);
 
@@ -401,46 +403,74 @@ export function InboundFormDialog({
     }
   }, [open, inbound, machines, groups, defaultMachineId]);
 
+  const selectedMachine = useMemo(
+    () => machines.find((item) => item.id === machineId) ?? null,
+    [machines, machineId],
+  );
+  const isNATMachine = selectedMachine?.network_mode === "nat_reverse";
+
   const handleMachineSelect = (nextMachId: string) => {
     setMachineId(nextMachId);
     if (!isEdit) {
-      const m = machines.find((item) => item.id === nextMachId);
+      const m = machines.find((item) => item.id === nextMachId) ?? null;
+      const defaults = resolveInboundDefaultsForMachine(m, protocol);
+      setListen(defaults.listen);
+      setTlsMode(defaults.tlsMode);
+      setAutoPublishNode(defaults.autoPublishNode);
+      setRouteServerAddr(defaults.routeServerAddr);
       if (m) {
         setRouteName(`${m.name}-${protocol}`);
-        setRouteServerAddr(m.public_ip || "");
+        if (m.network_mode === "nat_reverse") {
+          setFlow("");
+          if (protocol === "vless" && (tag === "vless-reality-443" || tag.startsWith("vless-"))) {
+            setTag("vless-nat-10443");
+            setListenPort("10443");
+          }
+        } else if (protocol === "vless" && tag === "vless-nat-10443") {
+          setTag("vless-reality-443");
+          setListenPort("443");
+          setFlow("xtls-rprx-vision");
+        }
       }
     }
   };
 
   const handleProtocolChange = (nextProto: InboundProtocol) => {
     setProtocol(nextProto);
-    if (!isEdit) {
-      const m = machines.find((item) => item.id === machineId);
-      if (m) {
-        setRouteName(`${m.name}-${nextProto}`);
-      }
+    const m = machines.find((item) => item.id === machineId) ?? null;
+    if (!isEdit && m) {
+      setRouteName(`${m.name}-${nextProto}`);
     }
+    const defaults = !isEdit
+      ? resolveInboundDefaultsForMachine(m, nextProto)
+      : null;
+
     if (nextProto === "hysteria2") {
       setTlsMode("acme_cert");
       if (!isEdit && (tag.startsWith("vless-") || tag.startsWith("trojan-"))) {
-        setTag("hy2-8443");
+        setTag(m?.network_mode === "nat_reverse" ? "hy2-nat-8443" : "hy2-8443");
         setListenPort("8443");
       }
     } else if (nextProto === "vless") {
-      if (tlsMode !== "reality") {
+      if (defaults) {
+        setTlsMode(defaults.tlsMode);
+        setFlow(m?.network_mode === "nat_reverse" ? "" : "xtls-rprx-vision");
+      } else if (tlsMode !== "reality") {
         setTlsMode("reality");
       }
       if (!isEdit && (tag.startsWith("hy2-") || tag.startsWith("trojan-"))) {
-        setTag("vless-reality-443");
-        setListenPort("443");
+        setTag(m?.network_mode === "nat_reverse" ? "vless-nat-10443" : "vless-reality-443");
+        setListenPort(m?.network_mode === "nat_reverse" ? "10443" : "443");
       }
     } else if (nextProto === "trojan") {
-      if (tlsMode === "reality") {
+      if (defaults) {
+        setTlsMode(defaults.tlsMode);
+      } else if (tlsMode === "reality") {
         setTlsMode("acme_cert");
       }
       if (!isEdit && (tag.startsWith("vless-") || tag.startsWith("hy2-"))) {
-        setTag("trojan-443");
-        setListenPort("443");
+        setTag(m?.network_mode === "nat_reverse" ? "trojan-nat-10443" : "trojan-443");
+        setListenPort(m?.network_mode === "nat_reverse" ? "10443" : "443");
       }
     }
   };
@@ -687,7 +717,7 @@ export function InboundFormDialog({
               </Field>
 
               <Field>
-                <FieldLabel htmlFor="inbound-tag">入站 Tag</FieldLabel>
+                <FieldLabel htmlFor="inbound-tag">入站标识 (Tag)</FieldLabel>
                 <Input
                   id="inbound-tag"
                   value={tag}
@@ -697,6 +727,15 @@ export function InboundFormDialog({
                 />
               </Field>
             </div>
+
+            {isNATMachine && !isEdit ? (
+              <Alert>
+                <AlertTitle>已应用 NAT 反向中转推荐默认值</AlertTitle>
+                <AlertDescription className="text-xs">
+                  当前服务器为「NAT 反向中转」模式，已自动将监听地址设为本机回环 <code className="font-mono">127.0.0.1</code>、关闭直连订阅自动发布，并将 VLESS / Trojan 内层设为「无 TLS（隧道内网推荐）」以减少冗余握手；Hysteria2 会自动使用节点内置自签证书供隧道内部加密对接。
+                </AlertDescription>
+              </Alert>
+            ) : null}
 
             <Field>
               <FieldTitle id="inbound-protocol-label">协议类型</FieldTitle>
@@ -742,7 +781,7 @@ export function InboundFormDialog({
             </div>
 
             <Field>
-              <FieldTitle id="inbound-tls-label">TLS 模式</FieldTitle>
+              <FieldTitle id="inbound-tls-label">传输加密方式</FieldTitle>
               <ToggleGroup
                 aria-labelledby="inbound-tls-label"
                 variant="outline"
@@ -755,16 +794,16 @@ export function InboundFormDialog({
                 }}
               >
                 <ToggleGroupItem value="reality" disabled={protocol === "hysteria2"}>
-                  reality
+                  Reality 伪装
                 </ToggleGroupItem>
-                <ToggleGroupItem value="acme_cert">acme_cert</ToggleGroupItem>
+                <ToggleGroupItem value="acme_cert">TLS 证书</ToggleGroupItem>
                 <ToggleGroupItem value="none" disabled={protocol === "hysteria2"}>
-                  none
+                  无 TLS（隧道内网推荐）
                 </ToggleGroupItem>
               </ToggleGroup>
               {protocol === "hysteria2" ? (
                 <FieldDescription>
-                  Hysteria2 强制要求 acme_cert（若未指定证书路径，集群下发时将自动回退边缘节点默认自签证书）。
+                  Hysteria2 基于 QUIC 协议必须启用 TLS 证书（若留空不选证书，边缘节点将自动使用默认自签证书，中转链路会自动安全适配）。
                 </FieldDescription>
               ) : null}
             </Field>

@@ -70,6 +70,12 @@ import {
   safeJsonParse,
 } from "@/lib/format";
 import {
+  formatDNSModeLabel,
+  formatEdge443ModeLabel,
+  formatNetTuneLabel,
+  formatNetworkModeLabel,
+} from "@/lib/phase2-helpers";
+import {
   isNewerReleaseVersion,
   normalizeAgentArch,
 } from "@/lib/phase3-helpers";
@@ -342,11 +348,22 @@ export function MachinesPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1">
-                          <Badge variant="outline">{m.network_mode}</Badge>
-                          <Badge variant="outline">{m.edge_443_mode}</Badge>
-                          <Badge variant="secondary">{m.dns_mode}</Badge>
+                          <Badge variant="outline">
+                            {formatNetworkModeLabel(m.network_mode)}
+                          </Badge>
+                          <Badge variant="outline">
+                            {formatEdge443ModeLabel(m.edge_443_mode)}
+                          </Badge>
+                          <Badge variant="secondary">
+                            {formatDNSModeLabel(m.dns_mode)}
+                          </Badge>
+                          {m.net_tune_profile && m.net_tune_profile !== "off" ? (
+                            <Badge variant="secondary">
+                              {formatNetTuneLabel(m.net_tune_profile)}
+                            </Badge>
+                          ) : null}
                           {m.ops_ssh_enabled ? (
-                            <Badge variant="secondary">Ops SSH</Badge>
+                            <Badge variant="secondary">远程运维</Badge>
                           ) : null}
                         </div>
                       </TableCell>
@@ -592,6 +609,38 @@ export function MachinesPage() {
                           : "—"}
                       </span>
                     </div>
+                  </div>
+
+                  <Separator />
+
+                  <div className="flex flex-col gap-2">
+                    <h3 className="font-medium">网络调优状态</h3>
+                    <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
+                      <span className="text-muted-foreground">调优方案</span>
+                      <span>
+                        {formatNetTuneLabel(
+                          telemetry.net_tune_profile || inspecting.net_tune_profile,
+                        )}
+                      </span>
+                      <span className="text-muted-foreground">拥塞控制算法</span>
+                      <span className="font-mono">{telemetry.net_tune_cc || "—"}</span>
+                      <span className="text-muted-foreground">排队队列</span>
+                      <span className="font-mono">{telemetry.net_tune_qdisc || "—"}</span>
+                      <span className="text-muted-foreground">缓冲区上限</span>
+                      <span>
+                        {telemetry.net_tune_rmem_max
+                          ? formatBytes(telemetry.net_tune_rmem_max)
+                          : "—"}
+                      </span>
+                    </div>
+                    {telemetry.net_tune_note ? (
+                      <Alert>
+                        <AlertTitle>降级或运行提示</AlertTitle>
+                        <AlertDescription className="text-xs">
+                          {telemetry.net_tune_note}
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
                   </div>
 
                   {telemetry.tunnels && telemetry.tunnels.length > 0 ? (

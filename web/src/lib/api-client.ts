@@ -29,6 +29,7 @@ import type {
   Inbound,
   Machine,
   MachineControlAction,
+  NetTuneProfile,
   NetworkMode,
   NginxConfig,
   NginxKind,
@@ -180,6 +181,7 @@ export interface MachinePayload {
   edge_443_mode?: Edge443Mode;
   dns_mode?: DNSMode;
   dns_settings_json?: string;
+  net_tune_profile?: NetTuneProfile;
   ops_ssh_enabled?: boolean;
 }
 

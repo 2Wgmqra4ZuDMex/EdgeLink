@@ -3,11 +3,17 @@ import type {
   CertificateView,
   DNSMode,
   DNSSettings,
+  Edge443Mode,
   Inbound,
+  InboundProtocol,
   Machine,
+  NetTuneProfile,
+  NetworkMode,
+  NginxConfig,
   ReverseTunnel,
   ReverseTunnelPayload,
   TLSMode,
+  TunnelProtocolMode,
   TunnelTransport,
   WizardEntryForwardMode,
   WizardRequest,
@@ -124,6 +130,9 @@ export function buildDNSSettingsJSON(input: Partial<DNSSettings>): string {
   return JSON.stringify(payload);
 }
 
+export const EDGE_ALLOW_OPS_SSH_COMMAND =
+  "sudo sed -i '/^ALLOW_OPS_SSH=/d' /etc/edgelink-agent/agent.env && echo 'ALLOW_OPS_SSH=true' | sudo tee -a /etc/edgelink-agent/agent.env && sudo systemctl restart edgelink-agent";
+
 export function buildOpsWebSocketUrl(
   wsPath: string,
   ticket?: string,
@@ -175,7 +184,28 @@ function formatHostForPort(rawHost: string): string {
   return host;
 }
 
-function extractWireGuardEndpointPort(endpoint?: string): number | null {
+const UNSAFE_TUNNEL_STR_RE = /[\u0000-\u001F\u007F\s;{}'"\\`#$]/;
+const VALID_TLS_FINGERPRINTS = new Set([
+  "",
+  "chrome",
+  "firefox",
+  "safari",
+  "ios",
+  "android",
+  "edge",
+  "randomized",
+]);
+const VALID_TUNNEL_PROTOCOLS = new Set<TunnelProtocolMode>([
+  "auto",
+  "tcp",
+  "udp",
+  "tcp_udp",
+]);
+
+function extractEndpointPortWithSchemes(
+  endpoint: string | undefined,
+  allowedSchemes: readonly string[],
+): number | null {
   const raw = endpoint?.trim() ?? "";
   if (!raw) {
     return null;
@@ -184,7 +214,7 @@ function extractWireGuardEndpointPort(endpoint?: string): number | null {
   if (raw.includes("://")) {
     const idx = raw.indexOf("://");
     const scheme = raw.slice(0, idx).toLowerCase();
-    if (scheme !== "wg" && scheme !== "udp") {
+    if (!allowedSchemes.includes(scheme)) {
       return null;
     }
     hostPort = raw.slice(idx + 3);
@@ -197,20 +227,127 @@ function extractWireGuardEndpointPort(endpoint?: string): number | null {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
 }
 
+function extractWireGuardEndpointPort(endpoint?: string): number | null {
+  return extractEndpointPortWithSchemes(endpoint, ["wg", "udp"]);
+}
+
+function extractQuicEndpointPort(endpoint?: string): number | null {
+  return extractEndpointPortWithSchemes(endpoint, ["quic"]);
+}
+
+function extractLoopbackBindPort(bindAddr?: string): number | null {
+  const raw = bindAddr?.trim() ?? "";
+  if (!raw) {
+    return null;
+  }
+  let hostPort = raw;
+  if (raw.includes("://")) {
+    const idx = raw.indexOf("://");
+    const scheme = raw.slice(0, idx).toLowerCase();
+    if (scheme !== "http" && scheme !== "ws") {
+      return null;
+    }
+    hostPort = raw.slice(idx + 3);
+  }
+  const match = hostPort.match(/^(\[[^\]]+\]|[^:/?#]+):(\d+)$/);
+  if (!match) {
+    return null;
+  }
+  const host = match[1].replace(/^\[|\]$/g, "").trim().toLowerCase();
+  const port = Number(match[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
+    return port;
+  }
+  return null;
+}
+
+export function isLoopbackTunnelBindAddr(bindAddr?: string): boolean {
+  return extractLoopbackBindPort(bindAddr) !== null;
+}
+
+export function generateTunnelWsPath(): string {
+  const bytes = new Uint8Array(8);
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `/el-tun-${hex}`;
+}
+
+export function listEntryNginxHttpsDomains(
+  entryMachineId: string,
+  nginxConfigs?: readonly Pick<
+    NginxConfig,
+    "id" | "machine_id" | "kind" | "domains" | "listen_ports" | "enabled"
+  >[],
+): string[] {
+  if (!nginxConfigs || nginxConfigs.length === 0) {
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const cfg of nginxConfigs) {
+    if (cfg.enabled === false) {
+      continue;
+    }
+    if (entryMachineId && cfg.machine_id !== entryMachineId) {
+      continue;
+    }
+    if (cfg.kind !== "http_site") {
+      continue;
+    }
+    if (
+      Array.isArray(cfg.listen_ports) &&
+      cfg.listen_ports.length > 0 &&
+      !cfg.listen_ports.includes(443)
+    ) {
+      continue;
+    }
+    for (const rawDomain of cfg.domains ?? []) {
+      const clean = rawDomain.trim().replace(/\.+$/, "").toLowerCase();
+      if (!clean || clean.includes("*")) {
+        continue;
+      }
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
 export function buildReverseTunnelDefaults(params: {
   entryMachine?: Pick<Machine, "id" | "name" | "public_ip"> | null;
   targetMachine?: Pick<Machine, "id" | "name"> | null;
   targetInbound?: Pick<Inbound, "id" | "listen_port" | "tag"> | null;
   transport?: TunnelTransport;
+  entryNginxSites?: readonly Pick<
+    NginxConfig,
+    "id" | "machine_id" | "kind" | "domains" | "listen_ports" | "enabled"
+  >[];
+  entrySiteDomain?: string;
   existingTunnels?: readonly (Pick<
     ReverseTunnel,
     "entry_machine_id" | "entry_local_port"
   > &
-    Partial<Pick<ReverseTunnel, "transport" | "entry_listen_endpoint">>)[];
+    Partial<
+      Pick<
+        ReverseTunnel,
+        "transport" | "entry_listen_endpoint" | "entry_bind_addr"
+      >
+    >)[];
 }): ReverseTunnelPayload {
   const entryMachineId = params.entryMachine?.id ?? "";
   const targetMachineId = params.targetMachine?.id ?? "";
-  const transport: TunnelTransport = params.transport ?? "wireguard";
+  const transport: TunnelTransport = params.transport ?? "wss_yamux";
 
   const entryTunnels = (params.existingTunnels ?? []).filter(
     (t) => !entryMachineId || t.entry_machine_id === entryMachineId,
@@ -223,25 +360,71 @@ export function buildReverseTunnelDefaults(params: {
   }
 
   const usedWireGuardPorts = new Set<number>();
+  const usedQuicPorts = new Set<number>();
+  const usedLoopbackBindPorts = new Set<number>();
   for (const t of entryTunnels) {
-    if (t.transport && t.transport !== "wireguard") {
-      continue;
+    if (!t.transport || t.transport === "wireguard") {
+      const wgPort = extractWireGuardEndpointPort(t.entry_listen_endpoint);
+      if (wgPort !== null) {
+        usedWireGuardPorts.add(wgPort);
+      }
     }
-    const wgPort = extractWireGuardEndpointPort(t.entry_listen_endpoint);
-    if (wgPort !== null) {
-      usedWireGuardPorts.add(wgPort);
+    if (t.transport === "quic_mux") {
+      const qPort = extractQuicEndpointPort(t.entry_listen_endpoint);
+      if (qPort !== null) {
+        usedQuicPorts.add(qPort);
+      }
+    }
+    const lbPort = extractLoopbackBindPort(t.entry_bind_addr);
+    if (lbPort !== null) {
+      usedLoopbackBindPorts.add(lbPort);
     }
   }
+
   let wireGuardPort = 51820;
   while (usedWireGuardPorts.has(wireGuardPort) && wireGuardPort < 65535) {
     wireGuardPort += 1;
   }
 
+  let quicPort = 29443;
+  while (usedQuicPorts.has(quicPort) && quicPort < 65535) {
+    quicPort += 1;
+  }
+
+  let loopbackBindPort = 28443;
+  while (
+    (usedLoopbackBindPorts.has(loopbackBindPort) ||
+      loopbackBindPort === entryLocalPort) &&
+    loopbackBindPort < 65535
+  ) {
+    loopbackBindPort += 1;
+  }
+
   const host = formatHostForPort(params.entryMachine?.public_ip ?? "");
-  const entryListenEndpoint =
-    transport === "wss_yamux"
-      ? `wss://${host}:8443/tunnel`
-      : `${host}:${wireGuardPort}`;
+  const availableNginxDomains = listEntryNginxHttpsDomains(
+    entryMachineId,
+    params.entryNginxSites,
+  );
+  const selectedSiteDomain =
+    params.entrySiteDomain?.trim() || availableNginxDomains[0] || "";
+
+  let entryListenEndpoint = "";
+  let entryBindAddr = "";
+  let tlsFingerprint = "";
+
+  if (transport === "wss_yamux") {
+    tlsFingerprint = "chrome";
+    if (selectedSiteDomain) {
+      entryListenEndpoint = `wss://${selectedSiteDomain}${generateTunnelWsPath()}`;
+      entryBindAddr = `127.0.0.1:${loopbackBindPort}`;
+    } else {
+      entryListenEndpoint = `wss://${host}:8443/tunnel`;
+    }
+  } else if (transport === "quic_mux") {
+    entryListenEndpoint = `quic://${host}:${quicPort}`;
+  } else {
+    entryListenEndpoint = `${host}:${wireGuardPort}`;
+  }
 
   const entrySlug = (params.entryMachine?.name || "entry").trim();
   const targetSlug = (params.targetMachine?.name || "target").trim();
@@ -252,8 +435,11 @@ export function buildReverseTunnelDefaults(params: {
     target_machine_id: targetMachineId,
     transport,
     entry_listen_endpoint: entryListenEndpoint,
+    entry_bind_addr: entryBindAddr,
     entry_local_port: entryLocalPort,
     target_inbound_id: params.targetInbound?.id ?? "",
+    protocols: "auto",
+    tls_fingerprint: tlsFingerprint,
     enabled: true,
   };
 }
@@ -272,6 +458,35 @@ function isValidHostPort(raw: string): boolean {
   return Boolean(host) && Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
+function validateTunnelBindAddr(
+  transport: TunnelTransport,
+  bindAddr?: string,
+): string | null {
+  const raw = bindAddr?.trim() ?? "";
+  if (!raw) {
+    return null;
+  }
+  if (UNSAFE_TUNNEL_STR_RE.test(raw)) {
+    return "入口监听绑定地址包含非法字符或空格";
+  }
+  let hostPort = raw;
+  if (raw.includes("://")) {
+    if (transport !== "wss_yamux") {
+      return "仅 HTTPS/WSS 隧道的绑定地址支持 http:// 或 ws:// 前缀";
+    }
+    const idx = raw.indexOf("://");
+    const scheme = raw.slice(0, idx).toLowerCase();
+    if (scheme !== "http" && scheme !== "ws") {
+      return "HTTPS/WSS 本地绑定地址仅支持 http:// 或 ws://";
+    }
+    hostPort = raw.slice(idx + 3);
+  }
+  if (!isValidHostPort(hostPort)) {
+    return "入口绑定地址格式必须为 主机:端口（例如 127.0.0.1:28443）";
+  }
+  return null;
+}
+
 export function validateReverseTunnelDraft(
   draft: Partial<ReverseTunnelPayload>,
 ): string | null {
@@ -288,7 +503,7 @@ export function validateReverseTunnelDraft(
     return "入口边缘服务器与 NAT 目标边缘服务器不能为同一台节点";
   }
   if (!draft.target_inbound_id?.trim()) {
-    return "请选择目标节点上的 sing-box 入站";
+    return "请选择目标节点上的入站配置";
   }
 
   const port = draft.entry_local_port;
@@ -302,50 +517,188 @@ export function validateReverseTunnelDraft(
   }
 
   const transport = draft.transport;
-  if (transport !== "wireguard" && transport !== "wss_yamux") {
-    return "传输协议仅支持 wireguard 或 wss_yamux";
+  if (
+    transport !== "wireguard" &&
+    transport !== "wss_yamux" &&
+    transport !== "quic_mux"
+  ) {
+    return "传输协议仅支持 wss_yamux、quic_mux 或 wireguard";
   }
 
-  const endpoint = draft.entry_listen_endpoint?.trim() ?? "";
-  if (!endpoint) {
-    return "请输入入口监听端点";
+  if (draft.protocols !== undefined && String(draft.protocols).trim() !== "") {
+    if (!VALID_TUNNEL_PROTOCOLS.has(draft.protocols)) {
+      return "承载协议模式仅支持 auto、tcp、udp 或 tcp_udp";
+    }
   }
 
-  if (transport === "wireguard") {
-    let hostPort = endpoint;
-    if (endpoint.includes("://")) {
-      const idx = endpoint.indexOf("://");
-      const scheme = endpoint.slice(0, idx).toLowerCase();
-      if (scheme !== "wg" && scheme !== "udp") {
-        return "WireGuard 端点仅支持 host:port、wg:// 或 udp:// 格式";
+  if (draft.tls_fingerprint !== undefined) {
+    const fp = draft.tls_fingerprint.trim().toLowerCase();
+    if (!VALID_TLS_FINGERPRINTS.has(fp)) {
+      return "TLS 指纹伪装仅支持 chrome、firefox、safari、ios、android、edge 或 randomized";
+    }
+  }
+
+  const bindErr = validateTunnelBindAddr(transport, draft.entry_bind_addr);
+  if (bindErr) {
+    return bindErr;
+  }
+
+  const endpointErr = validateTunnelEndpointOnly(
+    transport,
+    draft.entry_listen_endpoint ?? "",
+  );
+  if (endpointErr) {
+    return endpointErr;
+  }
+
+  if (
+    transport === "wss_yamux" &&
+    isLoopbackTunnelBindAddr(draft.entry_bind_addr)
+  ) {
+    try {
+      const parsed = new URL((draft.entry_listen_endpoint ?? "").trim());
+      if (parsed.search || parsed.hash) {
+        return "藏在 Nginx 443 后的 WSS 端点不能包含查询参数或锚点";
       }
-      hostPort = endpoint.slice(idx + 3);
-    }
-    if (!isValidHostPort(hostPort)) {
-      return "WireGuard 端点必须包含有效主机和端口（例如 203.0.113.10:51820）";
-    }
-    return null;
-  }
-
-  try {
-    const parsed = new URL(endpoint);
-    if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
-      return "wss_yamux 端点必须使用 ws:// 或 wss:// 协议";
-    }
-    if (!parsed.hostname) {
-      return "wss_yamux 端点缺少主机名";
-    }
-    if (parsed.port) {
-      const p = Number(parsed.port);
-      if (!Number.isInteger(p) || p < 1 || p > 65535) {
-        return "wss_yamux 端点端口号无效";
+      if (!parsed.pathname || parsed.pathname === "/") {
+        return "藏在 Nginx 443 后的 WSS 端点必须指定非根路径（例如 /el-tun-xxxx）";
       }
+      if (UNSAFE_TUNNEL_STR_RE.test(parsed.pathname)) {
+        return "WSS 隐藏路径包含非法字符";
+      }
+    } catch {
+      return "WSS 端点格式无效";
     }
-  } catch {
-    return "wss_yamux 端点格式无效（例如 wss://edge.example.com:8443/tunnel）";
   }
 
   return null;
+}
+
+export function resolveMachineCreateDefaults(networkMode: NetworkMode): {
+  network_mode: NetworkMode;
+  edge_443_mode: Edge443Mode;
+  dns_mode: DNSMode;
+  net_tune_profile: NetTuneProfile;
+} {
+  return {
+    network_mode: networkMode,
+    edge_443_mode:
+      networkMode === "nat_reverse" ? "singbox_direct" : "nginx_stream_sni",
+    dns_mode: "system",
+    net_tune_profile: "off",
+  };
+}
+
+export function resolveInboundDefaultsForMachine(
+  machine?: Pick<Machine, "network_mode" | "public_ip" | "name"> | null,
+  protocol: InboundProtocol = "vless",
+): {
+  listen: string;
+  tlsMode: TLSMode;
+  autoPublishNode: boolean;
+  routeServerAddr: string;
+} {
+  const isNAT = machine?.network_mode === "nat_reverse";
+  const tlsMode: TLSMode =
+    protocol === "hysteria2"
+      ? "acme_cert"
+      : isNAT
+        ? "none"
+        : protocol === "trojan"
+          ? "acme_cert"
+          : "reality";
+  return {
+    listen: isNAT ? "127.0.0.1" : "0.0.0.0",
+    tlsMode,
+    autoPublishNode: !isNAT,
+    routeServerAddr: isNAT ? "" : machine?.public_ip ?? "",
+  };
+}
+
+export function formatNetworkModeLabel(mode?: NetworkMode | string): string {
+  switch (mode) {
+    case "nat_reverse":
+      return "NAT 反向中转";
+    case "public":
+      return "公网直连";
+    default:
+      return mode || "—";
+  }
+}
+
+export function formatEdge443ModeLabel(mode?: Edge443Mode | string): string {
+  switch (mode) {
+    case "nginx_stream_sni":
+      return "Nginx 443 分流";
+    case "singbox_direct":
+      return "sing-box 直管";
+    default:
+      return mode || "—";
+  }
+}
+
+export function formatDNSModeLabel(mode?: DNSMode | string): string {
+  switch (mode) {
+    case "system":
+      return "系统 DNS";
+    case "unbound_local":
+      return "本机 Unbound";
+    case "knot_local":
+      return "Knot (旧版兼容)";
+    default:
+      return mode || "—";
+  }
+}
+
+export function formatNetTuneLabel(
+  profile?: NetTuneProfile | string,
+): string {
+  switch (profile) {
+    case "bbr_fq":
+      return "BBR+FQ";
+    case "bbr_cake":
+      return "BBR+CAKE";
+    case "off":
+    case "":
+    case undefined:
+      return "系统默认";
+    default:
+      return profile;
+  }
+}
+
+export function formatTunnelTransportLabel(
+  transport?: TunnelTransport | string,
+): string {
+  switch (transport) {
+    case "wss_yamux":
+      return "HTTPS/WSS 伪装";
+    case "quic_mux":
+      return "QUIC 原生双协议";
+    case "wireguard":
+      return "WireGuard";
+    default:
+      return transport || "—";
+  }
+}
+
+export function formatTunnelProtocolsLabel(
+  protocols?: TunnelProtocolMode | string,
+): string {
+  switch (protocols) {
+    case "auto":
+    case "":
+    case undefined:
+      return "自动匹配";
+    case "tcp":
+      return "仅 TCP";
+    case "udp":
+      return "仅 UDP";
+    case "tcp_udp":
+      return "TCP + UDP";
+    default:
+      return protocols;
+  }
 }
 
 export function validateWildcardSNI(
@@ -668,22 +1021,38 @@ function validateTunnelEndpointOnly(
     return null;
   }
 
+  if (transport === "quic_mux") {
+    let hostPort = trimmed;
+    if (trimmed.includes("://")) {
+      const idx = trimmed.indexOf("://");
+      const scheme = trimmed.slice(0, idx).toLowerCase();
+      if (scheme !== "quic") {
+        return "QUIC 原生隧道端点必须使用 quic://host:port 或 host:port 格式";
+      }
+      hostPort = trimmed.slice(idx + 3);
+    }
+    if (UNSAFE_TUNNEL_STR_RE.test(hostPort) || !isValidHostPort(hostPort)) {
+      return "QUIC 原生隧道端点格式无效（例如 quic://edge.example.com:29443）";
+    }
+    return null;
+  }
+
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
-      return "wss_yamux 端点必须使用 ws:// 或 wss:// 协议";
+      return "HTTPS/WSS 隧道端点必须使用 ws:// 或 wss:// 协议";
     }
     if (!parsed.hostname) {
-      return "wss_yamux 端点缺少主机名";
+      return "HTTPS/WSS 隧道端点缺少主机名";
     }
     if (parsed.port) {
       const p = Number(parsed.port);
       if (!isValidPort(p)) {
-        return "wss_yamux 端点端口号无效";
+        return "HTTPS/WSS 隧道端点端口号无效";
       }
     }
   } catch {
-    return "wss_yamux 端点格式无效（例如 wss://edge.example.com:9443/tunnel）";
+    return "HTTPS/WSS 隧道端点格式无效（例如 wss://edge.example.com/el-tun-xxxx）";
   }
   return null;
 }

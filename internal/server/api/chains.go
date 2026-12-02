@@ -1744,10 +1744,12 @@ func (s *Server) buildRelayTargetAndClientOutbound(
 		if targetInb.Protocol == domain.ProtocolHysteria2 {
 			tlsBlock["alpn"] = []string{"h3"}
 		}
-		if targetInb.CertificateID != nil && *targetInb.CertificateID != "" {
+		if targetInb.CertificateID != nil && strings.TrimSpace(*targetInb.CertificateID) != "" {
 			if c, cErr := s.store.GetCertificate(ctx, *targetInb.CertificateID); cErr == nil && c != nil && c.ACMEProvider == "self_signed" {
 				tlsBlock["insecure"] = true
 			}
+		} else if overrideServer == "127.0.0.1" {
+			tlsBlock["insecure"] = true
 		}
 		params["tls"] = tlsBlock
 	}

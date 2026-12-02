@@ -375,6 +375,60 @@ func TestBuildMachineCerts_IncludesNginxOnlyCertificates(t *testing.T) {
 		t.Fatalf("expected custom paths in compiler map, got %+v", paths[c1.ID])
 	}
 
+	// 3b. ReverseTunnel CertificateID bundles cert on Entry machine even when NginxConfig/Deployments don't reference it.
+	tunPair, err := GenerateSelfSigned([]string{"quic-tun.example.com"}, 90)
+	if err != nil {
+		t.Fatalf("GenerateSelfSigned(cTun): %v", err)
+	}
+	cTun, err := svc.CreateCertificate(ctx, CertificateInput{
+		Domains:       []string{"quic-tun.example.com"},
+		ACMEProvider:  "manual",
+		ChallengeType: "manual",
+		CertPEM:       tunPair.CertPEM,
+		KeyPEM:        tunPair.KeyPEM,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate(cTun): %v", err)
+	}
+	mNat := &domain.Machine{Name: "nat-cert-test", TokenHash: "h-nat-cert"}
+	if err := st.CreateMachine(ctx, mNat); err != nil {
+		t.Fatalf("CreateMachine(mNat): %v", err)
+	}
+	inbNat := &domain.Inbound{MachineID: mNat.ID, Tag: "nat-vless", Protocol: domain.ProtocolVLESS, ListenPort: 20443, Enabled: true}
+	if err := st.CreateInbound(ctx, inbNat); err != nil {
+		t.Fatalf("CreateInbound(inbNat): %v", err)
+	}
+	tun := &domain.ReverseTunnel{
+		Name:                "quic-cert-bundle",
+		EntryMachineID:      m1.ID,
+		TargetMachineID:     mNat.ID,
+		Transport:           domain.TunnelTransportQUICMux,
+		EntryListenEndpoint: "quic://quic-tun.example.com:29443",
+		EntryLocalPort:      18443,
+		TargetInboundID:     inbNat.ID,
+		CertificateID:       &cTun.ID,
+		Enabled:             true,
+	}
+	if err := st.CreateReverseTunnel(ctx, tun); err != nil {
+		t.Fatalf("CreateReverseTunnel: %v", err)
+	}
+	paths, desired, err = svc.BuildMachineCerts(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("BuildMachineCerts(tunnel): %v", err)
+	}
+	var foundTunCert bool
+	for _, dc := range desired {
+		if dc.ID == cTun.ID {
+			foundTunCert = true
+		}
+	}
+	if !foundTunCert {
+		t.Fatalf("expected reverse tunnel cert %s bundled on entry, got %+v", cTun.ID, desired)
+	}
+	if _, ok := paths[cTun.ID]; !ok {
+		t.Fatalf("expected reverse tunnel cert %s in compiler paths, got %+v", cTun.ID, paths)
+	}
+
 	// 4. IssueOrRenew notifies machine bound only via nginx_configs.
 	var notified []string
 	svc.SetNotifier(func(_ context.Context, machineID string) error {

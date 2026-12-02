@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ type TunnelCompileInput struct {
 	Machine      domain.Machine
 	Tunnels      []domain.ReverseTunnel
 	InboundsByID map[string]domain.Inbound
+	CertPaths    map[string]CertPaths
 	DecryptKey   []byte
 }
 
@@ -203,27 +205,137 @@ func CompileMachineTunnels(ctx context.Context, input TunnelCompileInput) (*Comp
 			if endpoint == "" {
 				return nil, fmt.Errorf("%w: wss_yamux tunnel %q requires entry_listen_endpoint", domain.ErrInvalidInput, tun.ID)
 			}
+			u, uErr := url.Parse(endpoint)
+			if uErr != nil {
+				return nil, fmt.Errorf("%w: wss_yamux tunnel %q invalid endpoint: %v", domain.ErrInvalidInput, tun.ID, uErr)
+			}
+			scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+			if scheme != "ws" && scheme != "wss" {
+				return nil, fmt.Errorf("%w: wss_yamux tunnel %q endpoint must use ws:// or wss://", domain.ErrInvalidInput, tun.ID)
+			}
+			tlsServerName := strings.TrimSpace(u.Hostname())
+			if tlsServerName == "" {
+				return nil, fmt.Errorf("%w: wss_yamux tunnel %q endpoint missing host", domain.ErrInvalidInput, tun.ID)
+			}
 			if strings.TrimSpace(bundle.SharedToken) == "" {
 				return nil, fmt.Errorf("%w: wss_yamux tunnel %q requires shared_token", domain.ErrInvalidInput, tun.ID)
 			}
+			bindAddr, bErr := normalizeTunnelBindAddr(domain.TunnelTransportWSSYamux, tun.EntryBindAddr)
+			if bErr != nil {
+				return nil, fmt.Errorf("%w: wss_yamux tunnel %q: %v", domain.ErrInvalidInput, tun.ID, bErr)
+			}
+			protocols := ResolveTunnelProtocols(tun.Protocols, targetInb.Protocol)
+			tlsFP := strings.ToLower(strings.TrimSpace(tun.TLSFingerprint))
+
+			var certPath, keyPath string
+			var tlsInsecure *bool
+			loopbackBind := isLoopbackHostPort(bindAddr)
+			if scheme == "wss" {
+				if loopbackBind {
+					// Terminated by Entry Nginx 443 site with real ACME cert; Entry tunnel listens plain WS on loopback.
+					tlsInsecure = boolPtr(false)
+				} else if tun.CertificateID != nil && strings.TrimSpace(*tun.CertificateID) != "" {
+					cp, cpErr := resolveNginxCertPaths(tun.CertificateID, input.CertPaths)
+					if cpErr != nil {
+						return nil, fmt.Errorf("%w: wss_yamux tunnel %q cert: %v", domain.ErrInvalidInput, tun.ID, cpErr)
+					}
+					certPath = cp.CertPath
+					keyPath = cp.KeyPath
+					tlsInsecure = boolPtr(false)
+				} else {
+					tlsInsecure = boolPtr(true)
+				}
+			} else {
+				tlsServerName = ""
+			}
+
 			if tun.EntryMachineID == machineID {
 				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
-					ID:        tun.ID,
-					Role:      "server",
-					Transport: string(domain.TunnelTransportWSSYamux),
-					Endpoint:  endpoint,
-					LocalPort: tun.EntryLocalPort,
-					Secret:    bundle.SharedToken,
+					ID:            tun.ID,
+					Role:          "server",
+					Transport:     string(domain.TunnelTransportWSSYamux),
+					Endpoint:      endpoint,
+					BindAddr:      bindAddr,
+					LocalPort:     tun.EntryLocalPort,
+					Secret:        bundle.SharedToken,
+					Protocols:     protocols,
+					TLSServerName: tlsServerName,
+					CertPath:      certPath,
+					KeyPath:       keyPath,
+					TLSInsecure:   tlsInsecure,
 				})
 			}
 			if tun.TargetMachineID == machineID {
 				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
-					ID:         tun.ID,
-					Role:       "client",
-					Transport:  string(domain.TunnelTransportWSSYamux),
-					Endpoint:   endpoint,
-					TargetAddr: fmt.Sprintf("127.0.0.1:%d", targetInb.ListenPort),
-					Secret:     bundle.SharedToken,
+					ID:             tun.ID,
+					Role:           "client",
+					Transport:      string(domain.TunnelTransportWSSYamux),
+					Endpoint:       endpoint,
+					TargetAddr:     fmt.Sprintf("127.0.0.1:%d", targetInb.ListenPort),
+					Secret:         bundle.SharedToken,
+					Protocols:      protocols,
+					TLSServerName:  tlsServerName,
+					TLSFingerprint: tlsFP,
+					TLSInsecure:    tlsInsecure,
+				})
+			}
+
+		case domain.TunnelTransportQUICMux:
+			endpoint := strings.TrimSpace(tun.EntryListenEndpoint)
+			host, _, qErr := parseQUICEndpointHostPort(endpoint)
+			if qErr != nil {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q: %v", domain.ErrInvalidInput, tun.ID, qErr)
+			}
+			if strings.TrimSpace(bundle.SharedToken) == "" {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q requires shared_token", domain.ErrInvalidInput, tun.ID)
+			}
+			bindAddr, bErr := normalizeTunnelBindAddr(domain.TunnelTransportQUICMux, tun.EntryBindAddr)
+			if bErr != nil {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q: %v", domain.ErrInvalidInput, tun.ID, bErr)
+			}
+			protocols := ResolveTunnelProtocols(tun.Protocols, targetInb.Protocol)
+			tlsFP := strings.ToLower(strings.TrimSpace(tun.TLSFingerprint))
+
+			var certPath, keyPath string
+			tlsInsecure := boolPtr(true)
+			if tun.CertificateID != nil && strings.TrimSpace(*tun.CertificateID) != "" {
+				cp, cpErr := resolveNginxCertPaths(tun.CertificateID, input.CertPaths)
+				if cpErr != nil {
+					return nil, fmt.Errorf("%w: quic_mux tunnel %q cert: %v", domain.ErrInvalidInput, tun.ID, cpErr)
+				}
+				certPath = cp.CertPath
+				keyPath = cp.KeyPath
+				tlsInsecure = boolPtr(false)
+			}
+
+			if tun.EntryMachineID == machineID {
+				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
+					ID:            tun.ID,
+					Role:          "server",
+					Transport:     string(domain.TunnelTransportQUICMux),
+					Endpoint:      endpoint,
+					BindAddr:      bindAddr,
+					LocalPort:     tun.EntryLocalPort,
+					Secret:        bundle.SharedToken,
+					Protocols:     protocols,
+					TLSServerName: host,
+					CertPath:      certPath,
+					KeyPath:       keyPath,
+					TLSInsecure:   tlsInsecure,
+				})
+			}
+			if tun.TargetMachineID == machineID {
+				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
+					ID:             tun.ID,
+					Role:           "client",
+					Transport:      string(domain.TunnelTransportQUICMux),
+					Endpoint:       endpoint,
+					TargetAddr:     fmt.Sprintf("127.0.0.1:%d", targetInb.ListenPort),
+					Secret:         bundle.SharedToken,
+					Protocols:      protocols,
+					TLSServerName:  host,
+					TLSFingerprint: tlsFP,
+					TLSInsecure:    tlsInsecure,
 				})
 			}
 
@@ -362,4 +474,112 @@ func tunnelSlash30CIDR(entryIPStr, targetIPStr string) (string, error) {
 		return "", fmt.Errorf("entry IP %s and target IP %s are not in the same /30 subnet", eIP.String(), tIP.String())
 	}
 	return (&net.IPNet{IP: eNet, Mask: mask}).String(), nil
+}
+
+// ResolveTunnelProtocols maps the tunnel's protocol mode and target inbound protocol
+// into explicit L4 transport protocols ("tcp", "udp").
+func ResolveTunnelProtocols(mode domain.TunnelProtocolMode, targetProto domain.InboundProtocol) []string {
+	switch mode {
+	case domain.TunnelProtocolTCP:
+		return []string{"tcp"}
+	case domain.TunnelProtocolUDP:
+		return []string{"udp"}
+	case domain.TunnelProtocolTCPUDP:
+		return []string{"tcp", "udp"}
+	default: // TunnelProtocolAuto or empty
+		switch targetProto {
+		case domain.ProtocolHysteria2:
+			return []string{"udp"}
+		case domain.ProtocolShadowsocks:
+			return []string{"tcp", "udp"}
+		default:
+			return []string{"tcp"}
+		}
+	}
+}
+
+// CompileNetTune builds the deterministic DesiredNetTune directive for an edge machine.
+func CompileNetTune(machine domain.Machine) *protocol.DesiredNetTune {
+	profile := machine.NetTuneProfile
+	if !profile.Valid() {
+		profile = domain.NetTuneProfileOff
+	}
+	sum := sha256.Sum256([]byte("nettune:" + string(profile)))
+	return &protocol.DesiredNetTune{
+		Profile: string(profile),
+		SHA256:  hex.EncodeToString(sum[:]),
+	}
+}
+
+func parseQUICEndpointHostPort(endpoint string) (string, int, error) {
+	raw := strings.TrimSpace(endpoint)
+	if raw == "" {
+		return "", 0, fmt.Errorf("entry_listen_endpoint must not be empty")
+	}
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		scheme := strings.ToLower(raw[:idx])
+		if scheme != "quic" {
+			return "", 0, fmt.Errorf("unsupported quic_mux endpoint scheme %q", scheme)
+		}
+		raw = raw[idx+3:]
+	}
+	if strings.ContainsAny(raw, "/?#") {
+		return "", 0, fmt.Errorf("invalid quic_mux endpoint %q", endpoint)
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid quic_mux endpoint %q: %v", endpoint, err)
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", 0, fmt.Errorf("quic_mux endpoint %q has empty host", endpoint)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("quic_mux endpoint %q has invalid port %q", endpoint, portStr)
+	}
+	return host, port, nil
+}
+
+func normalizeTunnelBindAddr(transport domain.TunnelTransport, bindAddr string) (string, error) {
+	raw := strings.TrimSpace(bindAddr)
+	if raw == "" {
+		return "", nil
+	}
+	if hasUnsafeNginxToken(raw) {
+		return "", fmt.Errorf("entry_bind_addr %q contains unsafe characters", bindAddr)
+	}
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		if transport != domain.TunnelTransportWSSYamux {
+			return "", fmt.Errorf("entry_bind_addr %q scheme not supported for %s", bindAddr, transport)
+		}
+		scheme := strings.ToLower(raw[:idx])
+		if scheme != "http" && scheme != "ws" {
+			return "", fmt.Errorf("entry_bind_addr %q unsupported scheme %q", bindAddr, scheme)
+		}
+		raw = raw[idx+3:]
+	}
+	if strings.ContainsAny(raw, "/?#") {
+		return "", fmt.Errorf("invalid entry_bind_addr %q", bindAddr)
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("entry_bind_addr %q must be host:port", bindAddr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("entry_bind_addr %q has invalid port %q", bindAddr, portStr)
+	}
+	return net.JoinHostPort(strings.TrimSpace(host), strconv.Itoa(port)), nil
+}
+
+func isLoopbackHostPort(addr string) bool {
+	if strings.TrimSpace(addr) == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	return isLoopbackAddr(host)
 }

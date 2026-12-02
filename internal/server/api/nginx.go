@@ -626,11 +626,17 @@ func (s *Server) validateAndCompileNginxConfig(ctx context.Context, candidate do
 		merged = append(merged, candidate)
 	}
 
+	tunnels, err := s.store.ListReverseTunnelsByMachine(ctx, machine.ID)
+	if err != nil {
+		return err
+	}
+
 	_, err = compiler.CompileNginx(ctx, compiler.NginxCompileInput{
-		Machine:   machine,
-		Configs:   merged,
-		Inbounds:  inbounds,
-		CertPaths: certPaths,
+		Machine:        machine,
+		Configs:        merged,
+		Inbounds:       inbounds,
+		ReverseTunnels: tunnels,
+		CertPaths:      certPaths,
 	})
 	return err
 }

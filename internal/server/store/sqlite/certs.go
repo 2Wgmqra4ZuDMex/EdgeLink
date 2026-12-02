@@ -555,10 +555,12 @@ func (s *Store) ListMachinesUsingCertificate(ctx context.Context, certID string)
 			UNION
 			SELECT machine_id FROM nginx_configs WHERE certificate_id = ?
 			UNION
+			SELECT entry_machine_id AS machine_id FROM reverse_tunnels WHERE certificate_id = ?
+			UNION
 			SELECT target_machine_id AS machine_id FROM cert_deployments WHERE certificate_id = ? AND target_machine_id IS NOT NULL
 		)
 		ORDER BY machine_id ASC`
-	rows, err := s.readDB.QueryContext(ctx, q, certID, certID, certID)
+	rows, err := s.readDB.QueryContext(ctx, q, certID, certID, certID, certID)
 	if err != nil {
 		return nil, translateErr(err, false)
 	}

@@ -501,7 +501,8 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 			h.logger.Printf("hub: check reverse tunnels on reconnect for %s failed: %v", machine.ID, tErr)
 		} else {
 			for _, tun := range tunnels {
-				if tun.Enabled && tun.Transport == domain.TunnelTransportWSSYamux &&
+				if tun.Enabled &&
+					(tun.Transport == domain.TunnelTransportWSSYamux || tun.Transport == domain.TunnelTransportQUICMux) &&
 					(tun.EntryMachineID == machine.ID || tun.TargetMachineID == machine.ID) {
 					needFullSync = true
 					break
@@ -1147,11 +1148,17 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 		}
 	}
 
+	tunnels, err := h.store.ListReverseTunnelsByMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
+
 	desiredNginx, err := compiler.CompileNginx(ctx, compiler.NginxCompileInput{
-		Machine:   *machine,
-		Configs:   nginxCfgs,
-		Inbounds:  inbounds,
-		CertPaths: certPaths,
+		Machine:        *machine,
+		Configs:        nginxCfgs,
+		Inbounds:       inbounds,
+		ReverseTunnels: tunnels,
+		CertPaths:      certPaths,
 	})
 	if err != nil {
 		return nil, err
@@ -1162,10 +1169,6 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 		return nil, err
 	}
 
-	tunnels, err := h.store.ListReverseTunnelsByMachine(ctx, machineID)
-	if err != nil {
-		return nil, err
-	}
 	inboundsByID := make(map[string]domain.Inbound, len(inbounds)+len(tunnels))
 	for _, in := range inbounds {
 		inboundsByID[in.ID] = in
@@ -1189,6 +1192,7 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 		Machine:      *machine,
 		Tunnels:      tunnels,
 		InboundsByID: inboundsByID,
+		CertPaths:    certPaths,
 		DecryptKey:   h.tunnelDecryptKey(),
 	})
 	if err != nil {
@@ -1239,8 +1243,9 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 			ConfigJSON: json.RawMessage(compiled.ConfigJSON),
 			SHA256:     compiled.SHA256,
 		},
-		Nginx: desiredNginx,
-		DNS:   desiredDNS,
+		Nginx:   desiredNginx,
+		DNS:     desiredDNS,
+		NetTune: compiler.CompileNetTune(*machine),
 	}, nil
 }
 

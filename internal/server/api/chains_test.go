@@ -1657,3 +1657,111 @@ func TestChains_IdleTimeCompileBaseline(t *testing.T) {
 	}
 	_ = time.Second
 }
+
+func TestChains_ReverseTunnelHysteria2NilCertSetsInsecure(t *testing.T) {
+	srv, st, masterKey, token := newChainTestEnv(t, nil)
+	authHdr := map[string]string{"Authorization": "Bearer " + token}
+	ctx := context.Background()
+
+	entry := &domain.Machine{
+		Name:        "entry-hy2-relay",
+		Region:      "US",
+		PublicIP:    "203.0.113.91",
+		NetworkMode: domain.NetworkModePublic,
+		TokenHash:   crypto.HashToken("tok-entry-hy2-relay"),
+	}
+	target := &domain.Machine{
+		Name:        "nat-hy2-target",
+		Region:      "CN",
+		NetworkMode: domain.NetworkModeNatReverse,
+		TokenHash:   crypto.HashToken("tok-nat-hy2-target"),
+	}
+	if err := st.CreateMachine(ctx, entry); err != nil {
+		t.Fatalf("CreateMachine(entry): %v", err)
+	}
+	if err := st.CreateMachine(ctx, target); err != nil {
+		t.Fatalf("CreateMachine(target): %v", err)
+	}
+
+	targetInb := &domain.Inbound{
+		MachineID:     target.ID,
+		Tag:           "nat-hy2-in",
+		Protocol:      domain.ProtocolHysteria2,
+		Listen:        "127.0.0.1",
+		ListenPort:    24843,
+		TLSMode:       domain.TLSModeACMECert,
+		CertificateID: nil, // NAT mini-host has no ACME cert -> relies on fallback self-signed cert
+		SettingsJSON:  `{}`,
+		Enabled:       true,
+	}
+	if err := st.CreateInbound(ctx, targetInb); err != nil {
+		t.Fatalf("CreateInbound(target hy2): %v", err)
+	}
+
+	secEnc, err := compiler.EncryptTunnelSecrets(masterKey, compiler.TunnelSecretBundle{
+		SharedToken: "hy2-relay-secret",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets: %v", err)
+	}
+	tun := &domain.ReverseTunnel{
+		Name:                "hy2-nat-tun",
+		EntryMachineID:      entry.ID,
+		TargetMachineID:     target.ID,
+		Transport:           domain.TunnelTransportWSSYamux,
+		EntryListenEndpoint: "wss://203.0.113.91:8443/el-hy2-tun",
+		EntryLocalPort:      18843,
+		TargetInboundID:     targetInb.ID,
+		SecretEnc:           secEnc,
+		Enabled:             true,
+	}
+	if err := st.CreateReverseTunnel(ctx, tun); err != nil {
+		t.Fatalf("CreateReverseTunnel: %v", err)
+	}
+
+	provRec := doReq(t, srv, http.MethodPost, srv.AdminPath()+"/api/chains/provision", map[string]any{
+		"mode":              "reverse_tunnel",
+		"entry_machine_id":  entry.ID,
+		"reverse_tunnel_id": tun.ID,
+		"outbound_type":     "hysteria2",
+		"rule_set":          []string{"geosite-cn"},
+	}, authHdr)
+	if provRec.Code != http.StatusCreated {
+		t.Fatalf("chains/provision reverse_tunnel hysteria2 = %d: %s", provRec.Code, provRec.Body.String())
+	}
+
+	var resp chainProvisionResponse
+	if err := json.Unmarshal(provRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal chainProvisionResponse: %v", err)
+	}
+	if len(resp.Outbounds) != 1 {
+		t.Fatalf("expected 1 entry outbound, got %+v", resp.Outbounds)
+	}
+	var outSettings map[string]any
+	if err := json.Unmarshal([]byte(resp.Outbounds[0].SettingsJSON), &outSettings); err != nil {
+		t.Fatalf("unmarshal outbound settings_json: %v", err)
+	}
+	if outSettings["server"] != "127.0.0.1" {
+		t.Fatalf("expected server=127.0.0.1, got %v", outSettings["server"])
+	}
+	if portNum, ok := outSettings["server_port"].(float64); !ok || int(portNum) != 18843 {
+		t.Fatalf("expected server_port=18843, got %v", outSettings["server_port"])
+	}
+	tlsObj, _ := outSettings["tls"].(map[string]any)
+	if tlsObj == nil || tlsObj["enabled"] != true || tlsObj["insecure"] != true {
+		t.Fatalf("expected tls.enabled=true and tls.insecure=true for nil-cert NAT hysteria2 relay, got %#v", tlsObj)
+	}
+
+	updatedInb, err := st.GetInbound(ctx, targetInb.ID)
+	if err != nil {
+		t.Fatalf("GetInbound(target hy2): %v", err)
+	}
+	var inbSettings map[string]any
+	if err := json.Unmarshal([]byte(updatedInb.SettingsJSON), &inbSettings); err != nil {
+		t.Fatalf("unmarshal target inbound settings_json: %v", err)
+	}
+	relayUsers, _ := inbSettings["relay_users"].([]any)
+	if len(relayUsers) != 1 {
+		t.Fatalf("expected 1 relay_users entry injected on target hysteria2 inbound, got %#v", inbSettings)
+	}
+}

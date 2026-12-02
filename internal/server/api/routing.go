@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -906,25 +907,33 @@ func isTrueDirectOutbound(out domain.Outbound) bool {
 // ============================================================================
 
 type reverseTunnelCreateRequest struct {
-	Name                string                 `json:"name"`
-	EntryMachineID      string                 `json:"entry_machine_id"`
-	TargetMachineID     string                 `json:"target_machine_id"`
-	Transport           domain.TunnelTransport `json:"transport"`
-	EntryListenEndpoint string                 `json:"entry_listen_endpoint"`
-	EntryLocalPort      int                    `json:"entry_local_port"`
-	TargetInboundID     string                 `json:"target_inbound_id"`
-	Enabled             *bool                  `json:"enabled"`
+	Name                string                    `json:"name"`
+	EntryMachineID      string                    `json:"entry_machine_id"`
+	TargetMachineID     string                    `json:"target_machine_id"`
+	Transport           domain.TunnelTransport    `json:"transport"`
+	EntryListenEndpoint string                    `json:"entry_listen_endpoint"`
+	EntryBindAddr       string                    `json:"entry_bind_addr"`
+	EntryLocalPort      int                       `json:"entry_local_port"`
+	TargetInboundID     string                    `json:"target_inbound_id"`
+	CertificateID       *string                   `json:"certificate_id"`
+	Protocols           domain.TunnelProtocolMode `json:"protocols"`
+	TLSFingerprint      string                    `json:"tls_fingerprint"`
+	Enabled             *bool                     `json:"enabled"`
 }
 
 type reverseTunnelUpdateRequest struct {
-	Name                *string                 `json:"name"`
-	EntryMachineID      *string                 `json:"entry_machine_id"`
-	TargetMachineID     *string                 `json:"target_machine_id"`
-	Transport           *domain.TunnelTransport `json:"transport"`
-	EntryListenEndpoint *string                 `json:"entry_listen_endpoint"`
-	EntryLocalPort      *int                    `json:"entry_local_port"`
-	TargetInboundID     *string                 `json:"target_inbound_id"`
-	Enabled             *bool                   `json:"enabled"`
+	Name                *string                    `json:"name"`
+	EntryMachineID      *string                    `json:"entry_machine_id"`
+	TargetMachineID     *string                    `json:"target_machine_id"`
+	Transport           *domain.TunnelTransport    `json:"transport"`
+	EntryListenEndpoint *string                    `json:"entry_listen_endpoint"`
+	EntryBindAddr       *string                    `json:"entry_bind_addr"`
+	EntryLocalPort      *int                       `json:"entry_local_port"`
+	TargetInboundID     *string                    `json:"target_inbound_id"`
+	CertificateID       nullableString             `json:"certificate_id"`
+	Protocols           *domain.TunnelProtocolMode `json:"protocols"`
+	TLSFingerprint      *string                    `json:"tls_fingerprint"`
+	Enabled             *bool                      `json:"enabled"`
 }
 
 func (s *Server) routeReverseTunnels(w http.ResponseWriter, r *http.Request, rest []string) {
@@ -998,6 +1007,14 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	certID, ok := s.resolveValidatedCertID(w, ctx, req.CertificateID)
+	if !ok {
+		return
+	}
+	protocols := domain.TunnelProtocolMode(strings.TrimSpace(string(req.Protocols)))
+	if protocols == "" {
+		protocols = domain.TunnelProtocolAuto
+	}
 
 	tun := &domain.ReverseTunnel{
 		ID:                  uuid.NewString(),
@@ -1006,8 +1023,12 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		TargetMachineID:     strings.TrimSpace(req.TargetMachineID),
 		Transport:           domain.TunnelTransport(strings.TrimSpace(string(req.Transport))),
 		EntryListenEndpoint: strings.TrimSpace(req.EntryListenEndpoint),
+		EntryBindAddr:       strings.TrimSpace(req.EntryBindAddr),
 		EntryLocalPort:      req.EntryLocalPort,
 		TargetInboundID:     strings.TrimSpace(req.TargetInboundID),
+		CertificateID:       certID,
+		Protocols:           protocols,
+		TLSFingerprint:      strings.ToLower(strings.TrimSpace(req.TLSFingerprint)),
 		Status:              "pending",
 		Enabled:             enabled,
 	}
@@ -1069,11 +1090,27 @@ func (s *Server) handleUpdateReverseTunnel(w http.ResponseWriter, r *http.Reques
 	if req.EntryListenEndpoint != nil {
 		cur.EntryListenEndpoint = strings.TrimSpace(*req.EntryListenEndpoint)
 	}
+	if req.EntryBindAddr != nil {
+		cur.EntryBindAddr = strings.TrimSpace(*req.EntryBindAddr)
+	}
 	if req.EntryLocalPort != nil {
 		cur.EntryLocalPort = *req.EntryLocalPort
 	}
 	if req.TargetInboundID != nil {
 		cur.TargetInboundID = strings.TrimSpace(*req.TargetInboundID)
+	}
+	if req.CertificateID.Set {
+		certID, ok := s.resolveValidatedCertID(w, ctx, req.CertificateID.Value)
+		if !ok {
+			return
+		}
+		cur.CertificateID = certID
+	}
+	if req.Protocols != nil {
+		cur.Protocols = domain.TunnelProtocolMode(strings.TrimSpace(string(*req.Protocols)))
+	}
+	if req.TLSFingerprint != nil {
+		cur.TLSFingerprint = strings.ToLower(strings.TrimSpace(*req.TLSFingerprint))
 	}
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled
@@ -1139,7 +1176,19 @@ func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain
 		return nil, err
 	}
 	if !tun.Transport.Valid() {
-		return nil, fmt.Errorf("%w: invalid transport %q (expected wireguard or wss_yamux)", domain.ErrInvalidInput, tun.Transport)
+		return nil, fmt.Errorf("%w: invalid transport %q (expected wireguard, wss_yamux, or quic_mux)", domain.ErrInvalidInput, tun.Transport)
+	}
+	if tun.Protocols == "" {
+		tun.Protocols = domain.TunnelProtocolAuto
+	}
+	if !tun.Protocols.Valid() {
+		return nil, fmt.Errorf("%w: invalid protocols %q (expected auto, tcp, udp, or tcp_udp)", domain.ErrInvalidInput, tun.Protocols)
+	}
+	if err := validateReverseTunnelTLSFingerprint(tun.TLSFingerprint); err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
+	}
+	if err := validateReverseTunnelBindAddr(tun.Transport, tun.EntryBindAddr); err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
 	}
 	if tun.EntryLocalPort < 1 || tun.EntryLocalPort > 65535 {
 		return nil, fmt.Errorf("%w: entry_local_port must be between 1 and 65535", domain.ErrInvalidInput)
@@ -1230,9 +1279,84 @@ func validateReverseTunnelEndpoint(transport domain.TunnelTransport, endpoint st
 		}
 		return nil
 
+	case domain.TunnelTransportQUICMux:
+		if idx := strings.Index(raw, "://"); idx >= 0 {
+			scheme := strings.ToLower(raw[:idx])
+			if scheme != "quic" {
+				return fmt.Errorf("quic_mux entry_listen_endpoint %q must use quic:// or host:port", endpoint)
+			}
+			raw = raw[idx+3:]
+		}
+		if strings.ContainsAny(raw, "/?#") || hasUnsafeTunnelStr(raw) {
+			return fmt.Errorf("invalid quic_mux entry_listen_endpoint %q", endpoint)
+		}
+		host, portStr, err := net.SplitHostPort(raw)
+		if err != nil || strings.TrimSpace(host) == "" {
+			return fmt.Errorf("quic_mux entry_listen_endpoint %q must be host:port or quic://host:port", endpoint)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("quic_mux entry_listen_endpoint %q has invalid port %q", endpoint, portStr)
+		}
+		return nil
+
 	default:
 		return fmt.Errorf("unsupported transport %q", transport)
 	}
+}
+
+func validateReverseTunnelBindAddr(transport domain.TunnelTransport, bindAddr string) error {
+	raw := strings.TrimSpace(bindAddr)
+	if raw == "" {
+		return nil
+	}
+	if hasUnsafeTunnelStr(raw) {
+		return fmt.Errorf("entry_bind_addr %q contains unsafe characters", bindAddr)
+	}
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		if transport != domain.TunnelTransportWSSYamux {
+			return fmt.Errorf("entry_bind_addr %q scheme is only allowed for wss_yamux", bindAddr)
+		}
+		scheme := strings.ToLower(raw[:idx])
+		if scheme != "http" && scheme != "ws" {
+			return fmt.Errorf("entry_bind_addr %q unsupported scheme %q", bindAddr, scheme)
+		}
+		raw = raw[idx+3:]
+	}
+	if strings.ContainsAny(raw, "/?#") {
+		return fmt.Errorf("invalid entry_bind_addr %q", bindAddr)
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return fmt.Errorf("entry_bind_addr %q must be host:port", bindAddr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("entry_bind_addr %q has invalid port %q", bindAddr, portStr)
+	}
+	return nil
+}
+
+func validateReverseTunnelTLSFingerprint(fp string) error {
+	trimmed := strings.ToLower(strings.TrimSpace(fp))
+	switch trimmed {
+	case "", "chrome", "firefox", "safari", "ios", "android", "edge", "randomized":
+		return nil
+	default:
+		return fmt.Errorf("unsupported tls_fingerprint %q", fp)
+	}
+}
+
+func hasUnsafeTunnelStr(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return true
+		}
+		if strings.ContainsRune(";{}\"'\\`#$", r) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) generateEncryptedTunnelSecretBundle(ctx context.Context, tunnelID string) (string, error) {
@@ -1397,6 +1521,34 @@ func (s *Server) dryRunCompileMachine(ctx context.Context, machineID string, ov 
 	if err != nil {
 		return err
 	}
+	for _, tun := range tunnels {
+		if tun.CertificateID != nil && strings.TrimSpace(*tun.CertificateID) != "" {
+			cid := strings.TrimSpace(*tun.CertificateID)
+			if _, ok := certPaths[cid]; !ok {
+				if extra, cpErr := s.buildValidationCertPaths(ctx, machineID, &cid); cpErr == nil {
+					for k, v := range extra {
+						certPaths[k] = v
+					}
+				}
+			}
+		}
+	}
+
+	nginxCfgs, err := s.store.ListNginxConfigsByMachine(ctx, machineID)
+	if err != nil {
+		return err
+	}
+	if len(nginxCfgs) > 0 {
+		if _, err := compiler.CompileNginx(ctx, compiler.NginxCompileInput{
+			Machine:        *machine,
+			Configs:        nginxCfgs,
+			Inbounds:       inbounds,
+			ReverseTunnels: tunnels,
+			CertPaths:      certPaths,
+		}); err != nil {
+			return err
+		}
+	}
 
 	inboundsByID := make(map[string]domain.Inbound, len(inbounds)+len(ov.extraInbounds)+len(tunnels))
 	for _, in := range inbounds {
@@ -1424,6 +1576,7 @@ func (s *Server) dryRunCompileMachine(ctx context.Context, machineID string, ov 
 		Machine:      *machine,
 		Tunnels:      tunnels,
 		InboundsByID: inboundsByID,
+		CertPaths:    certPaths,
 		DecryptKey:   s.cfg.MasterKey,
 	})
 	if err != nil {

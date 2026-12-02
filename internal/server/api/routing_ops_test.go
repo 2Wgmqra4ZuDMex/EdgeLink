@@ -863,3 +863,210 @@ func TestRoutingAPI_AdversarialDetourGroupAndStrategyGuards(t *testing.T) {
 		t.Fatalf("strategy on direct rule = %d, want 201: %s", okDirectStrat.Code, okDirectStrat.Body.String())
 	}
 }
+
+func TestReverseTunnelsV7AndMachineNetTune(t *testing.T) {
+	srv, st, hub, _ := newTestAPIServer(t, "/el-v7-api")
+	token, _ := bootstrapAndLogin(t, srv)
+	authHdr := map[string]string{"Authorization": "Bearer " + token}
+	ctx := context.Background()
+
+	// 1. Machine net_tune_profile create / update / invalid validation.
+	if badM := doReq(t, srv, http.MethodPost, "/el-v7-api/api/machines", map[string]any{
+		"name":             "bad-tune",
+		"net_tune_profile": "turbo_max",
+	}, authHdr); badM.Code != http.StatusBadRequest {
+		t.Fatalf("invalid net_tune_profile POST = %d, want 400: %s", badM.Code, badM.Body.String())
+	}
+
+	entryRec := doReq(t, srv, http.MethodPost, "/el-v7-api/api/machines", map[string]any{
+		"name":             "entry-v7",
+		"public_ip":        "203.0.113.70",
+		"network_mode":     "public",
+		"net_tune_profile": "bbr_fq",
+	}, authHdr)
+	if entryRec.Code != http.StatusCreated {
+		t.Fatalf("create entry machine = %d: %s", entryRec.Code, entryRec.Body.String())
+	}
+	var entryM domain.Machine
+	_ = json.Unmarshal(entryRec.Body.Bytes(), &entryM)
+	if entryM.NetTuneProfile != domain.NetTuneProfileBBRFQ {
+		t.Fatalf("expected NetTuneProfile=bbr_fq, got %q", entryM.NetTuneProfile)
+	}
+
+	if badUpd := doReq(t, srv, http.MethodPatch, "/el-v7-api/api/machines/"+entryM.ID, map[string]any{
+		"net_tune_profile": "unknown",
+	}, authHdr); badUpd.Code != http.StatusBadRequest {
+		t.Fatalf("invalid net_tune_profile PATCH = %d, want 400", badUpd.Code)
+	}
+
+	updMRec := doReq(t, srv, http.MethodPatch, "/el-v7-api/api/machines/"+entryM.ID, map[string]any{
+		"net_tune_profile": "bbr_cake",
+	}, authHdr)
+	if updMRec.Code != http.StatusOK {
+		t.Fatalf("PATCH machine net_tune_profile = %d: %s", updMRec.Code, updMRec.Body.String())
+	}
+	var updM domain.Machine
+	_ = json.Unmarshal(updMRec.Body.Bytes(), &updM)
+	if updM.NetTuneProfile != domain.NetTuneProfileBBRCake {
+		t.Fatalf("expected updated NetTuneProfile=bbr_cake, got %q", updM.NetTuneProfile)
+	}
+
+	targetRec := doReq(t, srv, http.MethodPost, "/el-v7-api/api/machines", map[string]any{
+		"name":         "nat-v7",
+		"network_mode": "nat_reverse",
+	}, authHdr)
+	if targetRec.Code != http.StatusCreated {
+		t.Fatalf("create target machine = %d: %s", targetRec.Code, targetRec.Body.String())
+	}
+	var targetM domain.Machine
+	_ = json.Unmarshal(targetRec.Body.Bytes(), &targetM)
+
+	inbRec := doReq(t, srv, http.MethodPost, "/el-v7-api/api/inbounds", map[string]any{
+		"machine_id":  targetM.ID,
+		"tag":         "nat-vless-v7",
+		"protocol":    "vless",
+		"listen":      "127.0.0.1",
+		"listen_port": 24443,
+		"tls_mode":    "none",
+	}, authHdr)
+	if inbRec.Code != http.StatusCreated {
+		t.Fatalf("create inbound = %d: %s", inbRec.Code, inbRec.Body.String())
+	}
+	var inb domain.Inbound
+	_ = json.Unmarshal(inbRec.Body.Bytes(), &inb)
+
+	cert := &domain.Certificate{
+		Domains: []string{"dls.mozheyu.top"},
+		Status:  "active",
+	}
+	if err := st.CreateCertificate(ctx, cert); err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+
+	// Create an http_proxy_transport Nginx site on entry with /existing-ws.
+	trVars, _ := json.Marshal(compiler.HTTPProxyTransportVars{
+		UpstreamURL: "https://example.org",
+		Routes:      []compiler.HTTPTransportRoute{{Path: "/existing-ws", Transport: "ws", Backend: "127.0.0.1:10080"}},
+	})
+	if err := st.CreateNginxConfig(ctx, &domain.NginxConfig{
+		MachineID:        entryM.ID,
+		Kind:             domain.NginxKindHTTPSite,
+		Name:             "entry-site",
+		Domains:          []string{"dls.mozheyu.top"},
+		ListenPorts:      []int{443},
+		CertificateID:    &cert.ID,
+		TemplateID:       compiler.NginxTemplateHTTPProxyTransport,
+		TemplateVarsJSON: string(trVars),
+		Enabled:          true,
+	}); err != nil {
+		t.Fatalf("CreateNginxConfig: %v", err)
+	}
+
+	// 2. Reject invalid quic_mux endpoint, unsafe entry_bind_addr, invalid protocols, invalid fingerprint, and Nginx path collision.
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want int
+	}{
+		{
+			name: "bad_quic_endpoint_scheme",
+			body: map[string]any{
+				"name": "bad-q1", "entry_machine_id": entryM.ID, "target_machine_id": targetM.ID,
+				"transport": "quic_mux", "entry_listen_endpoint": "wss://dls.mozheyu.top:29443",
+				"entry_local_port": 18443, "target_inbound_id": inb.ID,
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "bad_entry_bind_addr",
+			body: map[string]any{
+				"name": "bad-bind", "entry_machine_id": entryM.ID, "target_machine_id": targetM.ID,
+				"transport": "wss_yamux", "entry_listen_endpoint": "wss://dls.mozheyu.top/el-tun-1",
+				"entry_bind_addr": "127.0.0.1:28443;bad", "entry_local_port": 18443, "target_inbound_id": inb.ID,
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "bad_protocols",
+			body: map[string]any{
+				"name": "bad-proto", "entry_machine_id": entryM.ID, "target_machine_id": targetM.ID,
+				"transport": "quic_mux", "entry_listen_endpoint": "quic://dls.mozheyu.top:29443",
+				"protocols": "icmp", "entry_local_port": 18443, "target_inbound_id": inb.ID,
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "bad_tls_fingerprint",
+			body: map[string]any{
+				"name": "bad-fp", "entry_machine_id": entryM.ID, "target_machine_id": targetM.ID,
+				"transport": "wss_yamux", "entry_listen_endpoint": "wss://dls.mozheyu.top/el-tun-1",
+				"tls_fingerprint": "chrome;rm", "entry_local_port": 18443, "target_inbound_id": inb.ID,
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "nginx_path_collision",
+			body: map[string]any{
+				"name": "collide-ws", "entry_machine_id": entryM.ID, "target_machine_id": targetM.ID,
+				"transport": "wss_yamux", "entry_listen_endpoint": "wss://dls.mozheyu.top/existing-ws",
+				"entry_bind_addr": "127.0.0.1:28443", "entry_local_port": 18443, "target_inbound_id": inb.ID,
+			},
+			want: http.StatusConflict,
+		},
+	} {
+		rec := doReq(t, srv, http.MethodPost, "/el-v7-api/api/reverse-tunnels", tc.body, authHdr)
+		if rec.Code != tc.want {
+			t.Fatalf("%s: POST /reverse-tunnels = %d, want %d: %s", tc.name, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+
+	// 3. Create valid quic_mux (with quic:// prefix, cert, protocols=tcp_udp, fingerprint=chrome) and host:port quic_mux.
+	qRec := doReq(t, srv, http.MethodPost, "/el-v7-api/api/reverse-tunnels", map[string]any{
+		"name":                  "quic-v7",
+		"entry_machine_id":      entryM.ID,
+		"target_machine_id":     targetM.ID,
+		"transport":             "quic_mux",
+		"entry_listen_endpoint": "quic://dls.mozheyu.top:29443",
+		"entry_bind_addr":       "0.0.0.0:29443",
+		"entry_local_port":      18450,
+		"target_inbound_id":     inb.ID,
+		"certificate_id":        cert.ID,
+		"protocols":             "tcp_udp",
+		"tls_fingerprint":       "chrome",
+	}, authHdr)
+	if qRec.Code != http.StatusCreated {
+		t.Fatalf("create quic_mux = %d: %s", qRec.Code, qRec.Body.String())
+	}
+	var qTun domain.ReverseTunnel
+	_ = json.Unmarshal(qRec.Body.Bytes(), &qTun)
+	if qTun.Transport != domain.TunnelTransportQUICMux || qTun.EntryBindAddr != "0.0.0.0:29443" ||
+		qTun.CertificateID == nil || *qTun.CertificateID != cert.ID ||
+		qTun.Protocols != domain.TunnelProtocolTCPUDP || qTun.TLSFingerprint != "chrome" {
+		t.Fatalf("unexpected created quic_mux tunnel: %+v", qTun)
+	}
+
+	qHostPort := doReq(t, srv, http.MethodPost, "/el-v7-api/api/reverse-tunnels", map[string]any{
+		"name":                  "quic-hostport",
+		"entry_machine_id":      entryM.ID,
+		"target_machine_id":     targetM.ID,
+		"transport":             "quic_mux",
+		"entry_listen_endpoint": "203.0.113.70:29444",
+		"entry_local_port":      18451,
+		"target_inbound_id":     inb.ID,
+	}, authHdr)
+	if qHostPort.Code != http.StatusCreated {
+		t.Fatalf("create quic_mux host:port = %d: %s", qHostPort.Code, qHostPort.Body.String())
+	}
+
+	// Verify hub compiles quic_mux + NetTune cleanly.
+	desired, err := hub.CompileDesiredState(ctx, entryM.ID)
+	if err != nil {
+		t.Fatalf("CompileDesiredState(entry): %v", err)
+	}
+	if desired.NetTune == nil || desired.NetTune.Profile != "bbr_cake" {
+		t.Fatalf("expected DesiredNetTune bbr_cake, got %+v", desired.NetTune)
+	}
+	if len(desired.Tunnels) != 2 || desired.Tunnels[0].Transport != "quic_mux" {
+		t.Fatalf("expected 2 quic_mux DesiredTunnels, got %+v", desired.Tunnels)
+	}
+}

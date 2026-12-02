@@ -1840,3 +1840,267 @@ func TestNginxSecurityPolicyAndBoundedLogAnalyzer(t *testing.T) {
 		}
 	})
 }
+
+func TestCompileNginx_ReverseTunnelAutoInjection(t *testing.T) {
+	ctx := context.Background()
+	certID := "cert-443-1"
+	machine := domain.Machine{
+		ID:      "m-entry-nginx",
+		Name:    "entry-vps",
+		DNSMode: domain.DNSModeSystem,
+	}
+	certPaths := map[string]CertPaths{
+		certID: {
+			CertPath: "/etc/edgelink/certs/cert-443-1/fullchain.pem",
+			KeyPath:  "/etc/edgelink/certs/cert-443-1/privkey.pem",
+		},
+	}
+
+	decoyVars, _ := json.Marshal(HTTPDecoyVars{
+		UpstreamURL:  "https://example.org",
+		RedirectHTTP: true,
+	})
+	decoyCfg := domain.NginxConfig{
+		ID:               "cfg-decoy",
+		MachineID:        machine.ID,
+		Kind:             domain.NginxKindHTTPSite,
+		Name:             "decoy-site",
+		Domains:          []string{"dls.mozheyu.top", "*.cdn.mozheyu.top"},
+		ListenPorts:      []int{443, 80},
+		CertificateID:    &certID,
+		TemplateID:       NginxTemplateHTTPDecoy,
+		TemplateVarsJSON: string(decoyVars),
+		Enabled:          true,
+	}
+
+	transportVars, _ := json.Marshal(HTTPProxyTransportVars{
+		UpstreamURL: "https://example.org",
+		Routes: []HTTPTransportRoute{
+			{Path: "/vless-ws", Transport: "ws", Backend: "127.0.0.1:10080"},
+		},
+	})
+	transportCfg := domain.NginxConfig{
+		ID:               "cfg-tr",
+		MachineID:        machine.ID,
+		Kind:             domain.NginxKindHTTPSite,
+		Name:             "transport-site",
+		Domains:          []string{"tr.mozheyu.top"},
+		ListenPorts:      []int{443},
+		CertificateID:    &certID,
+		TemplateID:       NginxTemplateHTTPProxyTransport,
+		TemplateVarsJSON: string(transportVars),
+		Enabled:          true,
+	}
+
+	baseline, err := CompileNginx(ctx, NginxCompileInput{
+		Machine:   machine,
+		Configs:   []domain.NginxConfig{decoyCfg, transportCfg},
+		CertPaths: certPaths,
+	})
+	if err != nil {
+		t.Fatalf("CompileNginx baseline: %v", err)
+	}
+
+	t.Run("byte_identical_when_no_matching_loopback_wss_yamux_tunnel", func(t *testing.T) {
+		nonMatching := []domain.ReverseTunnel{
+			{
+				ID:                  "tun-quic",
+				EntryMachineID:      machine.ID,
+				TargetMachineID:     "m-nat",
+				Transport:           domain.TunnelTransportQUICMux,
+				EntryListenEndpoint: "quic://dls.mozheyu.top:29443",
+				EntryBindAddr:       "127.0.0.1:29443",
+				Enabled:             true,
+			},
+			{
+				ID:                  "tun-standalone-wss",
+				EntryMachineID:      machine.ID,
+				TargetMachineID:     "m-nat",
+				Transport:           domain.TunnelTransportWSSYamux,
+				EntryListenEndpoint: "wss://dls.mozheyu.top:8443/el-tun-standalone",
+				EntryBindAddr:       "",
+				Enabled:             true,
+			},
+			{
+				ID:                  "tun-disabled",
+				EntryMachineID:      machine.ID,
+				TargetMachineID:     "m-nat",
+				Transport:           domain.TunnelTransportWSSYamux,
+				EntryListenEndpoint: "wss://dls.mozheyu.top/el-tun-disabled",
+				EntryBindAddr:       "127.0.0.1:28444",
+				Enabled:             false,
+			},
+			{
+				ID:                  "tun-other-domain",
+				EntryMachineID:      machine.ID,
+				TargetMachineID:     "m-nat",
+				Transport:           domain.TunnelTransportWSSYamux,
+				EntryListenEndpoint: "wss://other.example.net/el-tun-other",
+				EntryBindAddr:       "127.0.0.1:28445",
+				Enabled:             true,
+			},
+		}
+		got, err := CompileNginx(ctx, NginxCompileInput{
+			Machine:        machine,
+			Configs:        []domain.NginxConfig{decoyCfg, transportCfg},
+			CertPaths:      certPaths,
+			ReverseTunnels: nonMatching,
+		})
+		if err != nil {
+			t.Fatalf("CompileNginx nonMatching: %v", err)
+		}
+		for i := range baseline.Sites {
+			if got.Sites[i].Content != baseline.Sites[i].Content || got.Sites[i].SHA256 != baseline.Sites[i].SHA256 {
+				t.Fatalf("site %d changed when no tunnel matched:\ngot:\n%s\nwant:\n%s", i, got.Sites[i].Content, baseline.Sites[i].Content)
+			}
+		}
+	})
+
+	t.Run("injects_websocket_location_into_matching_sites", func(t *testing.T) {
+		tuns := []domain.ReverseTunnel{
+			{
+				ID:                  "tun-exact",
+				EntryMachineID:      machine.ID,
+				TargetMachineID:     "m-nat",
+				Transport:           domain.TunnelTransportWSSYamux,
+				EntryListenEndpoint: "wss://dls.mozheyu.top/el-tun-abc",
+				EntryBindAddr:       "127.0.0.1:28443",
+				Enabled:             true,
+			},
+			{
+				ID:                  "tun-wild",
+				EntryMachineID:      machine.ID,
+				TargetMachineID:     "m-nat",
+				Transport:           domain.TunnelTransportWSSYamux,
+				EntryListenEndpoint: "wss://edge1.cdn.mozheyu.top/el-tun-wild",
+				EntryBindAddr:       "http://127.0.0.1:28444",
+				Enabled:             true,
+			},
+			{
+				ID:                  "tun-tr",
+				EntryMachineID:      machine.ID,
+				TargetMachineID:     "m-nat",
+				Transport:           domain.TunnelTransportWSSYamux,
+				EntryListenEndpoint: "wss://tr.mozheyu.top/el-tun-tr",
+				EntryBindAddr:       "ws://127.0.0.1:28445",
+				Enabled:             true,
+			},
+		}
+		got, err := CompileNginx(ctx, NginxCompileInput{
+			Machine:        machine,
+			Configs:        []domain.NginxConfig{decoyCfg, transportCfg},
+			CertPaths:      certPaths,
+			ReverseTunnels: tuns,
+		})
+		if err != nil {
+			t.Fatalf("CompileNginx inject: %v", err)
+		}
+		var decoyContent, trContent string
+		for _, s := range got.Sites {
+			if s.Name == "decoy-site.conf" {
+				decoyContent = s.Content
+			}
+			if s.Name == "transport-site.conf" {
+				trContent = s.Content
+			}
+		}
+		for _, want := range []string{
+			"location = /el-tun-abc {",
+			"proxy_pass http://127.0.0.1:28443;",
+			"location = /el-tun-wild {",
+			"proxy_pass http://127.0.0.1:28444;",
+			"proxy_set_header Upgrade $http_upgrade;",
+			`proxy_set_header Connection "upgrade";`,
+			"proxy_read_timeout 3600s;",
+			"proxy_buffering off;",
+		} {
+			if !strings.Contains(decoyContent, want) {
+				t.Fatalf("decoyContent missing %q:\n%s", want, decoyContent)
+			}
+		}
+		if strings.Index(decoyContent, "location = /el-tun-abc {") > strings.Index(decoyContent, "location / {") {
+			t.Fatalf("expected injected tunnel location before fallback location /:\n%s", decoyContent)
+		}
+		if !strings.Contains(trContent, "location = /el-tun-tr {") || !strings.Contains(trContent, "proxy_pass http://127.0.0.1:28445;") {
+			t.Fatalf("transport site missing injected tunnel location:\n%s", trContent)
+		}
+	})
+
+	t.Run("rejects_path_collision_and_unsafe_paths", func(t *testing.T) {
+		_, err := CompileNginx(ctx, NginxCompileInput{
+			Machine:   machine,
+			Configs:   []domain.NginxConfig{transportCfg},
+			CertPaths: certPaths,
+			ReverseTunnels: []domain.ReverseTunnel{
+				{
+					ID:                  "tun-collide-route",
+					EntryMachineID:      machine.ID,
+					TargetMachineID:     "m-nat",
+					Transport:           domain.TunnelTransportWSSYamux,
+					EntryListenEndpoint: "wss://tr.mozheyu.top/vless-ws",
+					EntryBindAddr:       "127.0.0.1:28443",
+					Enabled:             true,
+				},
+			},
+		})
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("expected ErrConflict on route collision, got %v", err)
+		}
+
+		_, err = CompileNginx(ctx, NginxCompileInput{
+			Machine:   machine,
+			Configs:   []domain.NginxConfig{decoyCfg},
+			CertPaths: certPaths,
+			ReverseTunnels: []domain.ReverseTunnel{
+				{
+					ID:                  "tun-dup-1",
+					EntryMachineID:      machine.ID,
+					TargetMachineID:     "m-nat",
+					Transport:           domain.TunnelTransportWSSYamux,
+					EntryListenEndpoint: "wss://dls.mozheyu.top/el-tun-dup",
+					EntryBindAddr:       "127.0.0.1:28443",
+					Enabled:             true,
+				},
+				{
+					ID:                  "tun-dup-2",
+					EntryMachineID:      machine.ID,
+					TargetMachineID:     "m-nat",
+					Transport:           domain.TunnelTransportWSSYamux,
+					EntryListenEndpoint: "wss://dls.mozheyu.top/el-tun-dup",
+					EntryBindAddr:       "127.0.0.1:28444",
+					Enabled:             true,
+				},
+			},
+		})
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("expected ErrConflict on duplicate tunnel path, got %v", err)
+		}
+
+		for _, badEndpoint := range []string{
+			"wss://dls.mozheyu.top/",
+			"wss://dls.mozheyu.top",
+			"wss://dls.mozheyu.top/bad;injected",
+			"wss://dls.mozheyu.top/bad/../path",
+		} {
+			_, err = CompileNginx(ctx, NginxCompileInput{
+				Machine:   machine,
+				Configs:   []domain.NginxConfig{decoyCfg},
+				CertPaths: certPaths,
+				ReverseTunnels: []domain.ReverseTunnel{
+					{
+						ID:                  "tun-bad-path",
+						EntryMachineID:      machine.ID,
+						TargetMachineID:     "m-nat",
+						Transport:           domain.TunnelTransportWSSYamux,
+						EntryListenEndpoint: badEndpoint,
+						EntryBindAddr:       "127.0.0.1:28443",
+						Enabled:             true,
+					},
+				},
+			})
+			if !errors.Is(err, domain.ErrInvalidInput) {
+				t.Fatalf("endpoint %q: expected ErrInvalidInput, got %v", badEndpoint, err)
+			}
+		}
+	})
+}

@@ -2105,10 +2105,11 @@ func (s *Server) compileDryRunSnapshot(
 	}
 
 	desiredNginx, err := compiler.CompileNginx(ctx, compiler.NginxCompileInput{
-		Machine:   machine,
-		Configs:   nginxCfgs,
-		Inbounds:  inbounds,
-		CertPaths: certPaths,
+		Machine:        machine,
+		Configs:        nginxCfgs,
+		Inbounds:       inbounds,
+		ReverseTunnels: tunnels,
+		CertPaths:      certPaths,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -2141,6 +2142,7 @@ func (s *Server) compileDryRunSnapshot(
 		Machine:      machine,
 		Tunnels:      tunnels,
 		InboundsByID: inboundsByID,
+		CertPaths:    certPaths,
 		DecryptKey:   s.cfg.MasterKey,
 	})
 	if err != nil {

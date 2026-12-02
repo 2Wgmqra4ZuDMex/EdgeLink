@@ -42,11 +42,12 @@ var (
 
 // NginxCompileInput holds all state needed to compile enabled Nginx configs for a machine.
 type NginxCompileInput struct {
-	Machine     domain.Machine
-	Configs     []domain.NginxConfig
-	Inbounds    []domain.Inbound
-	CertPaths   map[string]CertPaths
-	SnippetsDir string
+	Machine        domain.Machine
+	Configs        []domain.NginxConfig
+	Inbounds       []domain.Inbound
+	ReverseTunnels []domain.ReverseTunnel
+	CertPaths      map[string]CertPaths
+	SnippetsDir    string
 }
 
 // HTTPSecurityPolicy configures rate limiting, connection limits, IP access control,
@@ -198,6 +199,11 @@ func CompileNginx(ctx context.Context, input NginxCompileInput) (*protocol.Desir
 		enabled[i].filename = candidate
 	}
 
+	parsedTunnels, err := collectNginxTunnelRoutes(input.Machine.ID, input.ReverseTunnels)
+	if err != nil {
+		return nil, err
+	}
+
 	inboundsByID := indexInboundsByID(input.Inbounds)
 	usedMapVars := make(map[string]struct{}, len(enabled))
 	out := &protocol.DesiredNginx{
@@ -205,7 +211,7 @@ func CompileNginx(ctx context.Context, input NginxCompileInput) (*protocol.Desir
 	}
 
 	for _, item := range enabled {
-		file, err := compileNginxConfigInternal(ctx, item.cfg, item.filename, input.Machine, input.Inbounds, inboundsByID, input.CertPaths, snippetsDir, usedMapVars)
+		file, err := compileNginxConfigInternal(ctx, item.cfg, item.filename, input.Machine, input.Inbounds, inboundsByID, parsedTunnels, input.CertPaths, snippetsDir, usedMapVars)
 		if err != nil {
 			return nil, err
 		}
@@ -244,7 +250,7 @@ func CompileSingleNginxConfig(ctx context.Context, cfg domain.NginxConfig, machi
 	}
 	inboundsByID := indexInboundsByID(inbounds)
 	usedMapVars := make(map[string]struct{}, 1)
-	return compileNginxConfigInternal(ctx, cfg, filename, machine, inbounds, inboundsByID, certPaths, cleanSnippetsDir, usedMapVars)
+	return compileNginxConfigInternal(ctx, cfg, filename, machine, inbounds, inboundsByID, nil, certPaths, cleanSnippetsDir, usedMapVars)
 }
 
 func compileNginxConfigInternal(
@@ -254,6 +260,7 @@ func compileNginxConfigInternal(
 	machine domain.Machine,
 	inbounds []domain.Inbound,
 	inboundsByID map[string]domain.Inbound,
+	tunnels []parsedNginxTunnel,
 	certPaths map[string]CertPaths,
 	snippetsDir string,
 	usedMapVars map[string]struct{},
@@ -283,9 +290,9 @@ func compileNginxConfigInternal(
 			}
 			content, err = compileRawNginxSite(cfg, machine, inbounds, certPaths)
 		case NginxTemplateHTTPDecoy:
-			content, err = compileHTTPDecoy(cfg, filename, machine, inbounds, certPaths, snippetsDir)
+			content, err = compileHTTPDecoy(cfg, filename, machine, inbounds, tunnels, certPaths, snippetsDir)
 		case NginxTemplateHTTPProxyTransport:
-			content, err = compileHTTPProxyTransport(cfg, filename, machine, inbounds, inboundsByID, certPaths, snippetsDir)
+			content, err = compileHTTPProxyTransport(cfg, filename, machine, inbounds, inboundsByID, tunnels, certPaths, snippetsDir)
 		default:
 			return protocol.DesiredNginxFile{}, fmt.Errorf("%w: http_site does not support template %q", domain.ErrInvalidInput, cfg.TemplateID)
 		}
@@ -347,7 +354,7 @@ func compileRawNginxContent(cfg domain.NginxConfig, certPaths map[string]CertPat
 	return raw, nil
 }
 
-func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
+func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, tunnels []parsedNginxTunnel, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
 	var vars HTTPDecoyVars
 	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
 		return "", err
@@ -385,6 +392,11 @@ func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Ma
 		return "", err
 	}
 
+	tunnelRoutes, err := matchNginxTunnelRoutes(cfg.Name, domains, nil, tunnels)
+	if err != nil {
+		return "", err
+	}
+
 	return renderHTTPSiteConfig(httpSiteRenderOpts{
 		siteSlug:        strings.TrimSuffix(filename, ".conf"),
 		domains:         domains,
@@ -401,11 +413,12 @@ func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Ma
 		certPaths:       certPaths,
 		upstreamURL:     vars.UpstreamURL,
 		rootDir:         vars.RootDir,
+		tunnelRoutes:    tunnelRoutes,
 		security:        secPolicy,
 	})
 }
 
-func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, inboundsByID map[string]domain.Inbound, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
+func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, inboundsByID map[string]domain.Inbound, tunnels []parsedNginxTunnel, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
 	var vars HTTPProxyTransportVars
 	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
 		return "", err
@@ -460,6 +473,11 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine 
 		return "", err
 	}
 
+	tunnelRoutes, err := matchNginxTunnelRoutes(cfg.Name, domains, seenPaths, tunnels)
+	if err != nil {
+		return "", err
+	}
+
 	return renderHTTPSiteConfig(httpSiteRenderOpts{
 		siteSlug:        strings.TrimSuffix(filename, ".conf"),
 		domains:         domains,
@@ -477,6 +495,7 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine 
 		upstreamURL:     vars.UpstreamURL,
 		rootDir:         vars.RootDir,
 		routes:          resolvedRoutes,
+		tunnelRoutes:    tunnelRoutes,
 		security:        secPolicy,
 	})
 }
@@ -595,6 +614,7 @@ type httpSiteRenderOpts struct {
 	upstreamURL     string
 	rootDir         string
 	routes          []HTTPTransportRoute
+	tunnelRoutes    []parsedNginxTunnel
 	security        *validatedHTTPSecurityPolicy
 }
 
@@ -680,6 +700,9 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			}
 			writeHTTPTransportLocation(&b, r)
 		}
+		for _, tr := range opts.tunnelRoutes {
+			writeNginxTunnelLocation(&b, tr)
+		}
 		if !hasRootRoute {
 			writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir)
 		}
@@ -711,6 +734,9 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 					hasRootRoute = true
 				}
 				writeHTTPTransportLocation(&b, r)
+			}
+			for _, tr := range opts.tunnelRoutes {
+				writeNginxTunnelLocation(&b, tr)
 			}
 			if !hasRootRoute {
 				writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir)
@@ -1625,4 +1651,146 @@ func sortNginxFiles(files []protocol.DesiredNginxFile) {
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].Name < files[j].Name
 	})
+}
+
+type parsedNginxTunnel struct {
+	tunnelID string
+	host     string
+	wsPath   string
+	backend  string
+}
+
+func collectNginxTunnelRoutes(machineID string, tunnels []domain.ReverseTunnel) ([]parsedNginxTunnel, error) {
+	if len(tunnels) == 0 {
+		return nil, nil
+	}
+	out := make([]parsedNginxTunnel, 0, len(tunnels))
+	for _, tun := range tunnels {
+		if !tun.Enabled || tun.Transport != domain.TunnelTransportWSSYamux {
+			continue
+		}
+		if machineID != "" && tun.EntryMachineID != machineID {
+			continue
+		}
+		bindRaw := strings.TrimSpace(tun.EntryBindAddr)
+		if bindRaw == "" {
+			continue
+		}
+		bindAddr, err := normalizeTunnelBindAddr(domain.TunnelTransportWSSYamux, bindRaw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: reverse tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
+		}
+		if !isLoopbackHostPort(bindAddr) {
+			continue
+		}
+		if hasUnsafeNginxToken(bindAddr) {
+			return nil, fmt.Errorf("%w: reverse tunnel %q entry_bind_addr contains unsafe characters", domain.ErrInvalidInput, tun.ID)
+		}
+
+		u, uErr := url.Parse(strings.TrimSpace(tun.EntryListenEndpoint))
+		if uErr != nil {
+			return nil, fmt.Errorf("%w: reverse tunnel %q invalid endpoint: %v", domain.ErrInvalidInput, tun.ID, uErr)
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if scheme != "ws" && scheme != "wss" {
+			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint must use ws:// or wss://", domain.ErrInvalidInput, tun.ID)
+		}
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+		if host == "" {
+			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint missing host", domain.ErrInvalidInput, tun.ID)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint must not contain query or fragment", domain.ErrInvalidInput, tun.ID)
+		}
+		wsPath := u.Path
+		if wsPath == "" || wsPath == "/" {
+			return nil, fmt.Errorf("%w: reverse tunnel %q loopback endpoint path must not be empty or '/'", domain.ErrInvalidInput, tun.ID)
+		}
+		if err := validateNginxPath(wsPath); err != nil {
+			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint path %q: %v", domain.ErrInvalidInput, tun.ID, wsPath, err)
+		}
+
+		out = append(out, parsedNginxTunnel{
+			tunnelID: tun.ID,
+			host:     host,
+			wsPath:   wsPath,
+			backend:  bindAddr,
+		})
+	}
+	return out, nil
+}
+
+func matchNginxTunnelRoutes(siteName string, siteDomains []string, existingPaths map[string]struct{}, tunnels []parsedNginxTunnel) ([]parsedNginxTunnel, error) {
+	if len(tunnels) == 0 || len(siteDomains) == 0 {
+		return nil, nil
+	}
+	var matched []parsedNginxTunnel
+	seenTunnelPaths := make(map[string]struct{})
+	for _, tr := range tunnels {
+		domainMatch := false
+		for _, dom := range siteDomains {
+			if matchesNginxTunnelDomain(tr.host, dom) {
+				domainMatch = true
+				break
+			}
+		}
+		if !domainMatch {
+			continue
+		}
+		if existingPaths != nil {
+			if _, exists := existingPaths[tr.wsPath]; exists {
+				return nil, fmt.Errorf("%w: reverse tunnel %q path %q collides with existing route on site %q", domain.ErrConflict, tr.tunnelID, tr.wsPath, siteName)
+			}
+		}
+		if _, dup := seenTunnelPaths[tr.wsPath]; dup {
+			return nil, fmt.Errorf("%w: duplicate reverse tunnel path %q on site %q", domain.ErrConflict, tr.wsPath, siteName)
+		}
+		seenTunnelPaths[tr.wsPath] = struct{}{}
+		matched = append(matched, tr)
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].wsPath != matched[j].wsPath {
+			return matched[i].wsPath < matched[j].wsPath
+		}
+		return matched[i].backend < matched[j].backend
+	})
+	return matched, nil
+}
+
+func matchesNginxTunnelDomain(host, pattern string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	p := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
+	if h == "" || p == "" || strings.Contains(h, "*") {
+		return false
+	}
+	if h == p {
+		return true
+	}
+	if strings.HasPrefix(p, "*.") {
+		suffix := p[2:]
+		if suffix == "" || strings.Contains(suffix, "*") || !strings.Contains(suffix, ".") {
+			return false
+		}
+		if !strings.HasSuffix(h, "."+suffix) {
+			return false
+		}
+		label := h[:len(h)-len(suffix)-1]
+		return label != "" && !strings.Contains(label, ".")
+	}
+	return false
+}
+
+func writeNginxTunnelLocation(b *strings.Builder, tr parsedNginxTunnel) {
+	fmt.Fprintf(b, "    location = %s {\n", tr.wsPath)
+	b.WriteString("        proxy_redirect off;\n")
+	fmt.Fprintf(b, "        proxy_pass http://%s;\n", tr.backend)
+	b.WriteString("        proxy_http_version 1.1;\n")
+	b.WriteString("        proxy_set_header Upgrade $http_upgrade;\n")
+	b.WriteString("        proxy_set_header Connection \"upgrade\";\n")
+	b.WriteString("        proxy_set_header Host $host;\n")
+	b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
+	b.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
+	b.WriteString("        proxy_buffering off;\n")
+	b.WriteString("        proxy_read_timeout 3600s;\n")
+	b.WriteString("    }\n")
 }

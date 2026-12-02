@@ -1790,3 +1790,154 @@ func TestHub_DisconnectMachineCancelsOfflineGraceTimerAndFireGuardsDeletedMachin
 	}
 }
 
+func TestHub_QUICMuxReconnectCertBundleAndNetTune(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	masterKey, err := crypto.DeriveKey("hub-v7-master-secret")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+
+	const entryTok = "tok-v7-entry"
+	const targetTok = "tok-v7-target"
+	entryM := &domain.Machine{
+		Name:           "v7-entry",
+		Region:         "US",
+		PublicIP:       "203.0.113.77",
+		TokenHash:      crypto.HashToken(entryTok),
+		NetTuneProfile: domain.NetTuneProfileBBRFQ,
+		DesiredVersion: 3,
+	}
+	targetM := &domain.Machine{
+		Name:           "v7-target",
+		Region:         "CN",
+		TokenHash:      crypto.HashToken(targetTok),
+		NetTuneProfile: domain.NetTuneProfileBBRCake,
+		DesiredVersion: 2,
+	}
+	for _, m := range []*domain.Machine{entryM, targetM} {
+		if err := st.CreateMachine(ctx, m); err != nil {
+			t.Fatalf("CreateMachine(%s): %v", m.Name, err)
+		}
+	}
+
+	inb := &domain.Inbound{
+		MachineID:  targetM.ID,
+		Tag:        "nat-hy2",
+		Protocol:   domain.ProtocolHysteria2,
+		Listen:     "127.0.0.1",
+		ListenPort: 25443,
+		TLSMode:    domain.TLSModeACMECert,
+		Enabled:    true,
+	}
+	if err := st.CreateInbound(ctx, inb); err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+
+	certSvc := cert.NewService(st, masterKey)
+	issuedPair, err := cert.GenerateSelfSigned([]string{"quic.v7.example"}, 90)
+	if err != nil {
+		t.Fatalf("GenerateSelfSigned: %v", err)
+	}
+	createdCert, err := certSvc.CreateCertificate(ctx, cert.CertificateInput{
+		Domains:       []string{"quic.v7.example"},
+		ACMEProvider:  "manual",
+		ChallengeType: "manual",
+		CertPEM:       issuedPair.CertPEM,
+		KeyPEM:        issuedPair.KeyPEM,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+
+	enc, err := compiler.EncryptTunnelSecrets(masterKey, compiler.TunnelSecretBundle{
+		SharedToken: "quic-v7-secret",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets: %v", err)
+	}
+	tun := &domain.ReverseTunnel{
+		Name:                "v7-quic-tun",
+		EntryMachineID:      entryM.ID,
+		TargetMachineID:     targetM.ID,
+		Transport:           domain.TunnelTransportQUICMux,
+		EntryListenEndpoint: "quic://quic.v7.example:29443",
+		EntryBindAddr:       "0.0.0.0:29443",
+		EntryLocalPort:      18443,
+		TargetInboundID:     inb.ID,
+		CertificateID:       &createdCert.ID,
+		Protocols:           domain.TunnelProtocolAuto,
+		SecretEnc:           enc,
+		Enabled:             true,
+	}
+	if err := st.CreateReverseTunnel(ctx, tun); err != nil {
+		t.Fatalf("CreateReverseTunnel: %v", err)
+	}
+
+	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
+	hub := NewHub(st, comp, WithMasterKey(masterKey), WithCertBundleProvider(certSvc.BuildMachineCerts))
+	defer func() { _ = hub.Close() }()
+
+	srv := startInMemoryHubServer(t, hub)
+
+	// Reconnect entry with AppliedVersion == DesiredVersion -> NeedFullSync MUST be true for active quic_mux!
+	wsEntry := srv.dial(t, nil)
+	sendEnvelope(t, wsEntry, protocol.TypeAuthHello, entryM.ID, protocol.AuthHelloPayload{
+		MachineToken:   entryTok,
+		AgentVersion:   "0.6.0",
+		AppliedVersion: entryM.DesiredVersion,
+	})
+	welcomeEnv, err := readEnvelopeTimeout(t, wsEntry, 2*time.Second)
+	if err != nil || welcomeEnv.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("entry auth.welcome failed: err=%v env=%v", err, welcomeEnv)
+	}
+	welcome, err := protocol.DecodePayload[protocol.AuthWelcomePayload](welcomeEnv)
+	if err != nil || !welcome.NeedFullSync {
+		t.Fatalf("expected NeedFullSync=true for active quic_mux tunnel, got %+v err=%v", welcome, err)
+	}
+
+	syncEnv, err := readEnvelopeTimeout(t, wsEntry, 2*time.Second)
+	if err != nil || syncEnv.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("entry sync.desired_state failed: err=%v env=%v", err, syncEnv)
+	}
+	syncPayload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](syncEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload SyncDesiredState: %v", err)
+	}
+	if syncPayload.NetTune == nil || syncPayload.NetTune.Profile != "bbr_fq" {
+		t.Fatalf("expected NetTune=bbr_fq on entry, got %+v", syncPayload.NetTune)
+	}
+	if len(syncPayload.Certs) != 1 || syncPayload.Certs[0].ID != createdCert.ID {
+		t.Fatalf("expected tunnel certificate bundled into entry DesiredCerts, got %+v", syncPayload.Certs)
+	}
+	if len(syncPayload.Tunnels) != 1 || syncPayload.Tunnels[0].Transport != "quic_mux" ||
+		syncPayload.Tunnels[0].CertPath == "" || syncPayload.Tunnels[0].KeyPath == "" {
+		t.Fatalf("expected quic_mux DesiredTunnel with CertPath/KeyPath, got %+v", syncPayload.Tunnels)
+	}
+
+	// Send heartbeat with NetTune* telemetry and verify persistence in telemetry_json.
+	sendEnvelope(t, wsEntry, protocol.TypeHeartbeatTelemetry, entryM.ID, protocol.HeartbeatTelemetryPayload{
+		UptimeSec:      100,
+		AppliedVersion: entryM.DesiredVersion,
+		NetTuneProfile: "bbr_fq",
+		NetTuneCC:      "bbr",
+		NetTuneQdisc:   "fq",
+		NetTuneRmemMax: 16777216,
+		NetTuneNote:    "applied",
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	persisted := false
+	for time.Now().Before(deadline) {
+		mGot, _ := st.GetMachine(ctx, entryM.ID)
+		if mGot != nil && strings.Contains(mGot.TelemetryJSON, `"net_tune_cc":"bbr"`) &&
+			strings.Contains(mGot.TelemetryJSON, `"net_tune_rmem_max":16777216`) {
+			persisted = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !persisted {
+		t.Fatal("expected NetTune* telemetry fields persisted in machines.telemetry_json")
+	}
+}
+

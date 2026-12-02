@@ -1232,14 +1232,15 @@ func (s *Server) handleGetMachine(w http.ResponseWriter, r *http.Request, id str
 
 func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name            string             `json:"name"`
-		Region          string             `json:"region"`
-		PublicIP        string             `json:"public_ip"`
-		NetworkMode     domain.NetworkMode `json:"network_mode"`
-		Edge443Mode     domain.Edge443Mode `json:"edge_443_mode"`
-		DNSMode         domain.DNSMode     `json:"dns_mode"`
-		DNSSettingsJSON string             `json:"dns_settings_json"`
-		OpsSSHEnabled   bool               `json:"ops_ssh_enabled"`
+		Name            string                `json:"name"`
+		Region          string                `json:"region"`
+		PublicIP        string                `json:"public_ip"`
+		NetworkMode     domain.NetworkMode    `json:"network_mode"`
+		Edge443Mode     domain.Edge443Mode    `json:"edge_443_mode"`
+		DNSMode         domain.DNSMode        `json:"dns_mode"`
+		DNSSettingsJSON string                `json:"dns_settings_json"`
+		NetTuneProfile  domain.NetTuneProfile `json:"net_tune_profile"`
+		OpsSSHEnabled   bool                  `json:"ops_ssh_enabled"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -1272,6 +1273,13 @@ func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid dns_mode")
 		return
 	}
+	if req.NetTuneProfile == "" {
+		req.NetTuneProfile = domain.NetTuneProfileOff
+	}
+	if !req.NetTuneProfile.Valid() {
+		writeJSONError(w, http.StatusBadRequest, "invalid net_tune_profile")
+		return
+	}
 	dnsSettingsJSON, err := normalizeJSONObjectString(req.DNSSettingsJSON)
 	if err != nil {
 		writeDomainError(w, err)
@@ -1296,6 +1304,7 @@ func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 		Edge443Mode:      req.Edge443Mode,
 		DNSMode:          req.DNSMode,
 		DNSSettingsJSON:  dnsSettingsJSON,
+		NetTuneProfile:   req.NetTuneProfile,
 		OpsSSHEnabled:    req.OpsSSHEnabled,
 		TokenHash:        crypto.HashToken(plainTok),
 		Status:           domain.MachineStatusOffline,
@@ -1332,14 +1341,15 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request, id 
 	}
 
 	var req struct {
-		Name            *string             `json:"name"`
-		Region          *string             `json:"region"`
-		PublicIP        *string             `json:"public_ip"`
-		NetworkMode     *domain.NetworkMode `json:"network_mode"`
-		Edge443Mode     *domain.Edge443Mode `json:"edge_443_mode"`
-		DNSMode         *domain.DNSMode     `json:"dns_mode"`
-		DNSSettingsJSON *string             `json:"dns_settings_json"`
-		OpsSSHEnabled   *bool               `json:"ops_ssh_enabled"`
+		Name            *string                `json:"name"`
+		Region          *string                `json:"region"`
+		PublicIP        *string                `json:"public_ip"`
+		NetworkMode     *domain.NetworkMode    `json:"network_mode"`
+		Edge443Mode     *domain.Edge443Mode    `json:"edge_443_mode"`
+		DNSMode         *domain.DNSMode        `json:"dns_mode"`
+		DNSSettingsJSON *string                `json:"dns_settings_json"`
+		NetTuneProfile  *domain.NetTuneProfile `json:"net_tune_profile"`
+		OpsSSHEnabled   *bool                  `json:"ops_ssh_enabled"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -1394,6 +1404,15 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request, id 
 		cur.DNSSettingsJSON = dnsSettingsJSON
 	} else if strings.TrimSpace(cur.DNSSettingsJSON) == "" {
 		cur.DNSSettingsJSON = "{}"
+	}
+	if req.NetTuneProfile != nil {
+		if !req.NetTuneProfile.Valid() {
+			writeJSONError(w, http.StatusBadRequest, "invalid net_tune_profile")
+			return
+		}
+		cur.NetTuneProfile = *req.NetTuneProfile
+	} else if cur.NetTuneProfile == "" {
+		cur.NetTuneProfile = domain.NetTuneProfileOff
 	}
 	if req.OpsSSHEnabled != nil {
 		cur.OpsSSHEnabled = *req.OpsSSHEnabled

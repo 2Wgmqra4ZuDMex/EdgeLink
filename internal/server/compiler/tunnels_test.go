@@ -575,3 +575,231 @@ func TestCompileMachineTunnels(t *testing.T) {
 		}
 	})
 }
+
+func TestCompileMachineTunnels_DualEngineAndNetTune(t *testing.T) {
+	ctx := context.Background()
+	key, err := crypto.DeriveKey("dual-engine-master")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+	secretEnc, err := compiler.EncryptTunnelSecrets(key, compiler.TunnelSecretBundle{
+		SharedToken: "shared-dual-secret-abc",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets: %v", err)
+	}
+
+	entryMachine := domain.Machine{ID: "m-entry", Name: "entry-vps", DNSMode: domain.DNSModeSystem, NetTuneProfile: domain.NetTuneProfileBBRFQ}
+	targetMachine := domain.Machine{ID: "m-target", Name: "nat-box", DNSMode: domain.DNSModeSystem, NetTuneProfile: domain.NetTuneProfileBBRCake}
+
+	hy2Inb := domain.Inbound{
+		ID:         "inb-hy2",
+		MachineID:  targetMachine.ID,
+		Tag:        "nat-hy2",
+		Protocol:   domain.ProtocolHysteria2,
+		Listen:     "127.0.0.1",
+		ListenPort: 20843,
+		TLSMode:    domain.TLSModeACMECert,
+		Enabled:    true,
+	}
+	vlessInb := domain.Inbound{
+		ID:         "inb-vless",
+		MachineID:  targetMachine.ID,
+		Tag:        "nat-vless",
+		Protocol:   domain.ProtocolVLESS,
+		Listen:     "127.0.0.1",
+		ListenPort: 20443,
+		TLSMode:    domain.TLSModeNone,
+		Enabled:    true,
+	}
+	ssInb := domain.Inbound{
+		ID:         "inb-ss",
+		MachineID:  targetMachine.ID,
+		Tag:        "nat-ss",
+		Protocol:   domain.ProtocolShadowsocks,
+		Listen:     "127.0.0.1",
+		ListenPort: 20388,
+		TLSMode:    domain.TLSModeNone,
+		Enabled:    true,
+	}
+	inboundsByID := map[string]domain.Inbound{
+		hy2Inb.ID:   hy2Inb,
+		vlessInb.ID: vlessInb,
+		ssInb.ID:    ssInb,
+	}
+
+	if got := compiler.ResolveTunnelProtocols(domain.TunnelProtocolAuto, domain.ProtocolHysteria2); len(got) != 1 || got[0] != "udp" {
+		t.Fatalf("ResolveTunnelProtocols(auto, hysteria2) = %v, want [udp]", got)
+	}
+	if got := compiler.ResolveTunnelProtocols(domain.TunnelProtocolAuto, domain.ProtocolVLESS); len(got) != 1 || got[0] != "tcp" {
+		t.Fatalf("ResolveTunnelProtocols(auto, vless) = %v, want [tcp]", got)
+	}
+	if got := compiler.ResolveTunnelProtocols(domain.TunnelProtocolAuto, domain.ProtocolShadowsocks); len(got) != 2 || got[0] != "tcp" || got[1] != "udp" {
+		t.Fatalf("ResolveTunnelProtocols(auto, shadowsocks) = %v, want [tcp udp]", got)
+	}
+	if got := compiler.ResolveTunnelProtocols(domain.TunnelProtocolTCPUDP, domain.ProtocolVLESS); len(got) != 2 || got[0] != "tcp" || got[1] != "udp" {
+		t.Fatalf("ResolveTunnelProtocols(tcp_udp, vless) = %v, want [tcp udp]", got)
+	}
+
+	t.Run("wss_yamux_behind_nginx_443_with_chrome_utls_and_hy2_udp", func(t *testing.T) {
+		tun := domain.ReverseTunnel{
+			ID:                  "tun-wss-nginx",
+			Name:                "wss-nginx",
+			EntryMachineID:      entryMachine.ID,
+			TargetMachineID:     targetMachine.ID,
+			Transport:           domain.TunnelTransportWSSYamux,
+			EntryListenEndpoint: "wss://dls.mozheyu.top/el-tun-abc",
+			EntryBindAddr:       "127.0.0.1:28443",
+			EntryLocalPort:      18443,
+			TargetInboundID:     hy2Inb.ID,
+			Protocols:           domain.TunnelProtocolAuto,
+			TLSFingerprint:      "chrome",
+			SecretEnc:           secretEnc,
+			Enabled:             true,
+		}
+
+		entryOut, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+			Machine:      entryMachine,
+			Tunnels:      []domain.ReverseTunnel{tun},
+			InboundsByID: inboundsByID,
+			DecryptKey:   key,
+		})
+		if err != nil {
+			t.Fatalf("CompileMachineTunnels(entry): %v", err)
+		}
+		if len(entryOut.DesiredTunnels) != 1 {
+			t.Fatalf("expected 1 DesiredTunnel on entry, got %d", len(entryOut.DesiredTunnels))
+		}
+		et := entryOut.DesiredTunnels[0]
+		if et.BindAddr != "127.0.0.1:28443" || et.TLSServerName != "dls.mozheyu.top" ||
+			len(et.Protocols) != 1 || et.Protocols[0] != "udp" ||
+			et.TLSInsecure == nil || *et.TLSInsecure != false ||
+			et.CertPath != "" || et.KeyPath != "" {
+			t.Fatalf("unexpected entry DesiredTunnel: %+v", et)
+		}
+
+		targetOut, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+			Machine:      targetMachine,
+			Tunnels:      []domain.ReverseTunnel{tun},
+			InboundsByID: inboundsByID,
+			DecryptKey:   key,
+		})
+		if err != nil {
+			t.Fatalf("CompileMachineTunnels(target): %v", err)
+		}
+		if len(targetOut.DesiredTunnels) != 1 {
+			t.Fatalf("expected 1 DesiredTunnel on target, got %d", len(targetOut.DesiredTunnels))
+		}
+		tt := targetOut.DesiredTunnels[0]
+		if tt.TLSServerName != "dls.mozheyu.top" || tt.TLSFingerprint != "chrome" ||
+			len(tt.Protocols) != 1 || tt.Protocols[0] != "udp" ||
+			tt.TLSInsecure == nil || *tt.TLSInsecure != false ||
+			tt.TargetAddr != "127.0.0.1:20843" {
+			t.Fatalf("unexpected target DesiredTunnel: %+v", tt)
+		}
+	})
+
+	t.Run("quic_mux_with_cert_and_without_cert", func(t *testing.T) {
+		certID := "cert-quic-1"
+		tunWithCert := domain.ReverseTunnel{
+			ID:                  "tun-quic-cert",
+			Name:                "quic-cert",
+			EntryMachineID:      entryMachine.ID,
+			TargetMachineID:     targetMachine.ID,
+			Transport:           domain.TunnelTransportQUICMux,
+			EntryListenEndpoint: "quic://quic.mozheyu.top:29443",
+			EntryBindAddr:       "0.0.0.0:29443",
+			EntryLocalPort:      18444,
+			TargetInboundID:     vlessInb.ID,
+			CertificateID:       &certID,
+			Protocols:           domain.TunnelProtocolTCPUDP,
+			SecretEnc:           secretEnc,
+			Enabled:             true,
+		}
+		certPaths := map[string]compiler.CertPaths{
+			certID: {
+				CertPath: "/etc/edgelink/certs/" + certID + "/fullchain.pem",
+				KeyPath:  "/etc/edgelink/certs/" + certID + "/privkey.pem",
+			},
+		}
+
+		entryOut, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+			Machine:      entryMachine,
+			Tunnels:      []domain.ReverseTunnel{tunWithCert},
+			InboundsByID: inboundsByID,
+			CertPaths:    certPaths,
+			DecryptKey:   key,
+		})
+		if err != nil {
+			t.Fatalf("CompileMachineTunnels(quic entry): %v", err)
+		}
+		et := entryOut.DesiredTunnels[0]
+		if et.Transport != "quic_mux" || et.BindAddr != "0.0.0.0:29443" ||
+			et.CertPath != certPaths[certID].CertPath || et.KeyPath != certPaths[certID].KeyPath ||
+			et.TLSServerName != "quic.mozheyu.top" ||
+			et.TLSInsecure == nil || *et.TLSInsecure != false ||
+			len(et.Protocols) != 2 || et.Protocols[0] != "tcp" || et.Protocols[1] != "udp" {
+			t.Fatalf("unexpected quic entry DesiredTunnel: %+v", et)
+		}
+
+		targetOut, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+			Machine:      targetMachine,
+			Tunnels:      []domain.ReverseTunnel{tunWithCert},
+			InboundsByID: inboundsByID,
+			CertPaths:    certPaths,
+			DecryptKey:   key,
+		})
+		if err != nil {
+			t.Fatalf("CompileMachineTunnels(quic target): %v", err)
+		}
+		tt := targetOut.DesiredTunnels[0]
+		if tt.Transport != "quic_mux" || tt.TLSServerName != "quic.mozheyu.top" ||
+			tt.TLSInsecure == nil || *tt.TLSInsecure != false ||
+			tt.TargetAddr != "127.0.0.1:20443" {
+			t.Fatalf("unexpected quic target DesiredTunnel: %+v", tt)
+		}
+
+		// Without CertificateID -> TLSInsecure = true.
+		tunNoCert := domain.ReverseTunnel{
+			ID:                  "tun-quic-nocert",
+			Name:                "quic-nocert",
+			EntryMachineID:      entryMachine.ID,
+			TargetMachineID:     targetMachine.ID,
+			Transport:           domain.TunnelTransportQUICMux,
+			EntryListenEndpoint: "203.0.113.10:29444",
+			EntryLocalPort:      18445,
+			TargetInboundID:     hy2Inb.ID,
+			Protocols:           domain.TunnelProtocolAuto,
+			SecretEnc:           secretEnc,
+			Enabled:             true,
+		}
+		noCertOut, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+			Machine:      targetMachine,
+			Tunnels:      []domain.ReverseTunnel{tunNoCert},
+			InboundsByID: inboundsByID,
+			DecryptKey:   key,
+		})
+		if err != nil {
+			t.Fatalf("CompileMachineTunnels(quic nocert): %v", err)
+		}
+		nc := noCertOut.DesiredTunnels[0]
+		if nc.TLSInsecure == nil || *nc.TLSInsecure != true || len(nc.Protocols) != 1 || nc.Protocols[0] != "udp" {
+			t.Fatalf("expected TLSInsecure=true and Protocols=[udp], got %+v", nc)
+		}
+	})
+
+	t.Run("compile_net_tune", func(t *testing.T) {
+		off := compiler.CompileNetTune(domain.Machine{ID: "m0"})
+		fq := compiler.CompileNetTune(entryMachine)
+		cake := compiler.CompileNetTune(targetMachine)
+		if off == nil || off.Profile != "off" || off.SHA256 == "" {
+			t.Fatalf("unexpected CompileNetTune(off): %+v", off)
+		}
+		if fq == nil || fq.Profile != "bbr_fq" || fq.SHA256 == "" || fq.SHA256 == off.SHA256 {
+			t.Fatalf("unexpected CompileNetTune(bbr_fq): %+v", fq)
+		}
+		if cake == nil || cake.Profile != "bbr_cake" || cake.SHA256 == "" || cake.SHA256 == fq.SHA256 {
+			t.Fatalf("unexpected CompileNetTune(bbr_cake): %+v", cake)
+		}
+	})
+}

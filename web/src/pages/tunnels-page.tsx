@@ -84,6 +84,7 @@ import {
   generateTunnelWsPath,
   isLoopbackTunnelBindAddr,
   listEntryNginxHttpsDomains,
+  normalizeReverseTunnelSubmitBindAddr,
   validateReverseTunnelDraft,
 } from "@/lib/phase2-helpers";
 import {
@@ -1524,10 +1525,11 @@ function ReverseTunnelDialog({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const effectiveBindAddr =
-      transport === "wss_yamux" && !behindNginx443
-        ? ""
-        : entryBindAddr.trim();
+    const effectiveBindAddr = normalizeReverseTunnelSubmitBindAddr(
+      transport,
+      behindNginx443,
+      entryBindAddr,
+    );
     const effectiveCertId =
       transport === "wireguard" || (transport === "wss_yamux" && behindNginx443)
         ? null
@@ -1675,6 +1677,10 @@ function ReverseTunnelDialog({
                       type="button"
                       onClick={() => {
                         setTransport(card.value);
+                        if (card.value !== "wss_yamux") {
+                          setBehindNginx443(false);
+                          setEntryBindAddr("");
+                        }
                         applyDefaultsForSelection(
                           entryMachineId,
                           targetMachineId,

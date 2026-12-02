@@ -268,6 +268,16 @@ export function isLoopbackTunnelBindAddr(bindAddr?: string): boolean {
   return extractLoopbackBindPort(bindAddr) !== null;
 }
 
+export function normalizeReverseTunnelSubmitBindAddr(
+  transport: TunnelTransport,
+  behindNginx443: boolean,
+  entryBindAddr: string,
+): string {
+  return transport === "wss_yamux" && behindNginx443
+    ? entryBindAddr.trim()
+    : "";
+}
+
 export function generateTunnelWsPath(): string {
   const bytes = new Uint8Array(8);
   if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.getRandomValues === "function") {

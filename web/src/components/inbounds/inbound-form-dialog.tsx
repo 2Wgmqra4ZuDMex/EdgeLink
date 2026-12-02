@@ -285,7 +285,13 @@ export function InboundFormDialog({
       setCertificateId(inbound.certificate_id ?? "");
       setEnabled(inbound.enabled);
 
-      setFlow(typeof s.flow === "string" ? s.flow : "xtls-rprx-vision");
+      setFlow(
+        typeof s.flow === "string"
+          ? s.flow
+          : inbound.tls_mode === "reality"
+            ? "xtls-rprx-vision"
+            : "",
+      );
       setServerName(
         firstNonEmptyString(
           reality.server_name,

@@ -8,6 +8,7 @@ import {
   buildWizardRequestPayload,
   createDefaultWizardDraft,
   listEntryNginxHttpsDomains,
+  normalizeReverseTunnelSubmitBindAddr,
   parseDNSSettings,
   resolveInboundDefaultsForMachine,
   resolveMachineCreateDefaults,
@@ -666,5 +667,24 @@ test("resolveMachineCreateDefaults and resolveInboundDefaultsForMachine provide 
       autoPublishNode: true,
       routeServerAddr: "45.58.52.188",
     },
+  );
+});
+
+test("normalizeReverseTunnelSubmitBindAddr clears bind addr unless wss_yamux with behindNginx443", () => {
+  assert.equal(
+    normalizeReverseTunnelSubmitBindAddr("wss_yamux", true, " 127.0.0.1:28443 "),
+    "127.0.0.1:28443",
+  );
+  assert.equal(
+    normalizeReverseTunnelSubmitBindAddr("wss_yamux", false, "127.0.0.1:28443"),
+    "",
+  );
+  assert.equal(
+    normalizeReverseTunnelSubmitBindAddr("quic_mux", true, "127.0.0.1:28443"),
+    "",
+  );
+  assert.equal(
+    normalizeReverseTunnelSubmitBindAddr("wireguard", true, "127.0.0.1:28443"),
+    "",
   );
 });

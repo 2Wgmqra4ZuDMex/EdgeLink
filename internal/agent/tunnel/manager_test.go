@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
 
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/pkg/protocol"
@@ -345,5 +351,442 @@ func TestWSSYamux_PlainWSBehindProxyAndRemoveTunnel(t *testing.T) {
 	}
 	if !errors.Is(nil, nil) {
 		t.Fatal("unreachable")
+	}
+}
+
+func freeLoopbackUDPPort(t *testing.T) int {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.ListenPacket(127.0.0.1:0): %v", err)
+	}
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+	return port
+}
+
+func freeLoopbackTCPUDPPort(t *testing.T) int {
+	t.Helper()
+	for i := 0; i < 64; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+
+		pc, uErr := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+		if uErr == nil {
+			_ = pc.Close()
+			return port
+		}
+	}
+	t.Fatalf("failed to allocate paired TCP+UDP loopback port after 64 attempts")
+	return 0
+}
+
+func startUDPEchoServer(t *testing.T) (addr string, closeFn func()) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("start udp echo server: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-ctx.Done()
+		_ = pc.Close()
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, remote, rErr := pc.ReadFrom(buf)
+			if rErr != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], remote)
+		}
+	}()
+	cleanup := func() {
+		cancel()
+		_ = pc.Close()
+	}
+	t.Cleanup(cleanup)
+	return pc.LocalAddr().String(), cleanup
+}
+
+func assertUDPEcho(t *testing.T, addr string, payload []byte) {
+	t.Helper()
+	conn, err := net.DialTimeout("udp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("net.DialTimeout(udp, %s): %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("write udp payload: %v", err)
+	}
+	buf := make([]byte, len(payload)+1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read udp echo: %v", err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("udp echo mismatch: got %d bytes, want %d bytes", n, len(payload))
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestWSSYamuxSplitBindBehindHTTPReverseProxy(t *testing.T) {
+	echoAddr, _ := startTCPEchoServer(t)
+	entryBindPort := freeLoopbackPort(t)
+	entryLocalPort := freeLoopbackPort(t)
+	bindAddr := fmt.Sprintf("127.0.0.1:%d", entryBindPort)
+	const wsPath = "/el-tun-test"
+	const secret = "split-bind-secret-123"
+
+	backendURL, _ := url.Parse("http://" + bindAddr)
+	rp := httputil.NewSingleHostReverseProxy(backendURL)
+	proxySrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != wsPath {
+			http.NotFound(w, r)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	proxySrv.EnableHTTP2 = true
+	proxySrv.StartTLS()
+	defer proxySrv.Close()
+
+	// Ensure HTTP/2 is advertised alongside HTTP/1.1 so Chrome uTLS must force http/1.1 ALPN for WS Upgrade.
+	if proxySrv.TLS != nil && len(proxySrv.TLS.NextProtos) == 0 {
+		proxySrv.TLS.NextProtos = []string{"h2", "http/1.1"}
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(proxySrv.Certificate())
+
+	proxyParsed, _ := url.Parse(proxySrv.URL)
+	endpoint := fmt.Sprintf("wss://%s%s", proxyParsed.Host, wsPath)
+
+	entryMgr := NewWSSYamuxManager(Config{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:            "tun-split",
+			Role:          "server",
+			Transport:     "wss_yamux",
+			Endpoint:      endpoint,
+			BindAddr:      bindAddr,
+			LocalPort:     entryLocalPort,
+			Secret:        secret,
+			Protocols:     []string{"tcp"},
+			TLSServerName: "example.com",
+			TLSInsecure:   boolPtr(false),
+		},
+	}); err != nil {
+		t.Fatalf("entry Reconcile: %v", err)
+	}
+
+	targetMgr := NewWSSYamuxManager(Config{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+		TLSConfig:    &tls.Config{RootCAs: pool},
+	})
+	defer func() { _ = targetMgr.Close() }()
+
+	if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:             "tun-split",
+			Role:           "client",
+			Transport:      "wss_yamux",
+			Endpoint:       endpoint,
+			TargetAddr:     echoAddr,
+			Secret:         secret,
+			Protocols:      []string{"tcp"},
+			TLSServerName:  "example.com",
+			TLSFingerprint: "chrome",
+			TLSInsecure:    boolPtr(false),
+		},
+	}); err != nil {
+		t.Fatalf("target Reconcile: %v", err)
+	}
+
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		tTel := targetMgr.Telemetry()
+		eTel := entryMgr.Telemetry()
+		return len(tTel) == 1 && tTel[0].Status == "connected" &&
+			len(eTel) == 1 && eTel[0].Status == "connected"
+	}, "split-bind chrome uTLS tunnel connected")
+
+	assertTCPEcho(t, fmt.Sprintf("127.0.0.1:%d", entryLocalPort), []byte("hello-behind-nginx-443-utls"))
+}
+
+func TestWSSYamuxUDPForwarding(t *testing.T) {
+	t.Run("udp_only_concurrent_clients_and_idle_eviction", func(t *testing.T) {
+		udpEchoAddr, _ := startUDPEchoServer(t)
+		entryWSPort := freeLoopbackPort(t)
+		entryLocalPort := freeLoopbackUDPPort(t)
+		endpoint := fmt.Sprintf("wss://127.0.0.1:%d/el-udp", entryWSPort)
+		const secret = "udp-secret-1"
+
+		entryMgr := NewWSSYamuxManager(Config{
+			PingInterval:   50 * time.Millisecond,
+			ReconnectMin:   50 * time.Millisecond,
+			ReconnectMax:   200 * time.Millisecond,
+			UDPIdleTimeout: 120 * time.Millisecond,
+		})
+		defer func() { _ = entryMgr.Close() }()
+
+		targetMgr := NewWSSYamuxManager(Config{
+			PingInterval:   50 * time.Millisecond,
+			ReconnectMin:   50 * time.Millisecond,
+			ReconnectMax:   200 * time.Millisecond,
+			UDPIdleTimeout: 120 * time.Millisecond,
+		})
+		defer func() { _ = targetMgr.Close() }()
+
+		if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:        "tun-udp",
+				Role:      "server",
+				Transport: "wss_yamux",
+				Endpoint:  endpoint,
+				LocalPort: entryLocalPort,
+				Secret:    secret,
+				Protocols: []string{"udp"},
+			},
+		}); err != nil {
+			t.Fatalf("entry Reconcile: %v", err)
+		}
+
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:         "tun-udp",
+				Role:       "client",
+				Transport:  "wss_yamux",
+				Endpoint:   endpoint,
+				TargetAddr: udpEchoAddr,
+				Secret:     secret,
+				Protocols:  []string{"udp"},
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile: %v", err)
+		}
+
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			tTel := targetMgr.Telemetry()
+			return len(tTel) == 1 && tTel[0].Status == "connected"
+		}, "udp tunnel connected")
+
+		localUDPAddr := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				for j := 0; j < 5; j++ {
+					payload := []byte(fmt.Sprintf("udp-client-%d-msg-%d", idx, j))
+					assertUDPEcho(t, localUDPAddr, payload)
+				}
+			}(i)
+		}
+		wg.Wait()
+
+		// Wait past idle timeout and confirm sessions are evicted cleanly, then send again.
+		waitTunnelCond(t, 2*time.Second, func() bool {
+			entryMgr.stateMu.RLock()
+			mt := entryMgr.tunnels["tun-udp"]
+			entryMgr.stateMu.RUnlock()
+			if mt == nil || mt.udpRelay == nil {
+				return false
+			}
+			return mt.udpRelay.sessionCount() == 0
+		}, "idle UDP sessions evicted")
+
+		assertUDPEcho(t, localUDPAddr, []byte("udp-after-idle-eviction"))
+	})
+
+	t.Run("dual_tcp_and_udp_paired_port", func(t *testing.T) {
+		tcpEchoAddr, _ := startTCPEchoServer(t)
+		udpEchoAddr, _ := startUDPEchoServer(t)
+		entryWSPort := freeLoopbackPort(t)
+		entryLocalPort := freeLoopbackTCPUDPPort(t)
+		endpoint := fmt.Sprintf("ws://127.0.0.1:%d/el-dual", entryWSPort)
+		const secret = "dual-secret-2"
+
+		var tcpDials, udpDials atomic.Int32
+		entryMgr := NewWSSYamuxManager(Config{
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = entryMgr.Close() }()
+
+		targetMgr := NewWSSYamuxManager(Config{
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+			DialTarget: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if network == "udp" {
+					udpDials.Add(1)
+					return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, udpEchoAddr)
+				}
+				tcpDials.Add(1)
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, tcpEchoAddr)
+			},
+		})
+		defer func() { _ = targetMgr.Close() }()
+
+		if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:        "tun-dual",
+				Role:      "server",
+				Transport: "wss_yamux",
+				Endpoint:  endpoint,
+				LocalPort: entryLocalPort,
+				Secret:    secret,
+				Protocols: []string{"tcp", "udp"},
+			},
+		}); err != nil {
+			t.Fatalf("entry Reconcile: %v", err)
+		}
+
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:         "tun-dual",
+				Role:       "client",
+				Transport:  "wss_yamux",
+				Endpoint:   endpoint,
+				TargetAddr: tcpEchoAddr,
+				Secret:     secret,
+				Protocols:  []string{"tcp", "udp"},
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile: %v", err)
+		}
+
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			tTel := targetMgr.Telemetry()
+			return len(tTel) == 1 && tTel[0].Status == "connected"
+		}, "dual tcp+udp tunnel connected")
+
+		localAddr := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
+		assertTCPEcho(t, localAddr, []byte("dual-tcp-payload"))
+		assertUDPEcho(t, localAddr, []byte("dual-udp-payload"))
+		if tcpDials.Load() < 1 || udpDials.Load() < 1 {
+			t.Fatalf("expected both tcp (%d) and udp (%d) target dials", tcpDials.Load(), udpDials.Load())
+		}
+	})
+}
+
+func TestWSSYamuxLegacyV1Compat(t *testing.T) {
+	echoAddr, _ := startTCPEchoServer(t)
+	entryWSPort := freeLoopbackPort(t)
+	entryLocalPort := freeLoopbackPort(t)
+	endpoint := fmt.Sprintf("ws://127.0.0.1:%d/v1-compat", entryWSPort)
+	const secret = "legacy-v1-secret"
+
+	entryMgr := NewWSSYamuxManager(Config{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:        "tun-v1",
+			Role:      "server",
+			Transport: "wss_yamux",
+			Endpoint:  endpoint,
+			LocalPort: entryLocalPort,
+			Secret:    secret,
+		},
+	}); err != nil {
+		t.Fatalf("entry Reconcile: %v", err)
+	}
+
+	// Connect a legacy v1 client WITHOUT X-Tunnel-Proto: v2 header.
+	headers, err := buildTunnelAuthHeaders("tun-v1", secret)
+	if err != nil {
+		t.Fatalf("buildTunnelAuthHeaders: %v", err)
+	}
+	ws, resp, err := websocket.DefaultDialer.Dial(endpoint, headers)
+	if err != nil {
+		t.Fatalf("legacy v1 ws dial: %v", err)
+	}
+	if resp.Header.Get("X-Tunnel-Proto") != "" {
+		t.Fatalf("expected empty X-Tunnel-Proto for legacy v1 peer, got %q", resp.Header.Get("X-Tunnel-Proto"))
+	}
+	sess, err := yamux.Client(newWSNetConn(ws), newYamuxConfig())
+	if err != nil {
+		_ = ws.Close()
+		t.Fatalf("yamux.Client: %v", err)
+	}
+	defer sess.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			st, aErr := sess.AcceptStream()
+			if aErr != nil {
+				return
+			}
+			go func(s net.Conn) {
+				defer s.Close()
+				c, dErr := net.DialTimeout("tcp", echoAddr, 2*time.Second)
+				if dErr != nil {
+					return
+				}
+				relayBidirectional(context.Background(), c, s)
+			}(st)
+		}
+	}()
+
+	assertTCPEcho(t, fmt.Sprintf("127.0.0.1:%d", entryLocalPort), []byte("legacy-v1-raw-tcp-payload"))
+	_ = sess.Close()
+	<-done
+}
+
+func TestWSSYamuxUDPRejectsNonLoopbackTarget(t *testing.T) {
+	entryWSPort := freeLoopbackPort(t)
+	endpoint := fmt.Sprintf("ws://127.0.0.1:%d/bad-udp", entryWSPort)
+
+	var dialCalls atomic.Int32
+	targetMgr := NewWSSYamuxManager(Config{
+		DialTarget: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialCalls.Add(1)
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+		},
+	})
+	defer func() { _ = targetMgr.Close() }()
+
+	for _, badTarget := range []string{"10.0.0.5:51820", "192.168.1.10:443", "localhost:443", "[::1]:443"} {
+		err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:         "tun-bad-udp",
+				Role:       "client",
+				Transport:  "wss_yamux",
+				Endpoint:   endpoint,
+				TargetAddr: badTarget,
+				Secret:     "sec",
+				Protocols:  []string{"udp"},
+			},
+		})
+		if err == nil {
+			t.Fatalf("expected UDP tunnel Reconcile to reject non-loopback TargetAddr %q", badTarget)
+		}
+	}
+	if dialCalls.Load() != 0 {
+		t.Fatalf("expected zero DialTarget calls, got %d", dialCalls.Load())
 	}
 }

@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,15 +65,18 @@ type Manager interface {
 type Config struct {
 	Logger             *slog.Logger
 	LocalBindHost      string
+	CertDir            string
 	PingInterval       time.Duration
 	ReconnectMin       time.Duration
 	ReconnectMax       time.Duration
 	AuthWindow         time.Duration
+	UDPIdleTimeout     time.Duration
 	Dialer             *websocket.Dialer
 	TLSConfig          *tls.Config
 	InsecureSkipVerify *bool
 	ServerTLSConfig    *tls.Config
 	ListenTCP          func(ctx context.Context, network, addr string) (net.Listener, error)
+	ListenPacket       func(ctx context.Context, network, addr string) (net.PacketConn, error)
 	DialTarget         func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
@@ -80,12 +85,15 @@ type WSSYamuxManager struct {
 	cfg            Config
 	logger         *slog.Logger
 	localBindHost  string
+	certDir        string
 	pingInterval   time.Duration
 	reconnectMin   time.Duration
 	reconnectMax   time.Duration
 	authWindow     time.Duration
+	udpIdleTimeout time.Duration
 	skipTLSVerify  bool
 	listenTCP      func(ctx context.Context, network, addr string) (net.Listener, error)
+	listenPacket   func(ctx context.Context, network, addr string) (net.PacketConn, error)
 	dialTarget     func(ctx context.Context, network, addr string) (net.Conn, error)
 	baseDialer     *websocket.Dialer
 	serverTLSProto *tls.Config
@@ -120,11 +128,17 @@ type parsedEndpoint struct {
 type validatedTunnel struct {
 	spec     protocol.DesiredTunnel
 	endpoint parsedEndpoint
+	bindAddr string
+	hasTCP   bool
+	hasUDP   bool
 }
 
 type managedTunnel struct {
 	spec      protocol.DesiredTunnel
 	endpoint  parsedEndpoint
+	bindAddr  string
+	hasTCP    bool
+	hasUDP    bool
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	statusMu  sync.RWMutex
@@ -135,11 +149,17 @@ type managedTunnel struct {
 	// Entry server fields
 	wsUnregister func()
 	localLn      net.Listener
+	localUDPConn net.PacketConn
+	udpRelay     *udpListenerRelay
 	sessMu       sync.Mutex
 	stopped      bool
 	activeSess   *yamux.Session
+	activeProtoV2 bool
 	nonceMu      sync.Mutex
 	seenNonces   map[string]int64
+
+	// Target client fields
+	activeTargetUDPSessions atomic.Int32
 }
 
 // NewWSSYamuxManager constructs a peer-to-peer wss_yamux reverse tunnel manager.
@@ -171,6 +191,10 @@ func NewWSSYamuxManager(cfg Config) *WSSYamuxManager {
 	if authWindow <= 0 {
 		authWindow = defaultAuthWindow
 	}
+	udpIdleTimeout := cfg.UDPIdleTimeout
+	if udpIdleTimeout <= 0 {
+		udpIdleTimeout = defaultUDPIdleTimeout
+	}
 	skipVerify := true
 	if cfg.InsecureSkipVerify != nil {
 		skipVerify = *cfg.InsecureSkipVerify
@@ -180,6 +204,11 @@ func NewWSSYamuxManager(cfg Config) *WSSYamuxManager {
 	if listenTCP == nil {
 		lc := &net.ListenConfig{}
 		listenTCP = lc.Listen
+	}
+	listenPacket := cfg.ListenPacket
+	if listenPacket == nil {
+		lc := &net.ListenConfig{}
+		listenPacket = lc.ListenPacket
 	}
 	dialTarget := cfg.DialTarget
 	if dialTarget == nil {
@@ -206,12 +235,15 @@ func NewWSSYamuxManager(cfg Config) *WSSYamuxManager {
 		cfg:            cfg,
 		logger:         logger,
 		localBindHost:  localHost,
+		certDir:        strings.TrimSpace(cfg.CertDir),
 		pingInterval:   pingInterval,
 		reconnectMin:   reconnectMin,
 		reconnectMax:   reconnectMax,
 		authWindow:     authWindow,
+		udpIdleTimeout: udpIdleTimeout,
 		skipTLSVerify:  skipVerify,
 		listenTCP:      listenTCP,
+		listenPacket:   listenPacket,
 		dialTarget:     dialTarget,
 		baseDialer:     baseDialer,
 		serverTLSProto: serverTLS,
@@ -350,8 +382,13 @@ func validateDesiredTunnels(desired []protocol.DesiredTunnel) ([]validatedTunnel
 		tun.Role = strings.ToLower(strings.TrimSpace(raw.Role))
 		tun.Transport = transport
 		tun.Endpoint = strings.TrimSpace(raw.Endpoint)
+		tun.BindAddr = strings.TrimSpace(raw.BindAddr)
 		tun.TargetAddr = strings.TrimSpace(raw.TargetAddr)
 		tun.Secret = strings.TrimSpace(raw.Secret)
+		tun.TLSServerName = strings.TrimSpace(raw.TLSServerName)
+		tun.TLSFingerprint = strings.ToLower(strings.TrimSpace(raw.TLSFingerprint))
+		tun.CertPath = strings.TrimSpace(raw.CertPath)
+		tun.KeyPath = strings.TrimSpace(raw.KeyPath)
 
 		if tun.ID == "" {
 			return nil, fmt.Errorf("%w: wss_yamux tunnel id must not be empty", domain.ErrInvalidInput)
@@ -366,6 +403,17 @@ func validateDesiredTunnels(desired []protocol.DesiredTunnel) ([]validatedTunnel
 		}
 
 		ep, err := parseTunnelEndpoint(tun.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("%w: wss_yamux tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
+		}
+
+		protocols, hasTCP, hasUDP, err := normalizeTunnelProtocols(tun.Protocols)
+		if err != nil {
+			return nil, fmt.Errorf("%w: wss_yamux tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
+		}
+		tun.Protocols = protocols
+
+		bindAddr, err := normalizeBindAddr(tun.BindAddr, true)
 		if err != nil {
 			return nil, fmt.Errorf("%w: wss_yamux tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
 		}
@@ -386,9 +434,97 @@ func validateDesiredTunnels(desired []protocol.DesiredTunnel) ([]validatedTunnel
 		out = append(out, validatedTunnel{
 			spec:     tun,
 			endpoint: ep,
+			bindAddr: bindAddr,
+			hasTCP:   hasTCP,
+			hasUDP:   hasUDP,
 		})
 	}
 	return out, nil
+}
+
+func normalizeTunnelProtocols(raw []string) ([]string, bool, bool, error) {
+	if len(raw) == 0 {
+		return []string{"tcp"}, true, false, nil
+	}
+	var hasTCP, hasUDP bool
+	for _, item := range raw {
+		switch strings.ToLower(strings.TrimSpace(item)) {
+		case "tcp":
+			hasTCP = true
+		case "udp":
+			hasUDP = true
+		case "":
+			return nil, false, false, errors.New("protocol entry must not be empty")
+		default:
+			return nil, false, false, fmt.Errorf("unsupported protocol %q", item)
+		}
+	}
+	if !hasTCP && !hasUDP {
+		return []string{"tcp"}, true, false, nil
+	}
+	out := make([]string, 0, 2)
+	if hasTCP {
+		out = append(out, "tcp")
+	}
+	if hasUDP {
+		out = append(out, "udp")
+	}
+	return out, hasTCP, hasUDP, nil
+}
+
+func normalizeBindAddr(raw string, allowScheme bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if idx := strings.Index(trimmed, "://"); idx >= 0 {
+		if !allowScheme {
+			return "", fmt.Errorf("bind_addr %q scheme is not supported", raw)
+		}
+		scheme := strings.ToLower(trimmed[:idx])
+		if scheme != "http" && scheme != "ws" {
+			return "", fmt.Errorf("bind_addr %q unsupported scheme %q", raw, scheme)
+		}
+		trimmed = trimmed[idx+3:]
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("invalid bind_addr %q (expected host:port)", raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("bind_addr %q port %q out of range [1, 65535]", raw, portStr)
+	}
+	return net.JoinHostPort(strings.TrimSpace(host), strconv.Itoa(port)), nil
+}
+
+func isLoopbackHostPort(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func resolveTunnelCertPath(rawPath, certDir string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	baseDir := strings.TrimSpace(certDir)
+	if trimmed == "" || baseDir == "" {
+		return trimmed
+	}
+	slashed := path.Clean(filepath.ToSlash(trimmed))
+	const defaultPrefix = "/etc/edgelink/certs/"
+	if strings.HasPrefix(slashed, defaultPrefix) {
+		rel := strings.TrimPrefix(slashed, defaultPrefix)
+		if rel != "" && rel != "." && !strings.HasPrefix(rel, "../") {
+			return filepath.Join(baseDir, filepath.FromSlash(rel))
+		}
+	}
+	return trimmed
 }
 
 // ValidateLoopbackTargetAddr enforces the strict SSRF allowlist requiring literal 127.0.0.1:<port>.
@@ -469,9 +605,35 @@ func desiredTunnelEqual(a, b protocol.DesiredTunnel) bool {
 		a.Role == b.Role &&
 		a.Transport == b.Transport &&
 		a.Endpoint == b.Endpoint &&
+		a.BindAddr == b.BindAddr &&
 		a.LocalPort == b.LocalPort &&
 		a.TargetAddr == b.TargetAddr &&
-		a.Secret == b.Secret
+		a.Secret == b.Secret &&
+		stringSliceEqual(a.Protocols, b.Protocols) &&
+		a.TLSServerName == b.TLSServerName &&
+		a.TLSFingerprint == b.TLSFingerprint &&
+		a.CertPath == b.CertPath &&
+		a.KeyPath == b.KeyPath &&
+		boolPtrEqual(a.TLSInsecure, b.TLSInsecure)
+}
+
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func (m *WSSYamuxManager) startTunnel(vt validatedTunnel) (*managedTunnel, error) {
@@ -479,6 +641,9 @@ func (m *WSSYamuxManager) startTunnel(vt validatedTunnel) (*managedTunnel, error
 	mt := &managedTunnel{
 		spec:       vt.spec,
 		endpoint:   vt.endpoint,
+		bindAddr:   vt.bindAddr,
+		hasTCP:     vt.hasTCP,
+		hasUDP:     vt.hasUDP,
 		cancel:     cancel,
 		status:     "connecting",
 		seenNonces: make(map[string]int64),
@@ -503,32 +668,92 @@ func (m *WSSYamuxManager) startTunnel(vt validatedTunnel) (*managedTunnel, error
 
 func (m *WSSYamuxManager) startServerTunnel(runCtx context.Context, mt *managedTunnel) error {
 	localAddr := net.JoinHostPort(m.localBindHost, strconv.Itoa(mt.spec.LocalPort))
-	localLn, err := m.listenTCP(runCtx, "tcp", localAddr)
-	if err != nil {
-		return fmt.Errorf("tunnel %s listen local %s: %w", mt.spec.ID, localAddr, err)
+	if mt.hasTCP {
+		localLn, err := m.listenTCP(runCtx, "tcp", localAddr)
+		if err != nil {
+			return fmt.Errorf("tunnel %s listen local tcp %s: %w", mt.spec.ID, localAddr, err)
+		}
+		mt.localLn = localLn
 	}
-	mt.localLn = localLn
+
+	if mt.hasUDP {
+		localUDP, err := m.listenPacket(runCtx, "udp", localAddr)
+		if err != nil {
+			if mt.localLn != nil {
+				_ = mt.localLn.Close()
+				mt.localLn = nil
+			}
+			return fmt.Errorf("tunnel %s listen local udp %s: %w", mt.spec.ID, localAddr, err)
+		}
+		mt.localUDPConn = localUDP
+	}
 
 	unregister, err := m.registerServerWSRoute(runCtx, mt)
 	if err != nil {
-		_ = localLn.Close()
-		mt.localLn = nil
+		if mt.localLn != nil {
+			_ = mt.localLn.Close()
+			mt.localLn = nil
+		}
+		if mt.localUDPConn != nil {
+			_ = mt.localUDPConn.Close()
+			mt.localUDPConn = nil
+		}
 		return err
 	}
 	mt.wsUnregister = unregister
 
-	mt.wg.Add(1)
-	go func() {
-		defer mt.wg.Done()
-		m.acceptLocalForwardLoop(runCtx, mt, localLn)
-	}()
+	if mt.localLn != nil {
+		mt.wg.Add(1)
+		go func() {
+			defer mt.wg.Done()
+			m.acceptLocalForwardLoop(runCtx, mt, mt.localLn)
+		}()
+	}
+
+	if mt.localUDPConn != nil {
+		mt.udpRelay = newUDPListenerRelay(runCtx, mt.localUDPConn, m.udpIdleTimeout, maxUDPSessions, func(ctx context.Context) (io.ReadWriteCloser, any, error) {
+			sess, protoV2 := mt.getActiveSessionWithProto()
+			if sess == nil || sess.IsClosed() {
+				return nil, nil, errors.New("no active peer session")
+			}
+			if !protoV2 {
+				return nil, nil, errors.New("peer does not support v2 udp streams")
+			}
+			stream, oErr := sess.OpenStream()
+			if oErr != nil {
+				return nil, nil, oErr
+			}
+			if wErr := writeFull(stream, []byte{StreamProtoUDP}); wErr != nil {
+				_ = stream.Close()
+				return nil, nil, wErr
+			}
+			return stream, sess, nil
+		})
+	}
 
 	return nil
 }
 
 func (m *WSSYamuxManager) registerServerWSRoute(runCtx context.Context, mt *managedTunnel) (func(), error) {
-	serverKey := mt.endpoint.scheme + "|" + mt.endpoint.listenAddr
-	useShared := mt.endpoint.port != "0"
+	listenAddr := mt.endpoint.listenAddr
+	useTLS := mt.endpoint.scheme == "wss"
+	allowHostnameWildcardFallback := true
+	if mt.bindAddr != "" {
+		listenAddr = mt.bindAddr
+		allowHostnameWildcardFallback = false
+		if isLoopbackHostPort(mt.bindAddr) {
+			// Terminated upstream by Nginx 443 reverse proxy; bind plain HTTP/WS on loopback.
+			useTLS = false
+		}
+	}
+
+	schemeKey := "ws"
+	if useTLS {
+		schemeKey = "wss|" + mt.spec.CertPath + "|" + mt.spec.KeyPath
+	}
+	serverKey := schemeKey + "|" + listenAddr
+	_, listenPort, _ := net.SplitHostPort(listenAddr)
+	useShared := listenPort != "0"
 
 	m.wsServersMu.Lock()
 	defer m.wsServersMu.Unlock()
@@ -539,7 +764,7 @@ func (m *WSSYamuxManager) registerServerWSRoute(runCtx context.Context, mt *mana
 			if prev, conflict := existing.routes[mt.endpoint.wsPath]; conflict && prev.spec.ID != mt.spec.ID {
 				existing.routesMu.Unlock()
 				return nil, fmt.Errorf("%w: tunnel %s ws path %q on %s already registered by %s",
-					domain.ErrConflict, mt.spec.ID, mt.endpoint.wsPath, mt.endpoint.listenAddr, prev.spec.ID)
+					domain.ErrConflict, mt.spec.ID, mt.endpoint.wsPath, listenAddr, prev.spec.ID)
 			}
 			existing.routes[mt.endpoint.wsPath] = mt
 			existing.routesMu.Unlock()
@@ -550,23 +775,39 @@ func (m *WSSYamuxManager) registerServerWSRoute(runCtx context.Context, mt *mana
 		}
 	}
 
-	wsTCPLn, err := m.listenTCP(runCtx, "tcp", mt.endpoint.listenAddr)
-	if err != nil && net.ParseIP(mt.endpoint.host) == nil {
+	wsTCPLn, err := m.listenTCP(runCtx, "tcp", listenAddr)
+	if err != nil && allowHostnameWildcardFallback && net.ParseIP(mt.endpoint.host) == nil {
 		// If Entry endpoint specifies a public hostname that isn't bound locally (e.g. behind NAT/CDN),
 		// fall back to listening on all interfaces for that port.
 		wsTCPLn, err = m.listenTCP(runCtx, "tcp", net.JoinHostPort("0.0.0.0", mt.endpoint.port))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("tunnel %s listen ws %s: %w", mt.spec.ID, mt.endpoint.listenAddr, err)
+		return nil, fmt.Errorf("tunnel %s listen ws %s: %w", mt.spec.ID, listenAddr, err)
 	}
 
 	wsLn := wsTCPLn
-	if mt.endpoint.scheme == "wss" {
+	if useTLS {
 		var tlsCfg *tls.Config
 		if m.serverTLSProto != nil {
 			tlsCfg = m.serverTLSProto.Clone()
+		} else if mt.spec.CertPath != "" && mt.spec.KeyPath != "" {
+			certPath := resolveTunnelCertPath(mt.spec.CertPath, m.certDir)
+			keyPath := resolveTunnelCertPath(mt.spec.KeyPath, m.certDir)
+			cert, cErr := tls.LoadX509KeyPair(certPath, keyPath)
+			if cErr != nil {
+				_ = wsTCPLn.Close()
+				return nil, fmt.Errorf("tunnel %s load TLS cert (%s, %s): %w", mt.spec.ID, certPath, keyPath, cErr)
+			}
+			tlsCfg = &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{cert},
+			}
 		} else {
-			cert, cErr := generateSelfSignedCert(mt.endpoint.host)
+			certHost := mt.spec.TLSServerName
+			if certHost == "" {
+				certHost = mt.endpoint.host
+			}
+			cert, cErr := generateSelfSignedCert(certHost)
 			if cErr != nil {
 				_ = wsTCPLn.Close()
 				return nil, fmt.Errorf("tunnel %s generate self-signed TLS cert: %w", mt.spec.ID, cErr)
@@ -608,7 +849,13 @@ func (m *WSSYamuxManager) registerServerWSRoute(runCtx context.Context, mt *mana
 			return
 		}
 
-		ws, uErr := upgrader.Upgrade(w, r, nil)
+		protoV2 := strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderTunnelProto)), TunnelProtoV2)
+		var respHeader http.Header
+		if protoV2 {
+			respHeader = http.Header{HeaderTunnelProto: []string{TunnelProtoV2}}
+		}
+
+		ws, uErr := upgrader.Upgrade(w, r, respHeader)
 		if uErr != nil {
 			m.logger.Warn("tunnel ws upgrade failed", "tunnel_id", targetMT.spec.ID, "err", uErr)
 			return
@@ -622,7 +869,7 @@ func (m *WSSYamuxManager) registerServerWSRoute(runCtx context.Context, mt *mana
 			return
 		}
 
-		if !targetMT.tryAttachSession(sess) {
+		if !targetMT.tryAttachSession(sess, protoV2) {
 			_ = sess.Close()
 			return
 		}
@@ -689,22 +936,29 @@ func (m *WSSYamuxManager) acceptLocalForwardLoop(ctx context.Context, mt *manage
 			return
 		}
 
-		sess := mt.getActiveSession()
+		sess, protoV2 := mt.getActiveSessionWithProto()
 		if sess == nil || sess.IsClosed() {
 			_ = localConn.Close()
 			continue
 		}
 
 		mt.wg.Add(1)
-		go func(lc net.Conn, s *yamux.Session) {
+		go func(lc net.Conn, s *yamux.Session, v2 bool) {
 			defer mt.wg.Done()
 			stream, oErr := s.OpenStream()
 			if oErr != nil {
 				_ = lc.Close()
 				return
 			}
+			if v2 {
+				if wErr := writeFull(stream, []byte{StreamProtoTCP}); wErr != nil {
+					_ = lc.Close()
+					_ = stream.Close()
+					return
+				}
+			}
 			relayBidirectional(ctx, lc, stream)
-		}(localConn, sess)
+		}(localConn, sess, protoV2)
 	}
 }
 
@@ -748,9 +1002,11 @@ func (m *WSSYamuxManager) runClientSession(ctx context.Context, mt *managedTunne
 	if err != nil {
 		return false, err
 	}
+	headers.Set(HeaderTunnelProto, TunnelProtoV2)
 
-	dialer := m.clientDialer(mt.endpoint.scheme)
+	dialer := m.clientDialer(mt)
 	ws, resp, err := dialer.DialContext(ctx, mt.endpoint.dialURL, headers)
+	protoV2 := resp != nil && strings.EqualFold(strings.TrimSpace(resp.Header.Get(HeaderTunnelProto)), TunnelProtoV2)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
@@ -818,25 +1074,65 @@ func (m *WSSYamuxManager) runClientSession(ctx context.Context, mt *managedTunne
 		mt.wg.Add(1)
 		go func(st *yamux.Stream) {
 			defer mt.wg.Done()
-			// Defense-in-depth: re-verify literal 127.0.0.1:<port> before dialing target.
-			if vErr := ValidateLoopbackTargetAddr(mt.spec.TargetAddr); vErr != nil {
-				mt.setStatus("error", 0, vErr.Error())
-				_ = st.Close()
-				return
+
+			streamKind := StreamProtoTCP
+			if protoV2 {
+				var hdr [1]byte
+				if _, rErr := io.ReadFull(st, hdr[:]); rErr != nil {
+					_ = st.Close()
+					return
+				}
+				streamKind = hdr[0]
 			}
-			dialCtx, dialCancel := context.WithTimeout(sessCtx, defaultTargetDialWait)
-			targetConn, dErr := m.dialTarget(dialCtx, "tcp", mt.spec.TargetAddr)
-			dialCancel()
-			if dErr != nil {
+
+			switch streamKind {
+			case StreamProtoTCP:
+				// Defense-in-depth: re-verify literal 127.0.0.1:<port> before dialing target.
+				if vErr := ValidateLoopbackTargetAddr(mt.spec.TargetAddr); vErr != nil {
+					mt.setStatus("error", 0, vErr.Error())
+					_ = st.Close()
+					return
+				}
+				dialCtx, dialCancel := context.WithTimeout(sessCtx, defaultTargetDialWait)
+				targetConn, dErr := m.dialTarget(dialCtx, "tcp", mt.spec.TargetAddr)
+				dialCancel()
+				if dErr != nil {
+					_ = st.Close()
+					return
+				}
+				relayBidirectional(sessCtx, targetConn, st)
+
+			case StreamProtoUDP:
+				// Defense-in-depth: re-verify literal 127.0.0.1:<port> before dialing target UDP.
+				if vErr := ValidateLoopbackTargetAddr(mt.spec.TargetAddr); vErr != nil {
+					mt.setStatus("error", 0, vErr.Error())
+					_ = st.Close()
+					return
+				}
+				if mt.activeTargetUDPSessions.Add(1) > maxUDPSessions {
+					mt.activeTargetUDPSessions.Add(-1)
+					_ = st.Close()
+					return
+				}
+				defer mt.activeTargetUDPSessions.Add(-1)
+
+				dialCtx, dialCancel := context.WithTimeout(sessCtx, defaultTargetDialWait)
+				targetConn, dErr := m.dialTarget(dialCtx, "udp", mt.spec.TargetAddr)
+				dialCancel()
+				if dErr != nil {
+					_ = st.Close()
+					return
+				}
+				relayTargetUDPStream(sessCtx, targetConn, st, m.udpIdleTimeout)
+
+			default:
 				_ = st.Close()
-				return
 			}
-			relayBidirectional(sessCtx, targetConn, st)
 		}(stream)
 	}
 }
 
-func (m *WSSYamuxManager) clientDialer(scheme string) *websocket.Dialer {
+func (m *WSSYamuxManager) clientDialer(mt *managedTunnel) *websocket.Dialer {
 	cp := *m.baseDialer
 	if cp.HandshakeTimeout <= 0 {
 		cp.HandshakeTimeout = defaultDialTimeout
@@ -846,16 +1142,34 @@ func (m *WSSYamuxManager) clientDialer(scheme string) *websocket.Dialer {
 	} else if cp.TLSClientConfig != nil {
 		cp.TLSClientConfig = cp.TLSClientConfig.Clone()
 	}
-	if scheme == "wss" {
+
+	insecure := m.skipTLSVerify
+	if m.cfg.InsecureSkipVerify != nil {
+		insecure = *m.cfg.InsecureSkipVerify
+	}
+	if mt.spec.TLSInsecure != nil {
+		insecure = *mt.spec.TLSInsecure
+	}
+
+	sni := strings.TrimSpace(mt.spec.TLSServerName)
+	if sni == "" {
+		sni = mt.endpoint.host
+	}
+
+	if mt.endpoint.scheme == "wss" {
 		if cp.TLSClientConfig == nil {
 			cp.TLSClientConfig = &tls.Config{
 				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: m.skipTLSVerify,
+				InsecureSkipVerify: insecure,
 			}
-		} else if m.cfg.InsecureSkipVerify != nil {
-			cp.TLSClientConfig.InsecureSkipVerify = *m.cfg.InsecureSkipVerify
-		} else if m.cfg.TLSConfig == nil && (m.cfg.Dialer == nil || m.cfg.Dialer.TLSClientConfig == nil) {
-			cp.TLSClientConfig.InsecureSkipVerify = m.skipTLSVerify
+		} else {
+			cp.TLSClientConfig.InsecureSkipVerify = insecure
+		}
+		if sni != "" && (strings.TrimSpace(mt.spec.TLSServerName) != "" || cp.TLSClientConfig.ServerName == "") {
+			cp.TLSClientConfig.ServerName = sni
+		}
+		if strings.EqualFold(strings.TrimSpace(mt.spec.TLSFingerprint), "chrome") {
+			cp.NetDialTLSContext = newChromeUTLSNetDialTLSContext(sni, insecure, cp.TLSClientConfig, cp.NetDialContext)
 		}
 	}
 	return &cp
@@ -942,7 +1256,7 @@ func (mt *managedTunnel) recordNonce(nonce string, nowUnix, windowSec int64) boo
 	return true
 }
 
-func (mt *managedTunnel) tryAttachSession(sess *yamux.Session) bool {
+func (mt *managedTunnel) tryAttachSession(sess *yamux.Session, protoV2 bool) bool {
 	mt.sessMu.Lock()
 	if mt.stopped {
 		mt.sessMu.Unlock()
@@ -950,6 +1264,7 @@ func (mt *managedTunnel) tryAttachSession(sess *yamux.Session) bool {
 	}
 	prev := mt.activeSess
 	mt.activeSess = sess
+	mt.activeProtoV2 = protoV2
 	mt.wg.Add(1)
 	mt.sessMu.Unlock()
 
@@ -967,11 +1282,12 @@ func (mt *managedTunnel) tryAttachSession(sess *yamux.Session) bool {
 	return true
 }
 
-func (mt *managedTunnel) getActiveSession() *yamux.Session {
+func (mt *managedTunnel) getActiveSessionWithProto() (*yamux.Session, bool) {
 	mt.sessMu.Lock()
 	s := mt.activeSess
+	v2 := mt.activeProtoV2
 	mt.sessMu.Unlock()
-	return s
+	return s, v2
 }
 
 func (mt *managedTunnel) clearActiveSession(sess *yamux.Session) bool {
@@ -979,6 +1295,7 @@ func (mt *managedTunnel) clearActiveSession(sess *yamux.Session) bool {
 	defer mt.sessMu.Unlock()
 	if mt.activeSess == sess {
 		mt.activeSess = nil
+		mt.activeProtoV2 = false
 		return true
 	}
 	return false
@@ -1014,13 +1331,23 @@ func (mt *managedTunnel) stop() {
 		mt.wsUnregister()
 		mt.wsUnregister = nil
 	}
+	if mt.udpRelay != nil {
+		mt.udpRelay.close()
+		mt.udpRelay = nil
+	}
+	if mt.localUDPConn != nil {
+		_ = mt.localUDPConn.Close()
+		mt.localUDPConn = nil
+	}
 	if mt.localLn != nil {
 		_ = mt.localLn.Close()
+		mt.localLn = nil
 	}
 	mt.sessMu.Lock()
 	mt.stopped = true
 	sess := mt.activeSess
 	mt.activeSess = nil
+	mt.activeProtoV2 = false
 	mt.sessMu.Unlock()
 	if sess != nil {
 		_ = sess.Close()

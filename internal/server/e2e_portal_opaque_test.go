@@ -3254,8 +3254,12 @@ func runPortalTier1(t *testing.T, getServerBin func() string) {
 
 		db := portalOpenSQLite(t, dbPath)
 		var migVer int
-		if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&migVer); err != nil || migVer != 6 {
-			t.Fatalf("expected schema_migrations MAX(version)==6, got %d (err=%v)", migVer, err)
+		if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&migVer); err != nil || migVer < 6 {
+			t.Fatalf("expected schema_migrations MAX(version)>=6, got %d (err=%v)", migVer, err)
+		}
+		var v6Count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 6`).Scan(&v6Count); err != nil || v6Count != 1 {
+			t.Fatalf("expected schema_migrations version=6 count==1, got %d (err=%v)", v6Count, err)
 		}
 
 		// system-pending-plan not pre-seeded during V6 migration
@@ -4041,8 +4045,12 @@ func runPortalTier2(t *testing.T, getServerBin func() string) {
 
 		db := portalOpenSQLite(t, dbPath)
 		var migVer int
-		if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&migVer); err != nil || migVer != 6 {
-			t.Fatalf("expected schema_migrations MAX(version)==6 after reopen, got %d", migVer)
+		if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&migVer); err != nil || migVer < 6 {
+			t.Fatalf("expected schema_migrations MAX(version)>=6 after reopen, got %d (err=%v)", migVer, err)
+		}
+		var v6Count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 6`).Scan(&v6Count); err != nil || v6Count != 1 {
+			t.Fatalf("expected schema_migrations version=6 count==1 after reopen, got %d (err=%v)", v6Count, err)
 		}
 		var settings portalSettingsDTO
 		portalAdminJSON(env2, http.MethodGet, "/api/portal/settings", nil, http.StatusOK, &settings)

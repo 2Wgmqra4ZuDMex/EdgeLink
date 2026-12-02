@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -230,6 +231,11 @@ func CompileMachineTunnels(ctx context.Context, input TunnelCompileInput) (*Comp
 			var certPath, keyPath string
 			var tlsInsecure *bool
 			loopbackBind := isLoopbackHostPort(bindAddr)
+			if loopbackBind {
+				if pErr := ValidateWSSLoopbackEndpointPath(endpoint); pErr != nil {
+					return nil, fmt.Errorf("%w: wss_yamux tunnel %q: %v", domain.ErrInvalidInput, tun.ID, pErr)
+				}
+			}
 			if scheme == "wss" {
 				if loopbackBind {
 					// Terminated by Entry Nginx 443 site with real ACME cert; Entry tunnel listens plain WS on loopback.
@@ -582,4 +588,38 @@ func isLoopbackHostPort(addr string) bool {
 		return false
 	}
 	return isLoopbackAddr(host)
+}
+
+// IsLoopbackTunnelBindAddr reports whether bindAddr is a valid loopback host:port
+// (optionally prefixed with http:// or ws:// for wss_yamux).
+func IsLoopbackTunnelBindAddr(bindAddr string) bool {
+	norm, err := normalizeTunnelBindAddr(domain.TunnelTransportWSSYamux, bindAddr)
+	if err != nil {
+		return false
+	}
+	return isLoopbackHostPort(norm)
+}
+
+// ValidateWSSLoopbackEndpointPath verifies that a loopback-bound wss_yamux endpoint
+// carries a clean, non-root WebSocket path safe for Nginx location injection.
+func ValidateWSSLoopbackEndpointPath(endpoint string) error {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil {
+		return fmt.Errorf("invalid endpoint: %v", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "ws" && scheme != "wss" {
+		return fmt.Errorf("endpoint must use ws:// or wss://")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("endpoint missing host")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("loopback wss_yamux endpoint must not contain query or fragment")
+	}
+	wsPath := u.Path
+	if wsPath == "" || wsPath == "/" {
+		return errors.New("loopback wss_yamux endpoint path must not be empty or '/'")
+	}
+	return validateNginxPath(wsPath)
 }

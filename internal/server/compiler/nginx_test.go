@@ -2024,6 +2024,9 @@ func TestCompileNginx_ReverseTunnelAutoInjection(t *testing.T) {
 		if !strings.Contains(trContent, "location = /el-tun-tr {") || !strings.Contains(trContent, "proxy_pass http://127.0.0.1:28445;") {
 			t.Fatalf("transport site missing injected tunnel location:\n%s", trContent)
 		}
+		if strings.Index(trContent, "location = /el-tun-tr {") > strings.Index(trContent, "location /vless-ws {") {
+			t.Fatalf("expected exact-match tunnel location = /el-tun-tr before prefix location /vless-ws:\n%s", trContent)
+		}
 	})
 
 	t.Run("rejects_path_collision_and_unsafe_paths", func(t *testing.T) {

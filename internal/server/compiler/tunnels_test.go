@@ -802,4 +802,38 @@ func TestCompileMachineTunnels_DualEngineAndNetTune(t *testing.T) {
 			t.Fatalf("unexpected CompileNetTune(bbr_cake): %+v", cake)
 		}
 	})
+
+	t.Run("wss_yamux_loopback_rejects_invalid_paths", func(t *testing.T) {
+		for _, badEP := range []string{
+			"wss://dls.mozheyu.top",
+			"wss://dls.mozheyu.top/",
+			"wss://dls.mozheyu.top/el-tun?x=1",
+			"wss://dls.mozheyu.top/el-tun#frag",
+			"wss://dls.mozheyu.top/bad;dir",
+			"wss://dls.mozheyu.top/bad/../path",
+		} {
+			tun := domain.ReverseTunnel{
+				ID:                  "tun-bad-loopback",
+				Name:                "bad-loopback",
+				EntryMachineID:      entryMachine.ID,
+				TargetMachineID:     targetMachine.ID,
+				Transport:           domain.TunnelTransportWSSYamux,
+				EntryListenEndpoint: badEP,
+				EntryBindAddr:       "127.0.0.1:28443",
+				EntryLocalPort:      18443,
+				TargetInboundID:     vlessInb.ID,
+				SecretEnc:           secretEnc,
+				Enabled:             true,
+			}
+			_, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+				Machine:      entryMachine,
+				Tunnels:      []domain.ReverseTunnel{tun},
+				InboundsByID: inboundsByID,
+				DecryptKey:   key,
+			})
+			if !errors.Is(err, domain.ErrInvalidInput) {
+				t.Fatalf("endpoint %q: expected ErrInvalidInput, got %v", badEP, err)
+			}
+		}
+	})
 }

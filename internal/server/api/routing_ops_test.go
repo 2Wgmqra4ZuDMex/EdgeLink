@@ -1069,4 +1069,38 @@ func TestReverseTunnelsV7AndMachineNetTune(t *testing.T) {
 	if len(desired.Tunnels) != 2 || desired.Tunnels[0].Transport != "quic_mux" {
 		t.Fatalf("expected 2 quic_mux DesiredTunnels, got %+v", desired.Tunnels)
 	}
+
+	// 4. Machine with ZERO nginx_configs still eagerly rejects invalid wss_yamux loopback paths.
+	bareEntryRec := doReq(t, srv, http.MethodPost, "/el-v7-api/api/machines", map[string]any{
+		"name":         "bare-entry-no-nginx",
+		"public_ip":    "203.0.113.71",
+		"network_mode": "public",
+	}, authHdr)
+	if bareEntryRec.Code != http.StatusCreated {
+		t.Fatalf("create bareEntry = %d: %s", bareEntryRec.Code, bareEntryRec.Body.String())
+	}
+	var bareEntry domain.Machine
+	_ = json.Unmarshal(bareEntryRec.Body.Bytes(), &bareEntry)
+
+	for _, badEP := range []string{
+		"wss://bare.mozheyu.top",
+		"wss://bare.mozheyu.top/",
+		"wss://bare.mozheyu.top/bad;path",
+		"wss://bare.mozheyu.top/el-tun?a=1",
+		"wss://bare.mozheyu.top/el/../tun",
+	} {
+		rec := doReq(t, srv, http.MethodPost, "/el-v7-api/api/reverse-tunnels", map[string]any{
+			"name":                  "bad-loopback-no-nginx",
+			"entry_machine_id":      bareEntry.ID,
+			"target_machine_id":     targetM.ID,
+			"transport":             "wss_yamux",
+			"entry_listen_endpoint": badEP,
+			"entry_bind_addr":       "127.0.0.1:28443",
+			"entry_local_port":      18452,
+			"target_inbound_id":     inb.ID,
+		}, authHdr)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("endpoint %q with zero nginx_configs = %d, want 400: %s", badEP, rec.Code, rec.Body.String())
+		}
+	}
 }

@@ -694,14 +694,14 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 		}
 
 		hasRootRoute := false
+		for _, tr := range opts.tunnelRoutes {
+			writeNginxTunnelLocation(&b, tr)
+		}
 		for _, r := range opts.routes {
 			if r.Path == "/" {
 				hasRootRoute = true
 			}
 			writeHTTPTransportLocation(&b, r)
-		}
-		for _, tr := range opts.tunnelRoutes {
-			writeNginxTunnelLocation(&b, tr)
 		}
 		if !hasRootRoute {
 			writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir)
@@ -729,14 +729,14 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 				writeHTTPSecurityDirectives(&b, opts.siteSlug, zoneSuffix, opts.security)
 			}
 			hasRootRoute := false
+			for _, tr := range opts.tunnelRoutes {
+				writeNginxTunnelLocation(&b, tr)
+			}
 			for _, r := range opts.routes {
 				if r.Path == "/" {
 					hasRootRoute = true
 				}
 				writeHTTPTransportLocation(&b, r)
-			}
-			for _, tr := range opts.tunnelRoutes {
-				writeNginxTunnelLocation(&b, tr)
 			}
 			if !hasRootRoute {
 				writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir)
@@ -1687,28 +1687,15 @@ func collectNginxTunnelRoutes(machineID string, tunnels []domain.ReverseTunnel) 
 			return nil, fmt.Errorf("%w: reverse tunnel %q entry_bind_addr contains unsafe characters", domain.ErrInvalidInput, tun.ID)
 		}
 
+		if err := ValidateWSSLoopbackEndpointPath(tun.EntryListenEndpoint); err != nil {
+			return nil, fmt.Errorf("%w: reverse tunnel %q: %v", domain.ErrInvalidInput, tun.ID, err)
+		}
 		u, uErr := url.Parse(strings.TrimSpace(tun.EntryListenEndpoint))
 		if uErr != nil {
 			return nil, fmt.Errorf("%w: reverse tunnel %q invalid endpoint: %v", domain.ErrInvalidInput, tun.ID, uErr)
 		}
-		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-		if scheme != "ws" && scheme != "wss" {
-			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint must use ws:// or wss://", domain.ErrInvalidInput, tun.ID)
-		}
 		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
-		if host == "" {
-			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint missing host", domain.ErrInvalidInput, tun.ID)
-		}
-		if u.RawQuery != "" || u.Fragment != "" {
-			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint must not contain query or fragment", domain.ErrInvalidInput, tun.ID)
-		}
 		wsPath := u.Path
-		if wsPath == "" || wsPath == "/" {
-			return nil, fmt.Errorf("%w: reverse tunnel %q loopback endpoint path must not be empty or '/'", domain.ErrInvalidInput, tun.ID)
-		}
-		if err := validateNginxPath(wsPath); err != nil {
-			return nil, fmt.Errorf("%w: reverse tunnel %q endpoint path %q: %v", domain.ErrInvalidInput, tun.ID, wsPath, err)
-		}
 
 		out = append(out, parsedNginxTunnel{
 			tunnelID: tun.ID,

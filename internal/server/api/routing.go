@@ -1196,6 +1196,11 @@ func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain
 	if err := validateReverseTunnelEndpoint(tun.Transport, tun.EntryListenEndpoint); err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
 	}
+	if tun.Transport == domain.TunnelTransportWSSYamux && compiler.IsLoopbackTunnelBindAddr(tun.EntryBindAddr) {
+		if err := compiler.ValidateWSSLoopbackEndpointPath(tun.EntryListenEndpoint); err != nil {
+			return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
+		}
+	}
 	if tun.TargetInboundID == "" {
 		return nil, fmt.Errorf("%w: target_inbound_id is required", domain.ErrInvalidInput)
 	}

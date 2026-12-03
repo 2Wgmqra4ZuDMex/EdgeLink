@@ -171,6 +171,29 @@ func (m TunnelProtocolMode) Valid() bool {
 	return m == TunnelProtocolAuto || m == TunnelProtocolTCP || m == TunnelProtocolUDP || m == TunnelProtocolTCPUDP
 }
 
+type TunnelCongestionControl string
+
+const (
+	TunnelCCBBR    TunnelCongestionControl = "bbr"
+	TunnelCCBrutal TunnelCongestionControl = "brutal"
+	TunnelCCReno   TunnelCongestionControl = "reno"
+)
+
+func (c TunnelCongestionControl) Valid() bool {
+	return c == TunnelCCBBR || c == TunnelCCBrutal || c == TunnelCCReno
+}
+
+type TunnelObfsType string
+
+const (
+	TunnelObfsNone       TunnelObfsType = ""
+	TunnelObfsSalamander TunnelObfsType = "salamander"
+)
+
+func (o TunnelObfsType) Valid() bool {
+	return o == TunnelObfsNone || o == TunnelObfsSalamander
+}
+
 type UserRole string
 
 const (
@@ -464,9 +487,14 @@ type ReverseTunnel struct {
 	EntryLocalPort      int                `json:"entry_local_port"`
 	TargetInboundID     string             `json:"target_inbound_id"`
 	CertificateID       *string            `json:"certificate_id,omitempty"`
-	Protocols           TunnelProtocolMode `json:"protocols"`
-	TLSFingerprint      string             `json:"tls_fingerprint"`
-	SecretEnc           string             `json:"-"`
+	Protocols           TunnelProtocolMode      `json:"protocols"`
+	TLSFingerprint      string                  `json:"tls_fingerprint"`
+	CongestionControl   TunnelCongestionControl `json:"congestion_control"`
+	UpMbps              int                     `json:"up_mbps"`
+	DownMbps            int                     `json:"down_mbps"`
+	ObfsType            TunnelObfsType          `json:"obfs_type"`
+	HasObfsPassword     bool                    `json:"has_obfs_password"`
+	SecretEnc           string                  `json:"-"`
 	Status              string          `json:"status"`
 	LatencyMS           int             `json:"latency_ms"`
 	LastConnectedAt     *time.Time      `json:"last_connected_at,omitempty"`

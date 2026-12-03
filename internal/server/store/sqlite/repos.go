@@ -1166,7 +1166,8 @@ func (s *Store) DeleteRouteRule(ctx context.Context, id string) error {
 const reverseTunnelSelectCols = `
 	id, name, entry_machine_id, target_machine_id, transport, entry_listen_endpoint,
 	entry_bind_addr, entry_local_port, target_inbound_id, certificate_id, protocols,
-	tls_fingerprint, secret_enc, status, latency_ms, last_connected_at,
+	tls_fingerprint, congestion_control, up_mbps, down_mbps, obfs_type,
+	secret_enc, status, latency_ms, last_connected_at,
 	enabled, created_at, updated_at`
 
 func scanReverseTunnel(sc scanner) (*domain.ReverseTunnel, error) {
@@ -1175,6 +1176,8 @@ func scanReverseTunnel(sc scanner) (*domain.ReverseTunnel, error) {
 		transport  string
 		certID     sql.NullString
 		protocols  string
+		cc         string
+		obfsType   string
 		lastConnNs sql.NullInt64
 		enabled    int
 		createdNs  int64
@@ -1193,6 +1196,10 @@ func scanReverseTunnel(sc scanner) (*domain.ReverseTunnel, error) {
 		&certID,
 		&protocols,
 		&tun.TLSFingerprint,
+		&cc,
+		&tun.UpMbps,
+		&tun.DownMbps,
+		&obfsType,
 		&tun.SecretEnc,
 		&tun.Status,
 		&tun.LatencyMS,
@@ -1210,6 +1217,12 @@ func scanReverseTunnel(sc scanner) (*domain.ReverseTunnel, error) {
 	if tun.Protocols == "" {
 		tun.Protocols = domain.TunnelProtocolAuto
 	}
+	tun.CongestionControl = domain.TunnelCongestionControl(cc)
+	if tun.CongestionControl == "" {
+		tun.CongestionControl = domain.TunnelCCBBR
+	}
+	tun.ObfsType = domain.TunnelObfsType(obfsType)
+	tun.HasObfsPassword = tun.ObfsType == domain.TunnelObfsSalamander
 	tun.LastConnectedAt = nullInt64ToTimePtr(lastConnNs)
 	tun.Enabled = intToBool(enabled)
 	tun.CreatedAt = int64ToTime(createdNs)
@@ -1235,6 +1248,18 @@ func (s *Store) CreateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 	if !tun.Protocols.Valid() {
 		return fmt.Errorf("%w: invalid tunnel protocols %q", domain.ErrInvalidInput, tun.Protocols)
 	}
+	if tun.CongestionControl == "" {
+		tun.CongestionControl = domain.TunnelCCBBR
+	}
+	if !tun.CongestionControl.Valid() {
+		return fmt.Errorf("%w: invalid tunnel congestion_control %q", domain.ErrInvalidInput, tun.CongestionControl)
+	}
+	if !tun.ObfsType.Valid() {
+		return fmt.Errorf("%w: invalid tunnel obfs_type %q", domain.ErrInvalidInput, tun.ObfsType)
+	}
+	if tun.UpMbps < 0 || tun.DownMbps < 0 {
+		return fmt.Errorf("%w: tunnel bandwidth mbps must be non-negative", domain.ErrInvalidInput)
+	}
 	if tun.Status == "" {
 		tun.Status = "pending"
 	}
@@ -1253,9 +1278,10 @@ func (s *Store) CreateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 		INSERT INTO reverse_tunnels (
 			id, name, entry_machine_id, target_machine_id, transport, entry_listen_endpoint,
 			entry_bind_addr, entry_local_port, target_inbound_id, certificate_id, protocols,
-			tls_fingerprint, secret_enc, status, latency_ms, last_connected_at, enabled,
+			tls_fingerprint, congestion_control, up_mbps, down_mbps, obfs_type,
+			secret_enc, status, latency_ms, last_connected_at, enabled,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.writeDB.ExecContext(
 		ctx, q,
 		tun.ID,
@@ -1270,6 +1296,10 @@ func (s *Store) CreateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 		nullStrFromPtr(tun.CertificateID),
 		string(tun.Protocols),
 		tun.TLSFingerprint,
+		string(tun.CongestionControl),
+		tun.UpMbps,
+		tun.DownMbps,
+		string(tun.ObfsType),
 		tun.SecretEnc,
 		tun.Status,
 		tun.LatencyMS,
@@ -1358,6 +1388,18 @@ func (s *Store) UpdateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 	if !tun.Protocols.Valid() {
 		return fmt.Errorf("%w: invalid tunnel protocols %q", domain.ErrInvalidInput, tun.Protocols)
 	}
+	if tun.CongestionControl == "" {
+		tun.CongestionControl = domain.TunnelCCBBR
+	}
+	if !tun.CongestionControl.Valid() {
+		return fmt.Errorf("%w: invalid tunnel congestion_control %q", domain.ErrInvalidInput, tun.CongestionControl)
+	}
+	if !tun.ObfsType.Valid() {
+		return fmt.Errorf("%w: invalid tunnel obfs_type %q", domain.ErrInvalidInput, tun.ObfsType)
+	}
+	if tun.UpMbps < 0 || tun.DownMbps < 0 {
+		return fmt.Errorf("%w: tunnel bandwidth mbps must be non-negative", domain.ErrInvalidInput)
+	}
 	tun.UpdatedAt = time.Now().UTC()
 
 	const q = `
@@ -1365,6 +1407,7 @@ func (s *Store) UpdateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 			name = ?, entry_machine_id = ?, target_machine_id = ?, transport = ?,
 			entry_listen_endpoint = ?, entry_bind_addr = ?, entry_local_port = ?, target_inbound_id = ?,
 			certificate_id = ?, protocols = ?, tls_fingerprint = ?,
+			congestion_control = ?, up_mbps = ?, down_mbps = ?, obfs_type = ?,
 			secret_enc = ?, status = ?, latency_ms = ?, last_connected_at = ?,
 			enabled = ?, updated_at = ?
 		WHERE id = ?`
@@ -1381,6 +1424,10 @@ func (s *Store) UpdateReverseTunnel(ctx context.Context, tun *domain.ReverseTunn
 		nullStrFromPtr(tun.CertificateID),
 		string(tun.Protocols),
 		tun.TLSFingerprint,
+		string(tun.CongestionControl),
+		tun.UpMbps,
+		tun.DownMbps,
+		string(tun.ObfsType),
 		tun.SecretEnc,
 		tun.Status,
 		tun.LatencyMS,

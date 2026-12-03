@@ -264,6 +264,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			name:    "tunnels_and_net_tune_v7",
 			apply:   applyMigrationV7TunnelsAndNetTune,
 		},
+		{
+			version: 8,
+			name:    "quic_congestion_and_obfs_v8",
+			apply:   applyMigrationV8QuicCongestionAndObfs,
+		},
 	}
 
 	for _, m := range migrations {
@@ -587,6 +592,39 @@ func applyMigrationV7TunnelsAndNetTune(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 
+	return nil
+}
+
+func applyMigrationV8QuicCongestionAndObfs(ctx context.Context, tx *sql.Tx) error {
+	var hasTunnels int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'reverse_tunnels'`).Scan(&hasTunnels); err != nil {
+		return fmt.Errorf("sqlite: check reverse_tunnels existence for v8: %w", err)
+	}
+	if hasTunnels == 0 {
+		return nil
+	}
+
+	tCols, err := tableColumns(ctx, tx, "reverse_tunnels")
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect reverse_tunnels columns for v8: %w", err)
+	}
+	adds := []struct {
+		name string
+		ddl  string
+	}{
+		{"congestion_control", "ALTER TABLE reverse_tunnels ADD COLUMN congestion_control TEXT NOT NULL DEFAULT 'bbr'"},
+		{"up_mbps", "ALTER TABLE reverse_tunnels ADD COLUMN up_mbps INTEGER NOT NULL DEFAULT 0"},
+		{"down_mbps", "ALTER TABLE reverse_tunnels ADD COLUMN down_mbps INTEGER NOT NULL DEFAULT 0"},
+		{"obfs_type", "ALTER TABLE reverse_tunnels ADD COLUMN obfs_type TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, col := range adds {
+		if tCols[col.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("sqlite: add reverse_tunnels.%s for v8: %w", col.name, err)
+		}
+	}
 	return nil
 }
 
@@ -933,6 +971,10 @@ CREATE TABLE IF NOT EXISTS reverse_tunnels (
 	certificate_id        TEXT NULL REFERENCES certificates(id) ON DELETE SET NULL,
 	protocols             TEXT NOT NULL DEFAULT 'auto',
 	tls_fingerprint       TEXT NOT NULL DEFAULT '',
+	congestion_control    TEXT NOT NULL DEFAULT 'bbr',
+	up_mbps               INTEGER NOT NULL DEFAULT 0,
+	down_mbps             INTEGER NOT NULL DEFAULT 0,
+	obfs_type             TEXT NOT NULL DEFAULT '',
 	secret_enc            TEXT NOT NULL DEFAULT '',
 	status                TEXT NOT NULL DEFAULT 'pending',
 	latency_ms            INTEGER NOT NULL DEFAULT 0,

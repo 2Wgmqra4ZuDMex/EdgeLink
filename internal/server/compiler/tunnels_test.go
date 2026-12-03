@@ -78,12 +78,13 @@ func TestTunnelSecretsEncryptDecryptAndSubnetAllocation(t *testing.T) {
 		EntryTunnelIP:    entryIP1,
 		TargetTunnelIP:   targetIP1,
 		SharedToken:      "shared-yamux-secret-123",
+		ObfsPassword:     "salamander-secret-xyz",
 	}
 	enc, err := compiler.EncryptTunnelSecrets(key, bundle)
 	if err != nil {
 		t.Fatalf("EncryptTunnelSecrets: %v", err)
 	}
-	if strings.Contains(enc, entryPriv) || strings.Contains(enc, "shared-yamux-secret-123") {
+	if strings.Contains(enc, entryPriv) || strings.Contains(enc, "shared-yamux-secret-123") || strings.Contains(enc, "salamander-secret-xyz") {
 		t.Fatal("encrypted secret bundle must not contain plaintext secrets")
 	}
 	dec, err := compiler.DecryptTunnelSecrets(key, enc)
@@ -92,6 +93,20 @@ func TestTunnelSecretsEncryptDecryptAndSubnetAllocation(t *testing.T) {
 	}
 	if dec != bundle {
 		t.Fatalf("decrypted bundle mismatch: got %+v want %+v", dec, bundle)
+	}
+
+	// Legacy secret JSON without "obfs_password" must decrypt cleanly with ObfsPassword == "".
+	legacyRaw := []byte(`{"shared_token":"legacy-shared-token"}`)
+	legacyEnc, err := crypto.EncryptAESGCM(key, legacyRaw)
+	if err != nil {
+		t.Fatalf("EncryptAESGCM legacy: %v", err)
+	}
+	legacyDec, err := compiler.DecryptTunnelSecrets(key, legacyEnc)
+	if err != nil {
+		t.Fatalf("DecryptTunnelSecrets(legacy): %v", err)
+	}
+	if legacyDec.SharedToken != "legacy-shared-token" || legacyDec.ObfsPassword != "" {
+		t.Fatalf("unexpected legacy decrypted bundle: %+v", legacyDec)
 	}
 	if _, err := compiler.DecryptTunnelSecrets(wrongKey, enc); err == nil {
 		t.Fatal("expected DecryptTunnelSecrets with wrong key to fail")
@@ -833,6 +848,285 @@ func TestCompileMachineTunnels_DualEngineAndNetTune(t *testing.T) {
 			})
 			if !errors.Is(err, domain.ErrInvalidInput) {
 				t.Fatalf("endpoint %q: expected ErrInvalidInput, got %v", badEP, err)
+			}
+		}
+	})
+}
+
+func TestCompileMachineTunnels_QUICCongestionAndSalamander(t *testing.T) {
+	ctx := context.Background()
+	key, err := crypto.DeriveKey("compile-quic-cc-obfs-master")
+	if err != nil {
+		t.Fatalf("DeriveKey: %v", err)
+	}
+
+	entryMachine := domain.Machine{ID: "m-entry", Name: "entry-vps"}
+	targetMachine := domain.Machine{ID: "m-target", Name: "nat-box"}
+	vlessInb := domain.Inbound{
+		ID:         "inb-vless",
+		MachineID:  targetMachine.ID,
+		Tag:        "nat-vless",
+		Protocol:   domain.ProtocolVLESS,
+		Listen:     "127.0.0.1",
+		ListenPort: 20443,
+		TLSMode:    domain.TLSModeNone,
+		Enabled:    true,
+	}
+	inboundsByID := map[string]domain.Inbound{vlessInb.ID: vlessInb}
+
+	secretNoObfs, err := compiler.EncryptTunnelSecrets(key, compiler.TunnelSecretBundle{
+		SharedToken:  "shared-quic-token",
+		ObfsPassword: "stale-leftover-password",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets(noObfs): %v", err)
+	}
+	secretWithObfs, err := compiler.EncryptTunnelSecrets(key, compiler.TunnelSecretBundle{
+		SharedToken:  "shared-quic-token",
+		ObfsPassword: "salamander-pass-42",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets(withObfs): %v", err)
+	}
+	secretBlankObfs, err := compiler.EncryptTunnelSecrets(key, compiler.TunnelSecretBundle{
+		SharedToken:  "shared-quic-token",
+		ObfsPassword: "   ",
+	})
+	if err != nil {
+		t.Fatalf("EncryptTunnelSecrets(blankObfs): %v", err)
+	}
+
+	t.Run("legacy_empty_cc_defaults_to_bbr_and_omits_stale_obfs_password", func(t *testing.T) {
+		tun := domain.ReverseTunnel{
+			ID:                  "tun-quic-default",
+			Name:                "quic-default",
+			EntryMachineID:      entryMachine.ID,
+			TargetMachineID:     targetMachine.ID,
+			Transport:           domain.TunnelTransportQUICMux,
+			EntryListenEndpoint: "quic://quic.example.com:29443",
+			EntryBindAddr:       "0.0.0.0:29443",
+			EntryLocalPort:      18443,
+			TargetInboundID:     vlessInb.ID,
+			Protocols:           domain.TunnelProtocolTCPUDP,
+			SecretEnc:           secretNoObfs,
+			Enabled:             true,
+		}
+		for _, m := range []domain.Machine{entryMachine, targetMachine} {
+			out, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+				Machine:      m,
+				Tunnels:      []domain.ReverseTunnel{tun},
+				InboundsByID: inboundsByID,
+				DecryptKey:   key,
+			})
+			if err != nil {
+				t.Fatalf("CompileMachineTunnels(%s): %v", m.ID, err)
+			}
+			if len(out.DesiredTunnels) != 1 {
+				t.Fatalf("expected 1 DesiredTunnel for %s, got %d", m.ID, len(out.DesiredTunnels))
+			}
+			dt := out.DesiredTunnels[0]
+			if dt.CongestionControl != "bbr" || dt.UpMbps != 0 || dt.DownMbps != 0 || dt.ObfsType != "" || dt.ObfsPassword != "" {
+				t.Fatalf("unexpected default QUIC fields for %s: %+v", m.ID, dt)
+			}
+		}
+	})
+
+	t.Run("brutal_and_salamander_emitted_to_entry_and_target", func(t *testing.T) {
+		tun := domain.ReverseTunnel{
+			ID:                  "tun-quic-brutal-obfs",
+			Name:                "quic-brutal-obfs",
+			EntryMachineID:      entryMachine.ID,
+			TargetMachineID:     targetMachine.ID,
+			Transport:           domain.TunnelTransportQUICMux,
+			EntryListenEndpoint: "quic://quic.example.com:29444",
+			EntryBindAddr:       "0.0.0.0:29444",
+			EntryLocalPort:      18444,
+			TargetInboundID:     vlessInb.ID,
+			Protocols:           domain.TunnelProtocolTCPUDP,
+			CongestionControl:   domain.TunnelCCBrutal,
+			UpMbps:              50,
+			DownMbps:            100,
+			ObfsType:            domain.TunnelObfsSalamander,
+			SecretEnc:           secretWithObfs,
+			Enabled:             true,
+		}
+		for _, m := range []domain.Machine{entryMachine, targetMachine} {
+			out, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+				Machine:      m,
+				Tunnels:      []domain.ReverseTunnel{tun},
+				InboundsByID: inboundsByID,
+				DecryptKey:   key,
+			})
+			if err != nil {
+				t.Fatalf("CompileMachineTunnels(%s): %v", m.ID, err)
+			}
+			if len(out.DesiredTunnels) != 1 {
+				t.Fatalf("expected 1 DesiredTunnel for %s, got %d", m.ID, len(out.DesiredTunnels))
+			}
+			dt := out.DesiredTunnels[0]
+			if dt.CongestionControl != "brutal" ||
+				dt.UpMbps != 50 ||
+				dt.DownMbps != 100 ||
+				dt.ObfsType != "salamander" ||
+				dt.ObfsPassword != "salamander-pass-42" {
+				t.Fatalf("unexpected Brutal+Salamander fields for %s: %+v", m.ID, dt)
+			}
+		}
+	})
+
+	t.Run("invalid_quic_cc_bandwidth_and_salamander_rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			tun  domain.ReverseTunnel
+		}{
+			{
+				name: "salamander_missing_password",
+				tun: domain.ReverseTunnel{
+					ID:                  "tun-bad-1",
+					Name:                "bad-1",
+					EntryMachineID:      entryMachine.ID,
+					TargetMachineID:     targetMachine.ID,
+					Transport:           domain.TunnelTransportQUICMux,
+					EntryListenEndpoint: "quic://quic.example.com:29445",
+					EntryLocalPort:      18445,
+					TargetInboundID:     vlessInb.ID,
+					CongestionControl:   domain.TunnelCCBBR,
+					ObfsType:            domain.TunnelObfsSalamander,
+					SecretEnc:           secretBlankObfs,
+					Enabled:             true,
+				},
+			},
+			{
+				name: "brutal_zero_bandwidth",
+				tun: domain.ReverseTunnel{
+					ID:                  "tun-bad-2",
+					Name:                "bad-2",
+					EntryMachineID:      entryMachine.ID,
+					TargetMachineID:     targetMachine.ID,
+					Transport:           domain.TunnelTransportQUICMux,
+					EntryListenEndpoint: "quic://quic.example.com:29445",
+					EntryLocalPort:      18445,
+					TargetInboundID:     vlessInb.ID,
+					CongestionControl:   domain.TunnelCCBrutal,
+					SecretEnc:           secretNoObfs,
+					Enabled:             true,
+				},
+			},
+			{
+				name: "negative_up_mbps",
+				tun: domain.ReverseTunnel{
+					ID:                  "tun-bad-3",
+					Name:                "bad-3",
+					EntryMachineID:      entryMachine.ID,
+					TargetMachineID:     targetMachine.ID,
+					Transport:           domain.TunnelTransportQUICMux,
+					EntryListenEndpoint: "quic://quic.example.com:29445",
+					EntryLocalPort:      18445,
+					TargetInboundID:     vlessInb.ID,
+					CongestionControl:   domain.TunnelCCBBR,
+					UpMbps:              -1,
+					SecretEnc:           secretNoObfs,
+					Enabled:             true,
+				},
+			},
+			{
+				name: "excessive_down_mbps",
+				tun: domain.ReverseTunnel{
+					ID:                  "tun-bad-4",
+					Name:                "bad-4",
+					EntryMachineID:      entryMachine.ID,
+					TargetMachineID:     targetMachine.ID,
+					Transport:           domain.TunnelTransportQUICMux,
+					EntryListenEndpoint: "quic://quic.example.com:29445",
+					EntryLocalPort:      18445,
+					TargetInboundID:     vlessInb.ID,
+					CongestionControl:   domain.TunnelCCBBR,
+					DownMbps:            10001,
+					SecretEnc:           secretNoObfs,
+					Enabled:             true,
+				},
+			},
+			{
+				name: "invalid_cc",
+				tun: domain.ReverseTunnel{
+					ID:                  "tun-bad-5",
+					Name:                "bad-5",
+					EntryMachineID:      entryMachine.ID,
+					TargetMachineID:     targetMachine.ID,
+					Transport:           domain.TunnelTransportQUICMux,
+					EntryListenEndpoint: "quic://quic.example.com:29445",
+					EntryLocalPort:      18445,
+					TargetInboundID:     vlessInb.ID,
+					CongestionControl:   "cubic",
+					SecretEnc:           secretNoObfs,
+					Enabled:             true,
+				},
+			},
+			{
+				name: "invalid_obfs_type",
+				tun: domain.ReverseTunnel{
+					ID:                  "tun-bad-6",
+					Name:                "bad-6",
+					EntryMachineID:      entryMachine.ID,
+					TargetMachineID:     targetMachine.ID,
+					Transport:           domain.TunnelTransportQUICMux,
+					EntryListenEndpoint: "quic://quic.example.com:29445",
+					EntryLocalPort:      18445,
+					TargetInboundID:     vlessInb.ID,
+					CongestionControl:   domain.TunnelCCBBR,
+					ObfsType:            "xor",
+					SecretEnc:           secretNoObfs,
+					Enabled:             true,
+				},
+			},
+		}
+		for _, tc := range cases {
+			_, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+				Machine:      entryMachine,
+				Tunnels:      []domain.ReverseTunnel{tc.tun},
+				InboundsByID: inboundsByID,
+				DecryptKey:   key,
+			})
+			if !errors.Is(err, domain.ErrInvalidInput) {
+				t.Fatalf("%s: expected ErrInvalidInput, got %v", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("wss_yamux_does_not_emit_quic_cc_or_obfs_fields", func(t *testing.T) {
+		tun := domain.ReverseTunnel{
+			ID:                  "tun-wss-no-quic-fields",
+			Name:                "wss-clean",
+			EntryMachineID:      entryMachine.ID,
+			TargetMachineID:     targetMachine.ID,
+			Transport:           domain.TunnelTransportWSSYamux,
+			EntryListenEndpoint: "wss://wss.example.com/el-tun",
+			EntryBindAddr:       "127.0.0.1:28443",
+			EntryLocalPort:      18446,
+			TargetInboundID:     vlessInb.ID,
+			CongestionControl:   domain.TunnelCCBrutal,
+			UpMbps:              50,
+			DownMbps:            100,
+			ObfsType:            domain.TunnelObfsSalamander,
+			SecretEnc:           secretWithObfs,
+			Enabled:             true,
+		}
+		for _, m := range []domain.Machine{entryMachine, targetMachine} {
+			out, err := compiler.CompileMachineTunnels(ctx, compiler.TunnelCompileInput{
+				Machine:      m,
+				Tunnels:      []domain.ReverseTunnel{tun},
+				InboundsByID: inboundsByID,
+				DecryptKey:   key,
+			})
+			if err != nil {
+				t.Fatalf("CompileMachineTunnels(%s): %v", m.ID, err)
+			}
+			if len(out.DesiredTunnels) != 1 {
+				t.Fatalf("expected 1 DesiredTunnel for %s, got %d", m.ID, len(out.DesiredTunnels))
+			}
+			dt := out.DesiredTunnels[0]
+			if dt.CongestionControl != "" || dt.UpMbps != 0 || dt.DownMbps != 0 || dt.ObfsType != "" || dt.ObfsPassword != "" {
+				t.Fatalf("wss_yamux should not emit QUIC fields for %s: %+v", m.ID, dt)
 			}
 		}
 	})

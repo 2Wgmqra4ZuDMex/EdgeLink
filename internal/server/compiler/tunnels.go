@@ -19,7 +19,10 @@ import (
 	"edgelink/internal/pkg/protocol"
 )
 
-const totalTunnelSlash30Blocks = 16384 // 10.201.0.0/16 divided into /30 blocks
+const (
+	totalTunnelSlash30Blocks = 16384 // 10.201.0.0/16 divided into /30 blocks
+	maxQUICBandwidthMbps     = 10000
+)
 
 // TunnelSecretBundle holds the encrypted peer-to-peer cryptographic material
 // and tunnel overlay IP allocation stored in reverse_tunnels.secret_enc.
@@ -31,6 +34,7 @@ type TunnelSecretBundle struct {
 	EntryTunnelIP    string `json:"entry_tunnel_ip"`
 	TargetTunnelIP   string `json:"target_tunnel_ip"`
 	SharedToken      string `json:"shared_token"`
+	ObfsPassword     string `json:"obfs_password,omitempty"`
 }
 
 // TunnelCompileInput supplies a machine's reverse tunnels and lookup data for compilation.
@@ -302,6 +306,31 @@ func CompileMachineTunnels(ctx context.Context, input TunnelCompileInput) (*Comp
 			protocols := ResolveTunnelProtocols(tun.Protocols, targetInb.Protocol)
 			tlsFP := strings.ToLower(strings.TrimSpace(tun.TLSFingerprint))
 
+			cc := domain.TunnelCongestionControl(strings.ToLower(strings.TrimSpace(string(tun.CongestionControl))))
+			if cc == "" {
+				cc = domain.TunnelCCBBR
+			}
+			if !cc.Valid() {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q unsupported congestion_control %q", domain.ErrInvalidInput, tun.ID, tun.CongestionControl)
+			}
+			if tun.UpMbps < 0 || tun.UpMbps > maxQUICBandwidthMbps || tun.DownMbps < 0 || tun.DownMbps > maxQUICBandwidthMbps {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q bandwidth mbps out of range [0, %d]", domain.ErrInvalidInput, tun.ID, maxQUICBandwidthMbps)
+			}
+			if cc == domain.TunnelCCBrutal && tun.UpMbps == 0 && tun.DownMbps == 0 {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q brutal congestion_control requires up_mbps > 0 or down_mbps > 0", domain.ErrInvalidInput, tun.ID)
+			}
+			obfsType := domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(tun.ObfsType))))
+			if !obfsType.Valid() {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q unsupported obfs_type %q", domain.ErrInvalidInput, tun.ID, tun.ObfsType)
+			}
+			var obfsPassword string
+			if obfsType == domain.TunnelObfsSalamander {
+				if strings.TrimSpace(bundle.ObfsPassword) == "" {
+					return nil, fmt.Errorf("%w: quic_mux tunnel %q salamander obfuscation requires obfs_password", domain.ErrInvalidInput, tun.ID)
+				}
+				obfsPassword = bundle.ObfsPassword
+			}
+
 			var certPath, keyPath string
 			tlsInsecure := boolPtr(true)
 			if tun.CertificateID != nil && strings.TrimSpace(*tun.CertificateID) != "" {
@@ -316,32 +345,42 @@ func CompileMachineTunnels(ctx context.Context, input TunnelCompileInput) (*Comp
 
 			if tun.EntryMachineID == machineID {
 				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
-					ID:            tun.ID,
-					Role:          "server",
-					Transport:     string(domain.TunnelTransportQUICMux),
-					Endpoint:      endpoint,
-					BindAddr:      bindAddr,
-					LocalPort:     tun.EntryLocalPort,
-					Secret:        bundle.SharedToken,
-					Protocols:     protocols,
-					TLSServerName: host,
-					CertPath:      certPath,
-					KeyPath:       keyPath,
-					TLSInsecure:   tlsInsecure,
+					ID:                tun.ID,
+					Role:              "server",
+					Transport:         string(domain.TunnelTransportQUICMux),
+					Endpoint:          endpoint,
+					BindAddr:          bindAddr,
+					LocalPort:         tun.EntryLocalPort,
+					Secret:            bundle.SharedToken,
+					Protocols:         protocols,
+					TLSServerName:     host,
+					CertPath:          certPath,
+					KeyPath:           keyPath,
+					TLSInsecure:       tlsInsecure,
+					CongestionControl: string(cc),
+					UpMbps:            tun.UpMbps,
+					DownMbps:          tun.DownMbps,
+					ObfsType:          string(obfsType),
+					ObfsPassword:      obfsPassword,
 				})
 			}
 			if tun.TargetMachineID == machineID {
 				out.DesiredTunnels = append(out.DesiredTunnels, protocol.DesiredTunnel{
-					ID:             tun.ID,
-					Role:           "client",
-					Transport:      string(domain.TunnelTransportQUICMux),
-					Endpoint:       endpoint,
-					TargetAddr:     fmt.Sprintf("127.0.0.1:%d", targetInb.ListenPort),
-					Secret:         bundle.SharedToken,
-					Protocols:      protocols,
-					TLSServerName:  host,
-					TLSFingerprint: tlsFP,
-					TLSInsecure:    tlsInsecure,
+					ID:                tun.ID,
+					Role:              "client",
+					Transport:         string(domain.TunnelTransportQUICMux),
+					Endpoint:          endpoint,
+					TargetAddr:        fmt.Sprintf("127.0.0.1:%d", targetInb.ListenPort),
+					Secret:            bundle.SharedToken,
+					Protocols:         protocols,
+					TLSServerName:     host,
+					TLSFingerprint:    tlsFP,
+					TLSInsecure:       tlsInsecure,
+					CongestionControl: string(cc),
+					UpMbps:            tun.UpMbps,
+					DownMbps:          tun.DownMbps,
+					ObfsType:          string(obfsType),
+					ObfsPassword:      obfsPassword,
 				})
 			}
 

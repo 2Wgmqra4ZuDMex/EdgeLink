@@ -390,7 +390,7 @@ export function WizardPage() {
         entry_machine_id: entryId,
         tunnel_transport: transport,
         entry_local_port: defaults.entry_local_port,
-        entry_listen_endpoint: defaults.entry_listen_endpoint,
+        entry_listen_endpoint: transport === "quic_mux" ? "" : defaults.entry_listen_endpoint,
         entry_forward_mode:
           entry?.edge_443_mode === "nginx_stream_sni"
             ? ("stream_sni" as WizardEntryForwardMode)
@@ -472,6 +472,9 @@ export function WizardPage() {
       const res = await api.wizard.provision(payload);
       setProvisionResult(res);
       toast.success("新节点与关联资源已下发完成");
+      for (const warning of res.warnings ?? []) {
+        toast.warning(warning);
+      }
       void loadBootstrap();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "一键下发失败";
@@ -1164,13 +1167,16 @@ export function WizardPage() {
                       <ToggleGroupItem value="wss_yamux">
                         WSS + Yamux (TCP/TLS 多路复用)
                       </ToggleGroupItem>
+                      <ToggleGroupItem value="quic_mux">
+                        QUIC 反向隧道（UDP）
+                      </ToggleGroupItem>
                     </ToggleGroup>
                   </Field>
 
                   <div className="grid gap-4 sm:grid-cols-2">
                     <Field>
                       <FieldLabel htmlFor="wizard-entry-endpoint">
-                        入口监听端点 (entry_listen_endpoint) *
+                        入口监听端点{draft.tunnel_transport === "quic_mux" ? "（留空自动分配）" : " *"}
                       </FieldLabel>
                       <Input
                         id="wizard-entry-endpoint"
@@ -1185,7 +1191,9 @@ export function WizardPage() {
                         placeholder={
                           draft.tunnel_transport === "wireguard"
                             ? "例如: 203.0.113.10:51820"
-                            : "例如: wss://203.0.113.10:8443/tunnel"
+                            : draft.tunnel_transport === "quic_mux"
+                              ? "例如 quic://entry.example.com:29443"
+                              : "例如: wss://203.0.113.10:8443/tunnel"
                         }
                       />
                     </Field>

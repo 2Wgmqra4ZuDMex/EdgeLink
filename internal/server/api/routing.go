@@ -1163,8 +1163,14 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 				if p, hasPort := extractBindAddrPort(t.EntryBindAddr); hasPort {
 					usedEntryPorts[p] = struct{}{}
 				}
+				if p, hasPort := extractReverseTunnelEntryPublicUDPPort(t); t.Enabled && hasPort {
+					usedEntryPorts[p] = struct{}{}
+				}
 			}
 			if p, hasPort := extractBindAddrPort(tun.EntryBindAddr); hasPort {
+				usedEntryPorts[p] = struct{}{}
+			}
+			if p, hasPort := extractReverseTunnelEntryPublicUDPPort(*tun); tun.Enabled && hasPort {
 				usedEntryPorts[p] = struct{}{}
 			}
 			freePort := allocateFreeMachinePort(18443, usedEntryPorts)
@@ -1658,11 +1664,18 @@ func (s *Server) validateReverseTunnelCandidateWithObfs(ctx context.Context, tun
 	if tun.EntryMachineID == tun.TargetMachineID {
 		return nil, fmt.Errorf("%w: entry_machine_id and target_machine_id must differ", domain.ErrInvalidInput)
 	}
-	if _, err := s.store.GetMachine(ctx, tun.EntryMachineID); err != nil {
+	entry, err := s.store.GetMachine(ctx, tun.EntryMachineID)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := s.store.GetMachine(ctx, tun.TargetMachineID); err != nil {
+	target, err := s.store.GetMachine(ctx, tun.TargetMachineID)
+	if err != nil {
 		return nil, err
+	}
+	if tun.Enabled && tun.ObfsType == domain.TunnelObfsSalamander {
+		if !agentSupportsSalamander(entry.CapabilitiesJSON) || !agentSupportsSalamander(target.CapabilitiesJSON) {
+			return nil, fmt.Errorf("%w: Salamander requires both entry and target edge nodes to report EdgeLink Agent v0.6.3 or newer; upgrade both nodes or disable obfuscation", domain.ErrInvalidInput)
+		}
 	}
 	if !tun.Transport.Valid() {
 		return nil, fmt.Errorf("%w: invalid transport %q (expected wireguard, wss_yamux, or quic_mux)", domain.ErrInvalidInput, tun.Transport)
@@ -1694,10 +1707,7 @@ func (s *Server) validateReverseTunnelCandidateWithObfs(ctx context.Context, tun
 		return nil, fmt.Errorf("%w: target_inbound_id is required", domain.ErrInvalidInput)
 	}
 
-	var (
-		targetInb *domain.Inbound
-		err       error
-	)
+	var targetInb *domain.Inbound
 	if plannedTargetInb != nil {
 		copied := *plannedTargetInb
 		targetInb = &copied
@@ -1734,7 +1744,7 @@ func (s *Server) validateReverseTunnelCandidateWithObfs(ctx context.Context, tun
 	if err != nil {
 		return nil, err
 	}
-	if err := checkTunnelPortConflictsWithObfs(entryInbounds, entryTunnels, tun, excludeID, s.cfg.MasterKey, candidateObfsPassword); err != nil {
+	if err := s.checkReverseTunnelPorts(ctx, entryInbounds, entryTunnels, tun, *targetInb, excludeID, candidateObfsPassword); err != nil {
 		return nil, err
 	}
 

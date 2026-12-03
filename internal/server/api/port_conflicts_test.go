@@ -12,11 +12,169 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/porthop"
 	"edgelink/internal/server/compiler"
+	"edgelink/internal/server/store/sqlite"
 )
+
+func reportAgentVersion(t *testing.T, st *sqlite.Store, machine domain.Machine, version string) {
+	t.Helper()
+	if err := st.UpdateMachineCapabilitiesAndStatus(context.Background(), machine.ID, fmt.Sprintf(`{"agent_version":%q}`, version), domain.MachineStatusOnline, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func reportSalamanderReady(t *testing.T, st *sqlite.Store, machines ...domain.Machine) {
+	t.Helper()
+	for _, machine := range machines {
+		reportAgentVersion(t, st, machine, "edgelink-agent/v0.6.3")
+	}
+}
+
+func TestReverseTunnelAPI_SalamanderRequiresBothAgents(t *testing.T) {
+	srv, st, _, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	path := srv.AdminPath() + "/api/reverse-tunnels"
+	entry := createNATTestMachine(t, srv, auth, "Entry-Version", "203.0.113.30", "public")
+	target := createNATTestMachine(t, srv, auth, "Target-Version", "", "nat_reverse")
+	payload := map[string]any{
+		"name": "version-gate", "entry_machine_id": entry.ID, "target_machine_id": target.ID,
+		"transport": "quic_mux", "entry_listen_endpoint": "quic://203.0.113.30:24443",
+		"auto_create_target_inbound": true, "obfs_type": "salamander", "obfs_password": "fixture",
+	}
+	for _, versions := range [][2]string{{"", "dev"}, {"v0.6.2", "v0.6.3"}, {"edgelink-agent/v0.6.4", "v0.6.2"}} {
+		reportAgentVersion(t, st, entry, versions[0])
+		reportAgentVersion(t, st, target, versions[1])
+		if rec := doReq(t, srv, http.MethodPost, path, payload, auth); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Salamander requires both") {
+			t.Fatalf("mixed versions %v: status %d, want clear 400", versions, rec.Code)
+		}
+	}
+	payload["enabled"] = false
+	rec := doReq(t, srv, http.MethodPost, path, payload, auth)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("disabled draft status = %d", rec.Code)
+	}
+	var result reverseTunnelCreateResponse
+	mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &result)
+	update := path + "/" + result.ID
+	if rec := doReq(t, srv, http.MethodPut, update, map[string]any{"enabled": true}, auth); rec.Code != http.StatusBadRequest {
+		t.Fatalf("enabled with an older agent: status %d", rec.Code)
+	}
+	reportSalamanderReady(t, st, entry, target)
+	if rec := doReq(t, srv, http.MethodPut, update, map[string]any{"enabled": true}, auth); rec.Code != http.StatusOK {
+		t.Fatalf("enabled with both supported agents: status %d", rec.Code)
+	}
+}
+
+func TestPortConflicts_QUICSocketVsLoopbackForwarding(t *testing.T) {
+	public := domain.ReverseTunnel{ID: "public", EntryMachineID: "entry", Enabled: true, Transport: domain.TunnelTransportQUICMux, Protocols: domain.TunnelProtocolUDP, EntryBindAddr: "0.0.0.0:29443", EntryLocalPort: 18443}
+	forward := domain.ReverseTunnel{ID: "forward", EntryMachineID: "entry", Enabled: true, Transport: domain.TunnelTransportWSSYamux, Protocols: domain.TunnelProtocolUDP, EntryLocalPort: 29443}
+	self := public
+	self.EntryLocalPort = 29443
+	if err := checkTunnelPortConflicts(nil, nil, &self, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("same tunnel = %v, want conflict", err)
+	}
+	for _, pair := range [][2]domain.ReverseTunnel{{public, forward}, {forward, public}} {
+		if err := checkTunnelPortConflicts(nil, pair[1:], &pair[0], ""); !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("%s versus %s = %v, want conflict", pair[0].ID, pair[1].ID, err)
+		}
+	}
+	forward.Protocols = domain.TunnelProtocolTCP
+	if err := checkTunnelPortConflicts(nil, []domain.ReverseTunnel{forward}, &public, ""); err != nil {
+		t.Fatalf("TCP forwarding can coexist with UDP public listener: %v", err)
+	}
+	independent := public
+	independent.ID = "other"
+	independent.EntryLocalPort++
+	independent.ObfsType = domain.TunnelObfsSalamander
+	independent.EntryBindAddr = "203.0.113.20:29443"
+	public.EntryBindAddr = "203.0.113.21:29443"
+	if err := checkTunnelPortConflicts(nil, []domain.ReverseTunnel{independent}, &public, ""); err != nil {
+		t.Fatalf("distinct listener IPs should allow distinct obfuscation: %v", err)
+	}
+	public.EntryBindAddr = independent.EntryBindAddr
+	if err := checkTunnelPortConflicts(nil, []domain.ReverseTunnel{independent}, &public, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("shared socket parity = %v, want conflict", err)
+	}
+	public.EntryBindAddr = "0.0.0.0:29443"
+	independent.EntryBindAddr = "[::1]:29443"
+	if err := checkTunnelPortConflicts(nil, []domain.ReverseTunnel{independent}, &public, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("dual-stack wildcard overlap = %v, want conflict", err)
+	}
+}
+
+func TestPortConflicts_QUICAutoForwardPortAndInboundProtocolUpdate(t *testing.T) {
+	srv, st, _, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	api := srv.AdminPath() + "/api"
+	entry := createNATTestMachine(t, srv, auth, "Entry-Auto-UDP", "203.0.113.30", "public")
+	target := createNATTestMachine(t, srv, auth, "Target-Auto-UDP", "", "nat_reverse")
+	rec := doReq(t, srv, http.MethodPost, api+"/reverse-tunnels", map[string]any{
+		"name": "auto-allocator", "entry_machine_id": entry.ID, "target_machine_id": target.ID,
+		"transport": "quic_mux", "entry_listen_endpoint": "quic://entry.example.com:18443", "protocols": "udp",
+		"auto_create_target_inbound": true,
+	}, auth)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected auto-allocation to skip public UDP :18443, got %d", rec.Code)
+	}
+	var result reverseTunnelCreateResponse
+	mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &result)
+	if result.EntryLocalPort != 18444 {
+		t.Fatalf("forward port = %d, want 18444", result.EntryLocalPort)
+	}
+
+	inbound := &domain.Inbound{MachineID: target.ID, Tag: "mutable-landing", Protocol: domain.ProtocolVLESS, Listen: "127.0.0.1", ListenPort: 22443, TLSMode: domain.TLSModeNone, Enabled: true}
+	if err := st.CreateInbound(context.Background(), inbound); err != nil {
+		t.Fatal(err)
+	}
+	rec = doReq(t, srv, http.MethodPost, api+"/reverse-tunnels", map[string]any{
+		"name": "auto-protocol", "entry_machine_id": entry.ID, "target_machine_id": target.ID,
+		"transport": "quic_mux", "entry_listen_endpoint": "quic://entry.example.com:25443", "entry_local_port": 18443,
+		"target_inbound_id": inbound.ID,
+	}, auth)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("separate TCP-only forward should coexist: status %d", rec.Code)
+	}
+	rec = doReq(t, srv, http.MethodPut, api+"/inbounds/"+inbound.ID, map[string]any{"protocol": "shadowsocks"}, auth)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "loopback UDP forwarding port") {
+		t.Fatalf("protocol change should reject UDP overlap: status %d", rec.Code)
+	}
+	stored, err := st.GetInbound(context.Background(), inbound.ID)
+	if err != nil || stored.Protocol != domain.ProtocolVLESS {
+		t.Fatalf("failed update should preserve the existing protocol: %v", err)
+	}
+}
+
+func TestWizardUDPPortCanShareNumberWithTCPOnlyForward(t *testing.T) {
+	srv, st, _, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	api := srv.AdminPath() + "/api"
+	entry := createNATTestMachine(t, srv, auth, "Entry-TCP-Forward", "203.0.113.71", "public")
+	target := createNATTestMachine(t, srv, auth, "Target-TCP-Forward", "", "nat_reverse")
+	inbound := &domain.Inbound{MachineID: target.ID, Tag: "tcp-landing", Protocol: domain.ProtocolVLESS, Listen: "127.0.0.1", ListenPort: 22443, TLSMode: domain.TLSModeNone, Enabled: true}
+	if err := st.CreateInbound(context.Background(), inbound); err != nil {
+		t.Fatal(err)
+	}
+	rec := doReq(t, srv, http.MethodPost, api+"/reverse-tunnels", map[string]any{
+		"name": "tcp-only-wss", "entry_machine_id": entry.ID, "target_machine_id": target.ID,
+		"transport": "wss_yamux", "entry_listen_endpoint": "wss://entry.example.com:9443/tunnel", "entry_local_port": 51820,
+		"target_inbound_id": inbound.ID,
+	}, auth)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("TCP-only tunnel: status %d", rec.Code)
+	}
+	rec = doReq(t, srv, http.MethodPost, api+"/wizard/preview", map[string]any{
+		"template": "nat_reverse_landing", "entry_machine_id": entry.ID, "machine": map[string]any{"name": "second-landing"},
+		"tunnel":        map[string]any{"transport": "wireguard", "entry_listen_endpoint": "203.0.113.71:51820"},
+		"entry_forward": map[string]any{"mode": "direct_port", "public_port": 25443},
+	}, auth)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected UDP :51820 to coexist with TCP-only forwarding: status %d", rec.Code)
+	}
+}
 
 func mustUnmarshalPortConflictJSON(t *testing.T, data []byte, dst any) {
 	t.Helper()
@@ -1225,6 +1383,7 @@ func TestReverseTunnelAPI_QUICCongestionAndObfsLifecycle(t *testing.T) {
 
 	entryMach := createNATTestMachine(t, srv, authHdr, "Entry-QUIC-API", "203.0.113.30", "public")
 	targetMach := createNATTestMachine(t, srv, authHdr, "Target-QUIC-API", "", "nat_reverse")
+	reportSalamanderReady(t, st, entryMach, targetMach)
 
 	rec := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", map[string]any{
 		"machine_id":  targetMach.ID,
@@ -1695,6 +1854,7 @@ func TestPortConflicts_SharedQUICSalamanderParity(t *testing.T) {
 	otherEntry := createNATTestMachine(t, srv, authHdr, "Other-Entry-Parity", "203.0.113.41", "public")
 	targetMach := createNATTestMachine(t, srv, authHdr, "Target-Parity", "", "nat_reverse")
 	thirdMach := createNATTestMachine(t, srv, authHdr, "Third-Parity", "", "nat_reverse")
+	reportSalamanderReady(t, st, entryMach, otherEntry, targetMach, thirdMach)
 
 	createTargetInbound := func(machID, tag string, port int) domain.Inbound {
 		t.Helper()
@@ -1978,6 +2138,7 @@ func TestPortConflicts_ConcurrentSharedQUICSalamanderParity(t *testing.T) {
 
 		entryMach := createNATTestMachine(t, srv, authHdr, "Entry-ConcPost", "203.0.113.50", "public")
 		targetMach := createNATTestMachine(t, srv, authHdr, "Target-ConcPost", "", "nat_reverse")
+		reportSalamanderReady(t, st, entryMach, targetMach)
 
 		inbRec := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", map[string]any{
 			"machine_id":  targetMach.ID,
@@ -2109,6 +2270,7 @@ func TestPortConflicts_ConcurrentSharedQUICSalamanderParity(t *testing.T) {
 		entryMach := createNATTestMachine(t, srv, authHdr, "Entry-ConcPut", "203.0.113.51", "public")
 		targetMach1 := createNATTestMachine(t, srv, authHdr, "Target-ConcPut-1", "", "nat_reverse")
 		targetMach2 := createNATTestMachine(t, srv, authHdr, "Target-ConcPut-2", "", "nat_reverse")
+		reportSalamanderReady(t, st, entryMach, targetMach1, targetMach2)
 
 		createTargetInbound := func(machID, tag string, port int) domain.Inbound {
 			t.Helper()
@@ -2241,6 +2403,7 @@ func TestPortConflicts_ConcurrentSharedQUICSalamanderParity(t *testing.T) {
 		entry2 := createNATTestMachine(t, srv, authHdr, "Entry-Move-2", "203.0.113.53", "public")
 		target1 := createNATTestMachine(t, srv, authHdr, "Target-Move-1", "", "nat_reverse")
 		target2 := createNATTestMachine(t, srv, authHdr, "Target-Move-2", "", "nat_reverse")
+		reportSalamanderReady(t, st, entry1, entry2, target1, target2)
 
 		createTargetInbound := func(machID, tag string, port int) domain.Inbound {
 			t.Helper()
@@ -2728,6 +2891,7 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 
 	entryMach := createNATTestMachine(t, srv, authHdr, "Entry-WizParity", "203.0.113.71", "public")
 	targetMach := createNATTestMachine(t, srv, authHdr, "Target-WizParity", "", "nat_reverse")
+	reportSalamanderReady(t, st, entryMach, targetMach)
 
 	inbRec := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", map[string]any{
 		"machine_id":  targetMach.ID,

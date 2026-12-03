@@ -811,6 +811,7 @@ export interface WizardPreviewResponse {
 
 export interface WizardProvisionResponse {
   template: WizardTemplate | string;
+  warnings?: string[];
   machine: Machine;
   machine_is_new: boolean;
   machine_token?: string;

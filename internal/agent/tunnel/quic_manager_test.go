@@ -33,6 +33,72 @@ import (
 	"edgelink/internal/pkg/protocol"
 )
 
+func TestQUICMuxClientHandshakeTimesOutOnSilentPeer(t *testing.T) {
+	for _, waitFor := range []string{"auth ack", "initial pong"} {
+		t.Run(waitFor, func(t *testing.T) {
+			t.Parallel()
+			cert, err := generateSelfSignedCert("127.0.0.1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h3"}}, &quic.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), quicAuthTimeout+3*time.Second)
+			defer cancel()
+			peer := make(chan error, 1)
+			go func() {
+				serve := func() error {
+					conn, err := listener.Accept(ctx)
+					if err != nil {
+						return err
+					}
+					defer conn.CloseWithError(0, "test complete")
+					stream, err := conn.AcceptStream(ctx)
+					if err != nil {
+						return err
+					}
+					if _, err := readBoundedControlFrame(stream, quicControlMaxFrame); err != nil {
+						return err
+					}
+					if waitFor == "initial pong" {
+						if err := writeFramedDatagram(stream, []byte(`{"type":"auth_ok"}`)); err != nil {
+							return err
+						}
+						if _, err := readBoundedControlFrame(stream, quicControlMaxFrame); err != nil {
+							return err
+						}
+					}
+					<-conn.Context().Done()
+					return nil
+				}
+				peer <- serve()
+			}()
+			endpoint, err := parseQUICTunnelEndpoint(listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			insecure := true
+			mgr := NewQUICMuxManager(QUICConfig{})
+			defer mgr.Close()
+			established, err := mgr.runClientSession(ctx, &quicManagedTunnel{endpoint: endpoint, spec: protocol.DesiredTunnel{ID: "timeout", Role: "client", Secret: "fixture", TLSInsecure: &insecure}})
+			if established || !errors.Is(err, os.ErrDeadlineExceeded) || !bytes.Contains([]byte(err.Error()), []byte(waitFor)) || ctx.Err() != nil {
+				t.Fatalf("silent peer at %s: established=%v err=%v context=%v", waitFor, established, err, ctx.Err())
+			}
+			select {
+			case err := <-peer:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("peer did not observe the client closing")
+			}
+		})
+	}
+}
+
 func TestQUICMuxTCPAndNativeUDPDatagrams(t *testing.T) {
 	tcpEchoAddr, _ := startTCPEchoServer(t)
 	udpEchoAddr, _ := startUDPEchoServer(t)

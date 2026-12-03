@@ -13,10 +13,11 @@ import {
   formatTLSModeLabel,
   formatTunnelCongestionLabel,
   getTunnelBandwidthDescription,
+  keepReverseTunnelBindAddr,
   listEntryNginxHttpsDomains,
   listMachineHysteria2UDPRanges,
   listNATBoundOutbounds,
-  normalizeReverseTunnelSubmitBindAddr,
+  reverseTunnelBindAddrAfterTransportChange,
   parseDNSSettings,
   parsePortHoppingRanges,
   pickMatchingCertificateForTunnelEntry,
@@ -689,23 +690,42 @@ test("resolveMachineCreateDefaults and resolveInboundDefaultsForMachine provide 
   );
 });
 
-test("normalizeReverseTunnelSubmitBindAddr clears bind addr unless wss_yamux with behindNginx443", () => {
+test("QUIC wizard allows the center to allocate the public UDP port", () => {
+  const draft = createDefaultWizardDraft("nat_reverse_landing");
+  draft.machine_name = "landing";
+  draft.entry_machine_id = "entry";
+  draft.tunnel_transport = "quic_mux";
+  draft.entry_listen_endpoint = "";
+  assert.deepEqual(validateWizardStep(2, draft, []), []);
+  assert.equal(buildWizardRequestPayload(draft).tunnel?.entry_listen_endpoint, "");
+  draft.entry_listen_endpoint = "quic://entry.example.com:29443";
+  assert.equal(buildWizardRequestPayload(draft).tunnel?.entry_listen_endpoint, draft.entry_listen_endpoint);
+});
+
+test("reverse tunnel transport selection keeps explicit binds until the transport changes", () => {
   assert.equal(
-    normalizeReverseTunnelSubmitBindAddr("wss_yamux", true, " 127.0.0.1:28443 "),
+    reverseTunnelBindAddrAfterTransportChange("127.0.0.1:28443", "wss_yamux", "wss_yamux"),
     "127.0.0.1:28443",
   );
   assert.equal(
-    normalizeReverseTunnelSubmitBindAddr("wss_yamux", false, "127.0.0.1:28443"),
+    reverseTunnelBindAddrAfterTransportChange("203.0.113.12:52443", "quic_mux", "quic_mux"),
+    "203.0.113.12:52443",
+  );
+  assert.equal(
+    reverseTunnelBindAddrAfterTransportChange("203.0.113.12:52443", "quic_mux", "wss_yamux"),
     "",
   );
   assert.equal(
-    normalizeReverseTunnelSubmitBindAddr("quic_mux", true, "127.0.0.1:28443"),
-    "",
+    reverseTunnelBindAddrAfterTransportChange("0.0.0.0:51820", "wireguard", "wireguard"),
+    "0.0.0.0:51820",
   );
-  assert.equal(
-    normalizeReverseTunnelSubmitBindAddr("wireguard", true, "127.0.0.1:28443"),
-    "",
-  );
+});
+
+test("explicit WSS loopback bind survives compatible changes and is reset without a usable Nginx site", () => {
+  assert.equal(keepReverseTunnelBindAddr(true, "wss_yamux", "wss_yamux", true, "127.0.0.1:28443"), true);
+  assert.equal(keepReverseTunnelBindAddr(true, "wss_yamux", "wss_yamux", true, ""), false);
+  assert.equal(keepReverseTunnelBindAddr(true, "quic_mux", "quic_mux", false, ""), true);
+  assert.equal(keepReverseTunnelBindAddr(true, "wss_yamux", "quic_mux", true, ""), false);
 });
 
 test("validateReverseTunnelDraft supports auto-create mode while preserving strict manual validation", () => {

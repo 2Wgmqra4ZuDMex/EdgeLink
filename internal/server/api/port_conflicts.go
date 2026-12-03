@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -291,6 +292,82 @@ func checkTunnelPortConflicts(entryInbounds []domain.Inbound, entryTunnels []dom
 	return checkTunnelPortConflictsWithObfs(entryInbounds, entryTunnels, candidate, excludeTunnelID, nil, "")
 }
 
+func (s *Server) checkReverseTunnelPorts(ctx context.Context, inbounds []domain.Inbound, tunnels []domain.ReverseTunnel, candidate *domain.ReverseTunnel, target domain.Inbound, excludeID, obfsPassword string) error {
+	resolved := *candidate
+	resolved.Protocols = resolvedTunnelProtocolMode(resolved.Protocols, target.Protocol)
+	existing := append([]domain.ReverseTunnel(nil), tunnels...)
+	publicPort, _ := extractReverseTunnelEntryPublicUDPPort(resolved)
+	for i := range existing {
+		tun := &existing[i]
+		if !tun.Enabled || tun.ID == excludeID || tun.EntryMachineID != resolved.EntryMachineID || tun.EntryLocalPort != publicPort || (tun.Protocols != "" && tun.Protocols != domain.TunnelProtocolAuto) {
+			continue
+		}
+		inbound, err := s.store.GetInbound(ctx, tun.TargetInboundID)
+		if err != nil {
+			return err
+		}
+		tun.Protocols = resolvedTunnelProtocolMode(tun.Protocols, inbound.Protocol)
+	}
+	return checkTunnelPortConflictsWithObfs(inbounds, existing, &resolved, excludeID, s.cfg.MasterKey, obfsPassword)
+}
+
+func resolvedTunnelProtocolMode(mode domain.TunnelProtocolMode, target domain.InboundProtocol) domain.TunnelProtocolMode {
+	protocols := compiler.ResolveTunnelProtocols(mode, target)
+	if len(protocols) == 2 {
+		return domain.TunnelProtocolTCPUDP
+	}
+	return domain.TunnelProtocolMode(protocols[0])
+}
+
+func tunnelHasUDPForward(tun domain.ReverseTunnel) bool {
+	return (tun.Transport == domain.TunnelTransportQUICMux || tun.Transport == domain.TunnelTransportWSSYamux) && tun.Protocols != domain.TunnelProtocolTCP
+}
+
+func tunnelUDPListenerHost(tun domain.ReverseTunnel) string {
+	if tun.Transport == domain.TunnelTransportWireGuard {
+		return "0.0.0.0"
+	}
+	address := strings.TrimSpace(tun.EntryBindAddr)
+	if address == "" {
+		address = strings.TrimSpace(tun.EntryListenEndpoint)
+		if _, hostPort, found := strings.Cut(address, "://"); found {
+			address = hostPort
+		}
+	}
+	host, _, _ := net.SplitHostPort(address)
+	return normalizeListenerHost(host)
+}
+
+func udpListenerHostsOverlap(a, b string) bool {
+	ipA, ipB := net.ParseIP(a), net.ParseIP(b)
+	// A hostname can resolve to the other address or fall back to the wildcard.
+	if ipA == nil || ipB == nil || ipA.IsUnspecified() || ipB.IsUnspecified() {
+		return true
+	}
+	if (ipA.To4() == nil) != (ipB.To4() == nil) {
+		return false
+	}
+	return ipA.Equal(ipB)
+}
+
+func checkTunnelLoopbackUDPConflicts(tunnels []domain.ReverseTunnel, candidate domain.ReverseTunnel, excludeID string) error {
+	if !tunnelHasUDPForward(candidate) {
+		return nil
+	}
+	if port, ok := extractReverseTunnelEntryPublicUDPPort(candidate); ok && port == candidate.EntryLocalPort && udpListenerHostsOverlap(tunnelUDPListenerHost(candidate), "127.0.0.1") {
+		return fmt.Errorf("%w: public UDP listener port %d overlaps this tunnel's loopback UDP forwarding port", domain.ErrConflict, port)
+	}
+	for _, other := range tunnels {
+		if !other.Enabled || other.ID == excludeID || other.EntryMachineID != candidate.EntryMachineID {
+			continue
+		}
+		if port, ok := extractReverseTunnelEntryPublicUDPPort(other); ok && port == candidate.EntryLocalPort && udpListenerHostsOverlap(tunnelUDPListenerHost(other), "127.0.0.1") {
+			return fmt.Errorf("%w: loopback UDP forwarding port %d overlaps tunnel %q public UDP listener", domain.ErrConflict, port, other.Name)
+		}
+	}
+	return nil
+}
+
 func checkTunnelPortConflictsWithObfs(entryInbounds []domain.Inbound, entryTunnels []domain.ReverseTunnel, candidate *domain.ReverseTunnel, excludeTunnelID string, decryptKey []byte, candidateObfsPassword string) error {
 	if candidate == nil {
 		return nil
@@ -328,11 +405,23 @@ func checkTunnelPortConflictsWithObfs(entryInbounds []domain.Inbound, entryTunne
 	if !candidate.Enabled {
 		return nil
 	}
+	candPort, hasPublicUDP := extractReverseTunnelEntryPublicUDPPort(*candidate)
+	candHost := tunnelUDPListenerHost(*candidate)
+	if err := checkTunnelLoopbackUDPConflicts(entryTunnels, *candidate, excludeTunnelID); err != nil {
+		return err
+	}
+	for _, existing := range entryTunnels {
+		if !existing.Enabled || existing.ID == excludeTunnelID || existing.EntryMachineID != candidate.EntryMachineID {
+			continue
+		}
+		if hasPublicUDP && candPort == existing.EntryLocalPort && tunnelHasUDPForward(existing) && udpListenerHostsOverlap(candHost, "127.0.0.1") {
+			return fmt.Errorf("%w: public UDP listener port %d overlaps tunnel %q loopback UDP forwarding", domain.ErrConflict, candPort, existing.Name)
+		}
+	}
 
 	switch candidate.Transport {
 	case domain.TunnelTransportQUICMux, domain.TunnelTransportWireGuard:
-		candPort, ok := extractReverseTunnelEntryPublicUDPPort(*candidate)
-		if !ok {
+		if !hasPublicUDP {
 			return nil
 		}
 		for _, in := range entryInbounds {
@@ -370,6 +459,13 @@ func checkTunnelPortConflictsWithObfs(entryInbounds []domain.Inbound, entryTunne
 				return fmt.Errorf("%w: quic_mux public UDP port %d collides with enabled wireguard tunnel %q on machine %s",
 					domain.ErrConflict, candPort, existing.Name, candidate.EntryMachineID)
 			} else if candidate.Transport == domain.TunnelTransportQUICMux && existing.Transport == domain.TunnelTransportQUICMux {
+				existingHost := tunnelUDPListenerHost(existing)
+				if !udpListenerHostsOverlap(candHost, existingHost) {
+					continue
+				}
+				if candHost != existingHost && net.ParseIP(candHost) != nil && net.ParseIP(existingHost) != nil {
+					return fmt.Errorf("%w: quic_mux UDP port %d has overlapping listener addresses with tunnel %q", domain.ErrConflict, candPort, existing.Name)
+				}
 				candObfs := domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(candidate.ObfsType))))
 				existObfs := domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(existing.ObfsType))))
 				if candObfs != existObfs {

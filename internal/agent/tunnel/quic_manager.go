@@ -1523,10 +1523,14 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 
 	// Stream 0 control handshake.
 	authCtx, authCancel := context.WithTimeout(sessCtx, quicAuthTimeout)
+	deadline, _ := authCtx.Deadline()
 	ctrlStream, err := qConn.OpenStreamSync(authCtx)
 	authCancel()
 	if err != nil {
 		return false, fmt.Errorf("quic open control stream: %w", err)
+	}
+	if err := ctrlStream.SetDeadline(deadline); err != nil {
+		return false, fmt.Errorf("quic set control handshake deadline: %w", err)
 	}
 
 	authMsg, err := buildQUICAuthMessage(mt.spec.ID, mt.spec.Secret)
@@ -1594,6 +1598,9 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 	var pongMsg quicControlMessage
 	if err := json.Unmarshal(firstPong, &pongMsg); err != nil || pongMsg.Type != "pong" {
 		return false, errors.New("quic invalid initial pong")
+	}
+	if err := ctrlStream.SetDeadline(time.Time{}); err != nil {
+		return false, fmt.Errorf("quic clear control handshake deadline: %w", err)
 	}
 	rtt := time.Since(time.Unix(0, pongMsg.TS))
 	mt.setStatus("connected", maxInt(0, int(rtt.Milliseconds())), "")
@@ -1726,9 +1733,13 @@ func (m *QUICMuxManager) runClientWorkerConn(
 	}()
 
 	authCtx, authCancel := context.WithTimeout(wCtx, quicAuthTimeout)
+	deadline, _ := authCtx.Deadline()
 	wCtrl, err := wConn.OpenStreamSync(authCtx)
 	authCancel()
 	if err != nil {
+		return false
+	}
+	if err := wCtrl.SetDeadline(deadline); err != nil {
 		return false
 	}
 
@@ -1752,6 +1763,9 @@ func (m *QUICMuxManager) runClientWorkerConn(
 	}
 	var respMsg quicControlMessage
 	if err := json.Unmarshal(respBytes, &respMsg); err != nil || respMsg.Type != "auth_ok" {
+		return false
+	}
+	if err := wCtrl.SetDeadline(time.Time{}); err != nil {
 		return false
 	}
 

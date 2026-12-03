@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -214,6 +216,7 @@ type wizardPreviewResponse struct {
 
 type wizardProvisionResponse struct {
 	Template       string                `json:"template"`
+	Warnings       []string              `json:"warnings,omitempty"`
 	Machine        domain.Machine        `json:"machine"`
 	MachineIsNew   bool                  `json:"machine_is_new"`
 	MachineToken   string                `json:"machine_token,omitempty"`
@@ -1557,12 +1560,22 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 
 	// Collect Entry UDP ports for WireGuard / QUICMux listen_port auto-allocation / collision guard.
 	usedEntryUDPPorts := make(map[int]string)
+	if transport == domain.TunnelTransportQUICMux {
+		usedEntryUDPPorts[entryLocalPort] = "this tunnel's loopback UDP forwarding"
+	}
 	for _, existing := range entryTunnels {
 		if existing.EntryMachineID != entryID || !existing.Enabled {
 			continue
 		}
-		if existing.Transport != domain.TunnelTransportWireGuard && existing.Transport != domain.TunnelTransportQUICMux {
-			continue
+		if tunnelHasUDPForward(existing) && (existing.Protocols == "" || existing.Protocols == domain.TunnelProtocolAuto) {
+			inbound, err := s.store.GetInbound(ctx, existing.TargetInboundID)
+			if err != nil {
+				return err
+			}
+			existing.Protocols = resolvedTunnelProtocolMode(existing.Protocols, inbound.Protocol)
+		}
+		if existing.EntryLocalPort > 0 && tunnelHasUDPForward(existing) {
+			usedEntryUDPPorts[existing.EntryLocalPort] = fmt.Sprintf("loopback UDP forwarding for tunnel %q", existing.Name)
 		}
 		if p, ok := extractReverseTunnelEntryPublicUDPPort(existing); ok {
 			if _, exists := usedEntryUDPPorts[p]; !exists {
@@ -1621,6 +1634,16 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 	if err := validateReverseTunnelEndpoint(transport, endpoint); err != nil {
 		return fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
 	}
+	var tunnelCertID *string
+	if transport == domain.TunnelTransportQUICMux || (transport == domain.TunnelTransportWSSYamux && strings.HasPrefix(strings.ToLower(endpoint), "wss://")) {
+		tunnelCertID, err = s.selectWizardTunnelCertificate(ctx, endpoint)
+		if err != nil {
+			return err
+		}
+		if tunnelCertID == nil {
+			plan.warnings = append(plan.warnings, "公网入口没有匹配域名的可用托管证书。反向隧道将使用自签证书，落地边缘节点不会验证入口证书。")
+		}
+	}
 
 	// (c) duplicate WireGuard UDP listen_port on Entry machine
 	if transport == domain.TunnelTransportWireGuard {
@@ -1664,13 +1687,14 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		Transport:           transport,
 		EntryListenEndpoint: endpoint,
 		EntryLocalPort:      entryLocalPort,
+		CertificateID:       tunnelCertID,
 		TargetInboundID:     landingInb.ID,
 		CongestionControl:   domain.TunnelCCBBR,
 		SecretEnc:           secretEnc,
 		Status:              "pending",
 		Enabled:             true,
 	}
-	if err := checkTunnelPortConflictsWithObfs(entryInbounds, entryTunnels, plan.reverseTunnel, "", s.cfg.MasterKey, ""); err != nil {
+	if err := s.checkReverseTunnelPorts(ctx, entryInbounds, entryTunnels, plan.reverseTunnel, landingInb, "", ""); err != nil {
 		return err
 	}
 
@@ -2094,7 +2118,11 @@ func (s *Server) dryRunCompileWizardPlan(ctx context.Context, plan *wizardPlan) 
 		if err != nil {
 			return err
 		}
-		entryCertPaths, err := s.buildValidationCertPaths(ctx, entryID, nil)
+		var tunnelCertID *string
+		if plan.reverseTunnel != nil {
+			tunnelCertID = plan.reverseTunnel.CertificateID
+		}
+		entryCertPaths, err := s.buildValidationCertPaths(ctx, entryID, tunnelCertID)
 		if err != nil {
 			return err
 		}
@@ -2246,6 +2274,7 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 
 	resp := &wizardProvisionResponse{
 		Template:     plan.template,
+		Warnings:     plan.warnings,
 		MachineIsNew: plan.targetMachineIsNew,
 	}
 
@@ -2514,6 +2543,62 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 // ============================================================================
 // Helpers: RFC 6125 Matching, Inbound Builders, Collision & Origin Helpers
 // ============================================================================
+
+func (s *Server) selectWizardTunnelCertificate(ctx context.Context, endpoint string) (*string, error) {
+	_, address, ok := strings.Cut(endpoint, "://")
+	if !ok {
+		address = endpoint
+	}
+	u, err := url.Parse("https://" + address)
+	if err != nil {
+		return nil, err
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if net.ParseIP(host) != nil {
+		return nil, nil
+	}
+	certificates, err := s.store.ListCertificates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	best := matchingWizardTunnelCertificate(host, certificates, nil, time.Now())
+	if best == nil {
+		return nil, nil
+	}
+	return &best.ID, nil
+}
+
+func matchingWizardTunnelCertificate(host string, certificates []domain.Certificate, roots *x509.CertPool, now time.Time) *domain.Certificate {
+	var best *domain.Certificate
+	var bestExpiry time.Time
+	var exactMatch bool
+	for i := range certificates {
+		candidate := &certificates[i]
+		if candidate.ACMEProvider == "self_signed" || strings.TrimSpace(candidate.PrivateKeyEnc) == "" {
+			continue
+		}
+		leafBlock, chain := pem.Decode([]byte(candidate.CertPEM))
+		if leafBlock == nil || leafBlock.Type != "CERTIFICATE" {
+			continue
+		}
+		leaf, err := x509.ParseCertificate(leafBlock.Bytes)
+		if err != nil || leaf.VerifyHostname(host) != nil {
+			continue
+		}
+		intermediates := x509.NewCertPool()
+		intermediates.AppendCertsFromPEM(chain)
+		if _, err := leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: roots, Intermediates: intermediates, CurrentTime: now}); err != nil {
+			continue
+		}
+		exact := slices.ContainsFunc(leaf.DNSNames, func(name string) bool { return strings.EqualFold(host, name) })
+		if best == nil || (exact && !exactMatch) || (exact == exactMatch && leaf.NotAfter.After(bestExpiry)) {
+			best = candidate
+			bestExpiry = leaf.NotAfter
+			exactMatch = exact
+		}
+	}
+	return best
+}
 
 // matchesCertDomain verifies RFC 6125 single-label wildcard and exact SAN matching.
 // *.example.com matches node.example.com and rejects example.com and a.b.example.com.

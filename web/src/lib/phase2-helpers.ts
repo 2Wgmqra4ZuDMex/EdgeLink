@@ -311,14 +311,23 @@ export function isLoopbackTunnelBindAddr(bindAddr?: string): boolean {
   return extractLoopbackBindPort(bindAddr) !== null;
 }
 
-export function normalizeReverseTunnelSubmitBindAddr(
-  transport: TunnelTransport,
-  behindNginx443: boolean,
+export function reverseTunnelBindAddrAfterTransportChange(
   entryBindAddr: string,
+  currentTransport: TunnelTransport,
+  nextTransport: TunnelTransport,
 ): string {
-  return transport === "wss_yamux" && behindNginx443
-    ? entryBindAddr.trim()
-    : "";
+  return currentTransport === nextTransport ? entryBindAddr : "";
+}
+
+export function keepReverseTunnelBindAddr(
+  edited: boolean,
+  currentTransport: TunnelTransport,
+  nextTransport: TunnelTransport,
+  behindNginx443: boolean,
+  suggestedBindAddr?: string,
+): boolean {
+  return edited && currentTransport === nextTransport &&
+    (!behindNginx443 || Boolean(suggestedBindAddr));
 }
 
 export function generateTunnelWsPath(): string {
@@ -1720,10 +1729,10 @@ export function validateWizardStep(
       if (!isValidPort(draft.entry_local_port)) {
         errors.push("入口本地转发端口必须在 1–65535 之间");
       }
-      const endpointErr = validateTunnelEndpointOnly(
-        draft.tunnel_transport,
-        draft.entry_listen_endpoint,
-      );
+      const endpoint = draft.entry_listen_endpoint.trim();
+      const endpointErr = draft.tunnel_transport === "quic_mux" && endpoint === ""
+        ? null
+        : validateTunnelEndpointOnly(draft.tunnel_transport, endpoint);
       if (endpointErr) {
         errors.push(endpointErr);
       }

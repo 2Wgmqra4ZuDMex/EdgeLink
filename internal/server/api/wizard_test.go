@@ -2,12 +2,20 @@ package api
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
@@ -17,6 +25,107 @@ import (
 	"edgelink/internal/server/store/sqlite"
 	"edgelink/web"
 )
+
+func TestWizardQUICReservesForwardPortAndWarnsWithoutTrustedCertificate(t *testing.T) {
+	srv, _, _, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	path := srv.AdminPath() + "/api/wizard/"
+	entry := createNATTestMachine(t, srv, auth, "Entry-Wizard-QUIC", "203.0.113.71", "public")
+	ctx := context.Background()
+	issued, err := cert.GenerateSelfSigned([]string{"*.example.com"}, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = srv.certSvc.CreateCertificate(ctx, cert.CertificateInput{Domains: []string{"*.example.com"}, ACMEProvider: "manual", CertPEM: issued.CertPEM, KeyPEM: issued.KeyPEM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := map[string]any{
+		"template": "nat_reverse_landing", "entry_machine_id": entry.ID,
+		"machine":       map[string]any{"name": "quic-wizard-target"},
+		"entry_forward": map[string]any{"mode": "direct_port", "public_port": 25443},
+	}
+	preview := func(t *testing.T) wizardPreviewResponse {
+		t.Helper()
+		rec := doReq(t, srv, http.MethodPost, path+"preview", request, auth)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("preview status %d: %s", rec.Code, rec.Body.String())
+		}
+		var out wizardPreviewResponse
+		mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &out)
+		return out
+	}
+	request["tunnel"] = map[string]any{"transport": "quic_mux", "entry_local_port": 29443}
+	out := preview(t)
+	if out.ReverseTunnel.EntryListenEndpoint != "quic://203.0.113.71:29444" || len(out.Warnings) == 0 || out.ReverseTunnel.CertificateID != nil {
+		t.Fatalf("expected reserved port and self-signed warning, got endpoint %s and %d warnings", out.ReverseTunnel.EntryListenEndpoint, len(out.Warnings))
+	}
+	for _, endpoint := range []string{"quic://example.com:29444", "quic://a.b.example.com:29444"} {
+		request["tunnel"] = map[string]any{"transport": "quic_mux", "entry_local_port": 29443, "entry_listen_endpoint": endpoint}
+		out = preview(t)
+		if out.ReverseTunnel.CertificateID != nil || len(out.Warnings) == 0 {
+			t.Fatalf("wildcard must not match %s", endpoint)
+		}
+	}
+	request["tunnel"] = map[string]any{"transport": "quic_mux", "entry_local_port": 29443, "entry_listen_endpoint": "quic://entry.example.com:29444"}
+	out = preview(t)
+	if out.ReverseTunnel.CertificateID != nil || len(out.Warnings) == 0 {
+		t.Fatal("an imported self-signed certificate must not be auto-selected")
+	}
+	rec := doReq(t, srv, http.MethodPost, path+"provision", request, auth)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("provision status %d: %s", rec.Code, rec.Body.String())
+	}
+	var result wizardProvisionResponse
+	mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &result)
+	if result.ReverseTunnel.CertificateID != nil || len(result.Warnings) == 0 {
+		t.Fatal("expected the provision response to retain the fallback warning")
+	}
+}
+
+func TestWizardTunnelCertificateChecksActualSANAndTrust(t *testing.T) {
+	now := time.Now()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "fixture CA"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	caBytes, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := x509.ParseCertificate(caBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	issue := func(serial int64, domainName string) domain.Certificate {
+		t.Helper()
+		leaf := &x509.Certificate{SerialNumber: big.NewInt(serial), DNSNames: []string{domainName}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		certBytes, err := x509.CreateCertificate(rand.Reader, leaf, root, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return domain.Certificate{ID: leaf.SerialNumber.String(), Domains: []string{"entry.example.com"}, CertPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certBytes})), PrivateKeyEnc: "fixture"}
+	}
+	mismatch, wildcard, exact := issue(2, "different.example.com"), issue(3, "*.example.com"), issue(4, "entry.example.com")
+	certificates := []domain.Certificate{mismatch, wildcard, exact}
+	if got := matchingWizardTunnelCertificate("entry.example.com", certificates, roots, now); got == nil || got.ID != exact.ID {
+		t.Fatal("expected trusted exact SAN over wildcard or misleading metadata")
+	}
+	if got := matchingWizardTunnelCertificate("other.example.com", certificates, roots, now); got == nil || got.ID != wildcard.ID {
+		t.Fatal("expected trusted single-level wildcard")
+	}
+	for _, host := range []string{"example.com", "a.b.example.com"} {
+		if got := matchingWizardTunnelCertificate(host, certificates, roots, now); got != nil {
+			t.Fatalf("unexpected wildcard match for %s", host)
+		}
+	}
+	if got := matchingWizardTunnelCertificate("entry.example.com", certificates, x509.NewCertPool(), now); got != nil {
+		t.Fatal("untrusted issuer must not match")
+	}
+}
 
 type stubWizardIssuer struct {
 	err error

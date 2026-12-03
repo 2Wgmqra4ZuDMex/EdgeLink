@@ -35,12 +35,12 @@ import (
 )
 
 const (
-	defaultAdminPath        = "/admin"
-	defaultSessionTTL       = 24 * time.Hour
-	defaultSubProfileTitle  = "EdgeLink"
-	sessionCookieName       = "edgelink_session"
-	minAdminPasswordLen     = 6
-	maxAdminPasswordLen     = 72
+	defaultAdminPath          = "/admin"
+	defaultSessionTTL         = 24 * time.Hour
+	defaultSubProfileTitle    = "EdgeLink"
+	sessionCookieName         = "edgelink_session"
+	minAdminPasswordLen       = 6
+	maxAdminPasswordLen       = 72
 	defaultMaxLoginFailures   = 5
 	defaultLoginLockout       = 60 * time.Second
 	defaultLoginAttemptWin    = 5 * time.Minute
@@ -182,14 +182,14 @@ func NewServer(store domain.Store, hub *cluster.Hub, cfg Config) (*Server, error
 	}
 
 	srv := &Server{
-		store:         store,
-		hub:           hub,
-		certSvc:       certSvc,
-		alertSvc:      alertSvc,
-		hookBus:       hookBus,
-		comp:          compiler.NewCompiler(compiler.WithDecryptKey(cfg.MasterKey)),
-		cfg:           cfg,
-		adminPath:     adminPath,
+		store:             store,
+		hub:               hub,
+		certSvc:           certSvc,
+		alertSvc:          alertSvc,
+		hookBus:           hookBus,
+		comp:              compiler.NewCompiler(compiler.WithDecryptKey(cfg.MasterKey)),
+		cfg:               cfg,
+		adminPath:         adminPath,
 		revokedJTIs:       make(map[string]int64),
 		loginAttempts:     make(map[string]*loginAttemptState),
 		chainLocks:        make(map[string]*sync.Mutex),
@@ -1866,6 +1866,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 	}
 
 	lockMachineID := peek.MachineID
+	entryLocks := make(map[string]bool)
 	var (
 		cur    *domain.Inbound
 		unlock func()
@@ -1878,6 +1879,9 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 		if nextMachineID != "" {
 			keys = append(keys, "machine:"+nextMachineID)
 		}
+		for entryID := range entryLocks {
+			keys = append(keys, "machine:"+entryID)
+		}
 		unlock = s.lockChainKeys(keys...)
 		cur, err = s.store.GetInbound(ctx, id)
 		if err != nil {
@@ -1886,7 +1890,24 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 			return
 		}
 		if cur.MachineID == lockMachineID {
-			break
+			missingEntryLock := false
+			if req.Protocol != nil && *req.Protocol != cur.Protocol {
+				tunnels, err := s.store.ListReverseTunnelsByMachine(ctx, cur.MachineID)
+				if err != nil {
+					unlock()
+					writeDomainError(w, err)
+					return
+				}
+				for _, tun := range tunnels {
+					if tun.Enabled && tun.TargetInboundID == id && !entryLocks[tun.EntryMachineID] {
+						entryLocks[tun.EntryMachineID] = true
+						missingEntryLock = true
+					}
+				}
+			}
+			if !missingEntryLock {
+				break
+			}
 		}
 		unlock()
 		lockMachineID = cur.MachineID
@@ -1894,6 +1915,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 	defer unlock()
 
 	oldMachineID := cur.MachineID
+	oldProtocol := cur.Protocol
 	if nextMachineID != "" {
 		if nextMachineID != oldMachineID {
 			tunnels, err := s.store.ListReverseTunnels(ctx)
@@ -1999,6 +2021,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 		writeDomainError(w, err)
 		return
 	}
+	affectedEntries := make([]string, 0, len(entryLocks))
 	for _, tun := range allTunnels {
 		if tun.TargetInboundID != cur.ID {
 			continue
@@ -2010,6 +2033,20 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 		if !cur.Enabled && tun.Enabled {
 			writeDomainError(w, fmt.Errorf("%w: inbound %q is referenced by active reverse tunnel %q (%s) and cannot be disabled", domain.ErrConflict, cur.Tag, tun.Name, tun.ID))
 			return
+		}
+		if tun.Enabled && oldProtocol != cur.Protocol {
+			before, after := tun, tun
+			before.Protocols = resolvedTunnelProtocolMode(tun.Protocols, oldProtocol)
+			after.Protocols = resolvedTunnelProtocolMode(tun.Protocols, cur.Protocol)
+			if !tunnelHasUDPForward(before) && tunnelHasUDPForward(after) {
+				if err := checkTunnelLoopbackUDPConflicts(allTunnels, after, tun.ID); err != nil {
+					writeDomainError(w, err)
+					return
+				}
+			}
+			if before.Protocols != after.Protocols {
+				affectedEntries = append(affectedEntries, tun.EntryMachineID)
+			}
 		}
 	}
 
@@ -2035,6 +2072,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 	} else {
 		s.notifyMachines(ctx, cur.MachineID)
 	}
+	s.bumpAndNotifyMachines(ctx, affectedEntries...)
 	writeJSON(w, http.StatusOK, redactInbound(*cur))
 }
 

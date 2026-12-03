@@ -49,8 +49,9 @@ import {
   generateTunnelWsPath,
   getTunnelBandwidthDescription,
   isLoopbackTunnelBindAddr,
+  keepReverseTunnelBindAddr,
   listEntryNginxHttpsDomains,
-  normalizeReverseTunnelSubmitBindAddr,
+  reverseTunnelBindAddrAfterTransportChange,
   suggestTunnelOutboundTag,
   validateReverseTunnelDraft,
 } from "@/lib/phase2-helpers";
@@ -268,6 +269,7 @@ export function NatTunnelOrchestrationForm({
   const [endpoint, setEndpoint] = useState("");
   const [wssPath, setWssPath] = useState("");
   const [entryBindAddr, setEntryBindAddr] = useState("");
+  const [entryBindAddrEdited, setEntryBindAddrEdited] = useState(false);
   const [behindNginx443, setBehindNginx443] = useState(false);
   const [selectedNginxDomain, setSelectedNginxDomain] = useState("");
   const [localPort, setLocalPort] = useState("0");
@@ -400,6 +402,7 @@ export function NatTunnelOrchestrationForm({
 
     if (initSessionRef.current !== sessionKey) {
       initSessionRef.current = sessionKey;
+      setEntryBindAddrEdited(false);
       if (editing) {
         appliedInitialMachinesRef.current = true;
         const loopbackBehindNginx =
@@ -633,7 +636,15 @@ export function NatTunnelOrchestrationForm({
       existingTunnels,
     });
     const domainsForEntry = listEntryNginxHttpsDomains(nextEntryId, nginxConfigs);
-    const hasLoopback = isLoopbackTunnelBindAddr(draft.entry_bind_addr);
+    const keepBind = keepReverseTunnelBindAddr(
+      entryBindAddrEdited,
+      transport,
+      nextTransport,
+      behindNginx443,
+      draft.entry_bind_addr,
+    );
+    const bindAddr = keepBind ? entryBindAddr : (draft.entry_bind_addr ?? "");
+    const hasLoopback = keepBind ? behindNginx443 : isLoopbackTunnelBindAddr(bindAddr);
 
     setName(draft.name);
     setEndpoint(draft.entry_listen_endpoint);
@@ -642,7 +653,8 @@ export function NatTunnelOrchestrationForm({
         ? extractEndpointPath(draft.entry_listen_endpoint)
         : "",
     );
-    setEntryBindAddr(draft.entry_bind_addr ?? "");
+    setEntryBindAddr(bindAddr);
+    setEntryBindAddrEdited(keepBind);
     setBehindNginx443(hasLoopback);
     setSelectedNginxDomain(nextSiteDomain ?? domainsForEntry[0] ?? "");
     setLocalPort(nextAutoTarget ? "0" : String(draft.entry_local_port));
@@ -670,6 +682,7 @@ export function NatTunnelOrchestrationForm({
   };
 
   const handleToggleBehindNginx443 = (nextChecked: boolean) => {
+    setEntryBindAddrEdited(false);
     setBehindNginx443(nextChecked);
     const entryM = machines.find((m) => m.id === entryMachineId);
     const targetM = machines.find((m) => m.id === targetMachineId);
@@ -852,11 +865,7 @@ export function NatTunnelOrchestrationForm({
     const useAutoTarget = !isEdit && autoCreateTargetInbound;
     const useAutoOutbound = !isEdit && autoCreateEntryOutbound;
 
-    const effectiveBindAddr = normalizeReverseTunnelSubmitBindAddr(
-      transport,
-      behindNginx443,
-      entryBindAddr,
-    );
+    const effectiveBindAddr = entryBindAddr.trim();
     const effectiveCertId =
       transport === "wireguard" || (transport === "wss_yamux" && behindNginx443)
         ? null
@@ -1150,10 +1159,12 @@ export function NatTunnelOrchestrationForm({
                   key={card.value}
                   type="button"
                   onClick={() => {
+                    setEntryBindAddr(reverseTunnelBindAddrAfterTransportChange(entryBindAddr, transport, card.value));
+                    if (selected) return;
+                    setEntryBindAddrEdited(false);
                     setTransport(card.value);
                     if (card.value !== "wss_yamux") {
                       setBehindNginx443(false);
-                      setEntryBindAddr("");
                     }
                     if (card.value !== "quic_mux") {
                       setClearObfsPassword(false);
@@ -1679,7 +1690,10 @@ export function NatTunnelOrchestrationForm({
                       <Input
                         id="tunnel-bind-addr"
                         value={entryBindAddr}
-                        onChange={(e) => setEntryBindAddr(e.target.value)}
+                        onChange={(e) => {
+                          setEntryBindAddrEdited(true);
+                          setEntryBindAddr(e.target.value);
+                        }}
                         placeholder="127.0.0.1:28443"
                         className="font-mono text-xs"
                       />

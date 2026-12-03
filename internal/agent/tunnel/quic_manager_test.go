@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/sing-quic/hysteria2"
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
@@ -2727,4 +2728,75 @@ func TestQUICMux_BBRAndBrutalRollingCompat(t *testing.T) {
 		}, "compat B udp connected")
 		assertUDPEcho(t, localAddr, bytes.Repeat([]byte("D"), 4096))
 	})
+}
+
+func TestWrapQUICPacketConnObfs_ReturnsNonVectorisedAndHandlesIPv4MappedUDP4(t *testing.T) {
+	srvRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP srv: %v", err)
+	}
+	defer srvRaw.Close()
+
+	cliRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP cli: %v", err)
+	}
+	defer cliRaw.Close()
+
+	const password = "salamander-regression-key"
+	srvConn, err := wrapQUICPacketConnObfs(srvRaw, hysteria2.ObfsTypeSalamander, password)
+	if err != nil {
+		t.Fatalf("wrapQUICPacketConnObfs srv: %v", err)
+	}
+	defer srvConn.Close()
+
+	cliConn, err := wrapQUICPacketConnObfs(cliRaw, hysteria2.ObfsTypeSalamander, password)
+	if err != nil {
+		t.Fatalf("wrapQUICPacketConnObfs cli: %v", err)
+	}
+	defer cliConn.Close()
+
+	if _, ok := srvConn.(*hysteria2.SalamanderPacketConn); !ok {
+		t.Fatalf("expected srvConn to be *hysteria2.SalamanderPacketConn, got %T", srvConn)
+	}
+	if _, ok := cliConn.(*hysteria2.SalamanderPacketConn); !ok {
+		t.Fatalf("expected cliConn to be *hysteria2.SalamanderPacketConn, got %T", cliConn)
+	}
+
+	srvUDPAddr, ok := srvRaw.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		t.Fatalf("expected *net.UDPAddr, got %T", srvRaw.LocalAddr())
+	}
+	// net.ParseIP("127.0.0.1") returns a 16-byte IPv4-in-IPv6 slice (::ffff:127.0.0.1).
+	ip4In6 := net.ParseIP("127.0.0.1")
+	if len(ip4In6) != net.IPv6len {
+		t.Fatalf("expected 16-byte IPv4-mapped IP, got len=%d", len(ip4In6))
+	}
+	dst := &net.UDPAddr{IP: ip4In6, Port: srvUDPAddr.Port}
+
+	want := []byte("salamander-non-vectorised-payload-1234567890")
+	payload := append([]byte(nil), want...)
+
+	_ = srvConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = cliConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+
+	n, err := cliConn.WriteTo(payload, dst)
+	if err != nil {
+		t.Fatalf("cliConn.WriteTo(16-byte IPv4-mapped addr on udp4): %v", err)
+	}
+	if n != len(want) {
+		t.Fatalf("cliConn.WriteTo wrote %d bytes, want %d", n, len(want))
+	}
+	if !bytes.Equal(payload, want) {
+		t.Fatalf("WriteTo mutated caller input slice in place: got %q, want %q", payload, want)
+	}
+
+	recvBuf := make([]byte, 2048)
+	rn, _, err := srvConn.ReadFrom(recvBuf)
+	if err != nil {
+		t.Fatalf("srvConn.ReadFrom: %v", err)
+	}
+	if !bytes.Equal(recvBuf[:rn], want) {
+		t.Fatalf("srvConn.ReadFrom payload mismatch: got %q, want %q", recvBuf[:rn], want)
+	}
 }

@@ -14,7 +14,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -825,13 +824,15 @@ func wrapQUICPacketConnObfs(conn net.PacketConn, obfsType, obfsPassword string) 
 		if strings.TrimSpace(obfsPassword) == "" {
 			return nil, fmt.Errorf("%w: salamander obfs requires non-empty obfs_password", domain.ErrInvalidInput)
 		}
-		base := conn
-		if runtime.GOOS == "windows" {
-			// Avoid sing's Windows SyscallVectorisedPacketWriter WSASendTo RawSockaddrAny
-			// pointer cast, which panics under Go -race/-d=checkptr.
-			base = nonSyscallPacketConn{PacketConn: conn}
-		}
-		return hysteria2.NewSalamanderConn(base, []byte(obfsPassword)), nil
+		// Always hide syscall.Conn/RawConn so sing-quic selects SalamanderPacketConn
+		// instead of VectorisedSalamanderPacketConn:
+		// - On Linux/Unix, SyscallVectorisedPacketWriter passes 16-byte IPv4-mapped
+		//   net.UDPAddr (::ffff:x.x.x.x) to AddrPortToRawSockaddr without unmapping,
+		//   emitting AF_INET6 on udp4 (AF_INET) sockets and failing SYS_SENDMSG with EAFNOSUPPORT.
+		// - VectorisedSalamanderPacketConn.WriteTo also mutates p in place (unsafe on quic-go retries).
+		// - On Windows, SyscallVectorisedPacketWriter WSASendTo RawSockaddrAny pointer cast
+		//   panics under Go -race/-d=checkptr.
+		return hysteria2.NewSalamanderConn(nonSyscallPacketConn{PacketConn: conn}, []byte(obfsPassword)), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported obfs_type %q", domain.ErrInvalidInput, obfsType)
 	}
@@ -1436,7 +1437,8 @@ func (m *QUICMuxManager) dialClientQUICConn(ctx context.Context, mt *quicManaged
 	if err == nil && raddr != nil {
 		network := "udp"
 		if raddr.IP != nil {
-			if raddr.IP.To4() != nil {
+			if ip4 := raddr.IP.To4(); ip4 != nil {
+				raddr.IP = ip4
 				network = "udp4"
 			} else {
 				network = "udp6"

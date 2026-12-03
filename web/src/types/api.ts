@@ -569,6 +569,8 @@ export interface RouteRulePayload {
 
 export type TunnelTransport = "wireguard" | "wss_yamux" | "quic_mux";
 export type TunnelProtocolMode = "auto" | "tcp" | "udp" | "tcp_udp";
+export type TunnelCongestionControl = "bbr" | "brutal" | "reno";
+export type TunnelObfsType = "" | "salamander";
 
 export interface ReverseTunnel {
   id: string;
@@ -583,6 +585,11 @@ export interface ReverseTunnel {
   certificate_id?: string | null;
   protocols?: TunnelProtocolMode;
   tls_fingerprint?: string;
+  congestion_control?: TunnelCongestionControl;
+  up_mbps?: number;
+  down_mbps?: number;
+  obfs_type?: TunnelObfsType;
+  has_obfs_password?: boolean;
   status: string;
   latency_ms: number;
   last_connected_at?: string;
@@ -603,6 +610,12 @@ export interface ReverseTunnelPayload {
   certificate_id?: string | null;
   protocols?: TunnelProtocolMode;
   tls_fingerprint?: string;
+  congestion_control?: TunnelCongestionControl;
+  up_mbps?: number;
+  down_mbps?: number;
+  obfs_type?: TunnelObfsType;
+  obfs_password?: string;
+  clear_obfs_password?: boolean;
   enabled?: boolean;
   auto_create_target_inbound?: boolean;
   inner_protocol?: InboundProtocol;

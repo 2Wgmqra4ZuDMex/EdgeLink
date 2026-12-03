@@ -15,6 +15,8 @@ import type {
   ReverseTunnelPayload,
   RouteRule,
   TLSMode,
+  TunnelCongestionControl,
+  TunnelObfsType,
   TunnelProtocolMode,
   TunnelTransport,
   WizardEntryForwardMode,
@@ -214,6 +216,13 @@ const VALID_TUNNEL_PROTOCOLS = new Set<TunnelProtocolMode>([
   "udp",
   "tcp_udp",
 ]);
+const VALID_TUNNEL_CONGESTION_CONTROLS = new Set<TunnelCongestionControl>([
+  "bbr",
+  "brutal",
+  "reno",
+]);
+const VALID_TUNNEL_OBFS_TYPES = new Set<TunnelObfsType>(["", "salamander"]);
+const MAX_TUNNEL_BANDWIDTH_MBPS = 10000;
 
 function extractEndpointPortWithSchemes(
   endpoint: string | undefined,
@@ -825,6 +834,14 @@ export function buildReverseTunnelDefaults(params: {
     ...(matchedCertId ? { certificate_id: matchedCertId } : {}),
     protocols: "auto",
     tls_fingerprint: tlsFingerprint,
+    ...(transport === "quic_mux"
+      ? {
+          congestion_control: "bbr" as TunnelCongestionControl,
+          up_mbps: 0,
+          down_mbps: 0,
+          obfs_type: "" as TunnelObfsType,
+        }
+      : {}),
     enabled: true,
   };
 }
@@ -879,6 +896,7 @@ export function validateReverseTunnelDraft(
   draft: Partial<ReverseTunnelPayload>,
   options?: {
     entryInbounds?: readonly Hysteria2InboundLike[];
+    hasExistingObfsPassword?: boolean;
   },
 ): string | null {
   if (!draft.name?.trim()) {
@@ -957,6 +975,97 @@ export function validateReverseTunnelDraft(
     const fp = draft.tls_fingerprint.trim().toLowerCase();
     if (!VALID_TLS_FINGERPRINTS.has(fp)) {
       return "TLS 指纹伪装仅支持 chrome、firefox、safari、ios、android、edge 或 randomized";
+    }
+  }
+
+  if (
+    draft.congestion_control !== undefined &&
+    (draft.congestion_control as string) !== ""
+  ) {
+    if (!VALID_TUNNEL_CONGESTION_CONTROLS.has(draft.congestion_control)) {
+      return "拥塞控制模式仅支持 bbr、brutal 或 reno";
+    }
+  }
+
+  if (draft.up_mbps !== undefined) {
+    if (
+      typeof draft.up_mbps !== "number" ||
+      !Number.isInteger(draft.up_mbps) ||
+      draft.up_mbps < 0 ||
+      draft.up_mbps > MAX_TUNNEL_BANDWIDTH_MBPS
+    ) {
+      return "无公网机上行带宽（up_mbps）必须为 0–10000 之间的整数（Mbps）";
+    }
+  }
+
+  if (draft.down_mbps !== undefined) {
+    if (
+      typeof draft.down_mbps !== "number" ||
+      !Number.isInteger(draft.down_mbps) ||
+      draft.down_mbps < 0 ||
+      draft.down_mbps > MAX_TUNNEL_BANDWIDTH_MBPS
+    ) {
+      return "入口机下行带宽（down_mbps）必须为 0–10000 之间的整数（Mbps）";
+    }
+  }
+
+  if (draft.obfs_type !== undefined && !VALID_TUNNEL_OBFS_TYPES.has(draft.obfs_type)) {
+    return "QUIC 混淆类型仅支持留空（标准 HTTP/3）或 salamander";
+  }
+
+  const trimmedObfsPassword = draft.obfs_password?.trim() ?? "";
+  if (
+    draft.obfs_password !== undefined &&
+    draft.obfs_password !== "" &&
+    !trimmedObfsPassword
+  ) {
+    return "Salamander 混淆密码不能为空白字符";
+  }
+
+  const effectiveCC: TunnelCongestionControl =
+    (draft.congestion_control as string)
+      ? (draft.congestion_control as TunnelCongestionControl)
+      : "bbr";
+  const effectiveUpMbps = draft.up_mbps ?? 0;
+  const effectiveDownMbps = draft.down_mbps ?? 0;
+  const effectiveObfsType: TunnelObfsType =
+    draft.obfs_type !== undefined
+      ? draft.obfs_type
+      : trimmedObfsPassword
+        ? "salamander"
+        : "";
+
+  if (transport !== "quic_mux") {
+    if (
+      effectiveCC === "brutal" ||
+      effectiveUpMbps > 0 ||
+      effectiveDownMbps > 0 ||
+      effectiveObfsType === "salamander" ||
+      trimmedObfsPassword !== ""
+    ) {
+      return "仅 QUIC 隧道支持 Brutal 拥塞控制、带宽限速或 Salamander 混淆配置";
+    }
+  } else {
+    if (
+      effectiveCC === "brutal" &&
+      effectiveUpMbps === 0 &&
+      effectiveDownMbps === 0
+    ) {
+      return "Brutal 固定速率模式要求至少填写一个方向的带宽（无公网机上行或入口机下行大于 0 Mbps）";
+    }
+    if (
+      draft.obfs_type === "salamander" &&
+      draft.clear_obfs_password === true &&
+      !trimmedObfsPassword
+    ) {
+      return "启用 Salamander 混淆时不能同时清除混淆密码";
+    }
+    if (
+      effectiveObfsType === "salamander" &&
+      !trimmedObfsPassword &&
+      !options?.hasExistingObfsPassword
+    ) {
+      return "启用 Salamander 混淆时必须填写混淆密码";
     }
   }
 
@@ -1141,6 +1250,31 @@ export function formatTunnelProtocolsLabel(
       return "TCP + UDP";
     default:
       return protocols;
+  }
+}
+
+export function formatTunnelCongestionLabel(
+  cc?: TunnelCongestionControl | string,
+  upMbps?: number,
+  downMbps?: number,
+): string {
+  const up = typeof upMbps === "number" && upMbps > 0 ? upMbps : 0;
+  const down = typeof downMbps === "number" && downMbps > 0 ? downMbps : 0;
+  switch (cc) {
+    case "reno":
+      return "Reno 兼容";
+    case "brutal":
+      return up > 0 || down > 0
+        ? `Brutal (${up}/${down} Mbps)`
+        : "Brutal 固定速率";
+    case "bbr":
+    case "":
+    case undefined:
+      return up > 0 || down > 0
+        ? `BBR + Brutal (${up}/${down} Mbps)`
+        : "BBR 自动控速";
+    default:
+      return cc.trim() || "BBR 自动控速";
   }
 }
 

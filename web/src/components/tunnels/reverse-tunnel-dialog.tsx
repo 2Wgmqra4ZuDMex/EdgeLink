@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowRightIcon, ChevronDownIcon, Settings2Icon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  ArrowRightIcon,
+  ChevronDownIcon,
+  Settings2Icon,
+} from "lucide-react";
 import { toast } from "sonner";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -57,6 +63,8 @@ import type {
   ReverseTunnel,
   ReverseTunnelCreateResponse,
   ReverseTunnelPayload,
+  TunnelCongestionControl,
+  TunnelObfsType,
   TunnelProtocolMode,
   TunnelTransport,
 } from "@/types/api";
@@ -74,9 +82,9 @@ export const TUNNEL_TRANSPORT_CARDS: {
   },
   {
     value: "quic_mux",
-    title: "QUIC 原生双协议隧道（低延迟跨境）",
+    title: "HY2 级高速 QUIC 隧道（BBR / Brutal，推荐主力）",
     description:
-      "基于 TLS 1.3 QUIC 多连接池与无序 UDP 分片，无队头阻塞，支持多节点共用单 UDP 端口，同时适合 VLESS 与 Hysteria2。",
+      "内置 Hysteria 2 同源 BBR / Brutal 拥塞控制与可选 Salamander 混淆，支持多节点共用单个入口 UDP 端口；搭配内层明文 VLESS 性能最佳。",
   },
   {
     value: "wireguard",
@@ -93,6 +101,15 @@ export const TUNNEL_PROTOCOL_ITEMS: { label: string; value: TunnelProtocolMode }
   { label: "仅 TCP", value: "tcp" },
   { label: "仅 UDP", value: "udp" },
   { label: "TCP + UDP 双栈", value: "tcp_udp" },
+];
+
+export const TUNNEL_CONGESTION_ITEMS: {
+  label: string;
+  value: TunnelCongestionControl;
+}[] = [
+  { label: "BBR 自动控速（默认，免填带宽）", value: "bbr" },
+  { label: "Brutal 固定速率发包（抗高丢包，需填带宽）", value: "brutal" },
+  { label: "Reno 标准兼容模式", value: "reno" },
 ];
 
 export type TunnelInnerProtocol = Extract<
@@ -258,6 +275,12 @@ export function NatTunnelOrchestrationForm({
   const [protocols, setProtocols] = useState<TunnelProtocolMode>("auto");
   const [tlsFingerprint, setTlsFingerprint] = useState("chrome");
   const [preservedFingerprint, setPreservedFingerprint] = useState("chrome");
+  const [congestionControl, setCongestionControl] =
+    useState<TunnelCongestionControl>("bbr");
+  const [upMbps, setUpMbps] = useState("");
+  const [downMbps, setDownMbps] = useState("");
+  const [obfsPassword, setObfsPassword] = useState("");
+  const [clearObfsPassword, setClearObfsPassword] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -363,6 +386,13 @@ export function NatTunnelOrchestrationForm({
       const defaultFp = draft.tls_fingerprint ?? "chrome";
       setTlsFingerprint(defaultFp);
       setPreservedFingerprint(defaultFp || "chrome");
+      setCongestionControl(draft.congestion_control ?? "bbr");
+      setUpMbps(draft.up_mbps && draft.up_mbps > 0 ? String(draft.up_mbps) : "");
+      setDownMbps(
+        draft.down_mbps && draft.down_mbps > 0 ? String(draft.down_mbps) : "",
+      );
+      setObfsPassword("");
+      setClearObfsPassword(false);
       setEnabled(true);
       setAdvancedOpen(false);
     };
@@ -408,6 +438,17 @@ export function NatTunnelOrchestrationForm({
         const initialFp = (editing.tls_fingerprint ?? "").trim();
         setTlsFingerprint(editing.transport === "wss_yamux" ? initialFp : "");
         setPreservedFingerprint(initialFp || "chrome");
+        setCongestionControl(editing.congestion_control || "bbr");
+        setUpMbps(
+          editing.up_mbps && editing.up_mbps > 0 ? String(editing.up_mbps) : "",
+        );
+        setDownMbps(
+          editing.down_mbps && editing.down_mbps > 0
+            ? String(editing.down_mbps)
+            : "",
+        );
+        setObfsPassword("");
+        setClearObfsPassword(false);
         setEnabled(editing.enabled);
         setAdvancedOpen(false);
         return;
@@ -825,6 +866,43 @@ export function NatTunnelOrchestrationForm({
     const parsedLocalPort =
       useAutoTarget && localPort.trim() === "" ? 0 : Number(localPort);
 
+    const parsedUpMbps = upMbps.trim() === "" ? 0 : Number(upMbps);
+    const parsedDownMbps = downMbps.trim() === "" ? 0 : Number(downMbps);
+    const trimmedObfs = obfsPassword.trim();
+    const hasExistingObfs = Boolean(isEdit && editing?.has_obfs_password);
+    const isClearingObfs = hasExistingObfs && clearObfsPassword;
+
+    const quicFields: Partial<ReverseTunnelPayload> =
+      transport === "quic_mux"
+        ? {
+            congestion_control: congestionControl,
+            up_mbps: parsedUpMbps,
+            down_mbps: parsedDownMbps,
+            ...(isClearingObfs
+              ? {
+                  obfs_type: "" as TunnelObfsType,
+                  clear_obfs_password: true,
+                }
+              : trimmedObfs !== ""
+                ? {
+                    obfs_type: "salamander" as TunnelObfsType,
+                    obfs_password: trimmedObfs,
+                  }
+                : obfsPassword !== ""
+                  ? {
+                      obfs_type: "salamander" as TunnelObfsType,
+                      obfs_password: obfsPassword,
+                    }
+                  : hasExistingObfs
+                    ? {
+                        obfs_type: (editing?.obfs_type || "salamander") as TunnelObfsType,
+                      }
+                    : {
+                        obfs_type: "" as TunnelObfsType,
+                      }),
+          }
+        : {};
+
     if (useAutoOutbound && entryOutboundTag.trim()) {
       const desiredTag = entryOutboundTag.trim();
       const duplicate = outbounds.some(
@@ -848,6 +926,7 @@ export function NatTunnelOrchestrationForm({
       certificate_id: effectiveCertId,
       protocols: transport === "wireguard" ? "auto" : protocols,
       tls_fingerprint: effectiveFingerprint,
+      ...quicFields,
       enabled,
     };
 
@@ -872,6 +951,9 @@ export function NatTunnelOrchestrationForm({
 
     const validationError = validateReverseTunnelDraft(submitPayload, {
       entryInbounds: inbounds,
+      hasExistingObfsPassword: Boolean(
+        isEdit && editing?.has_obfs_password && !clearObfsPassword,
+      ),
     });
     if (validationError) {
       toast.error(validationError);
@@ -1072,6 +1154,9 @@ export function NatTunnelOrchestrationForm({
                       setBehindNginx443(false);
                       setEntryBindAddr("");
                     }
+                    if (card.value !== "quic_mux") {
+                      setClearObfsPassword(false);
+                    }
                     applyDefaultsForSelection({
                       nextEntryId: entryMachineId,
                       nextTargetId: targetMachineId,
@@ -1101,6 +1186,19 @@ export function NatTunnelOrchestrationForm({
             })}
           </div>
         </Field>
+
+        {!isEdit &&
+        transport === "quic_mux" &&
+        autoCreateTargetInbound &&
+        innerProtocol === "hysteria2" ? (
+          <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200">
+            <AlertTriangleIcon />
+            <AlertTitle>建议改用 VLESS 内层落地以避免双重拥塞与加密叠加</AlertTitle>
+            <AlertDescription className="text-xs text-amber-800 dark:text-amber-300">
+              外层 QUIC 隧道已内置 Hysteria 2 同源 BBR / Brutal 拥塞控制与 TLS 1.3 加密；若内层继续选 Hysteria2，会产生双重加密与两套拥塞控制互相抢占带宽。若无特殊需求，建议上方内层协议改选 VLESS（本提示不阻止创建）。
+            </AlertDescription>
+          </Alert>
+        ) : null}
 
         {transport === "wss_yamux" && behindNginx443 ? (
           <Field>
@@ -1247,6 +1345,134 @@ export function NatTunnelOrchestrationForm({
             </div>
           ) : null}
         </Field>
+
+        {transport === "quic_mux" ? (
+          <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3.5">
+            <Field>
+              <FieldLabel htmlFor="tunnel-congestion-control">
+                QUIC 拥塞控制模式
+              </FieldLabel>
+              <Select
+                items={TUNNEL_CONGESTION_ITEMS}
+                value={congestionControl}
+                onValueChange={(v) =>
+                  setCongestionControl((v as TunnelCongestionControl) || "bbr")
+                }
+              >
+                <SelectTrigger id="tunnel-congestion-control" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {TUNNEL_CONGESTION_ITEMS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+
+            <div className="flex flex-col gap-2">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="tunnel-up-mbps">
+                    无公网机上行 Mbps（客户端下载，留空走 BBR）
+                  </FieldLabel>
+                  <Input
+                    id="tunnel-up-mbps"
+                    type="number"
+                    min={0}
+                    max={10000}
+                    step={1}
+                    value={upMbps}
+                    onChange={(e) => setUpMbps(e.target.value)}
+                    placeholder="0 或留空"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="tunnel-down-mbps">
+                    入口机下行 Mbps（客户端上传，留空走 BBR）
+                  </FieldLabel>
+                  <Input
+                    id="tunnel-down-mbps"
+                    type="number"
+                    min={0}
+                    max={10000}
+                    step={1}
+                    value={downMbps}
+                    onChange={(e) => setDownMbps(e.target.value)}
+                    placeholder="0 或留空"
+                  />
+                </Field>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                BBR 模式下留空或填 0 将自动探测可用带宽，填正整数则按方向叠加 Brutal 速率上限；Brutal 模式至少需填写一个方向（1–10000 Mbps）。
+              </p>
+            </div>
+
+            <Field>
+              <FieldLabel htmlFor="tunnel-obfs-password">
+                Salamander 混淆密码（可选）
+              </FieldLabel>
+              <Input
+                id="tunnel-obfs-password"
+                type="password"
+                autoComplete="new-password"
+                value={obfsPassword}
+                disabled={
+                  isEdit &&
+                  Boolean(editing?.has_obfs_password) &&
+                  clearObfsPassword
+                }
+                onChange={(e) => setObfsPassword(e.target.value)}
+                placeholder={
+                  isEdit && editing?.has_obfs_password
+                    ? "已配置混淆密码（留空保持不变）"
+                    : "留空使用标准 HTTP/3 QUIC 握手"
+                }
+              />
+              {reusableQuicInfo &&
+              currentEndpointPort === reusableQuicInfo.port &&
+              (reusableQuicInfo.tunnel.has_obfs_password ||
+                reusableQuicInfo.tunnel.obfs_type === "salamander") ? (
+                <FieldDescription>
+                  当前正在复用「{reusableQuicInfo.tunnel.name}」的 QUIC 端口 :{reusableQuicInfo.port}，该端口已启用 Salamander 混淆，请填写完全相同的混淆密码以避免端口共享冲突。
+                </FieldDescription>
+              ) : (
+                <FieldDescription>
+                  填写后将使用 Hysteria 2 Salamander 混淆 UDP 载荷特征；多条隧道共用同一入口 UDP 端口时需保持混淆开启状态与密码完全一致。
+                </FieldDescription>
+              )}
+            </Field>
+
+            {isEdit && Boolean(editing?.has_obfs_password) ? (
+              <Field orientation="horizontal">
+                <FieldContent>
+                  <FieldLabel htmlFor="tunnel-clear-obfs">
+                    清除混淆密码（恢复标准 HTTP/3）
+                  </FieldLabel>
+                  <FieldDescription>
+                    开启后保存将移除服务端已加密存储的 Salamander 混淆密钥。
+                  </FieldDescription>
+                </FieldContent>
+                <Switch
+                  id="tunnel-clear-obfs"
+                  checked={clearObfsPassword}
+                  onCheckedChange={(checked) => {
+                    const next = Boolean(checked);
+                    setClearObfsPassword(next);
+                    if (next) {
+                      setObfsPassword("");
+                    }
+                  }}
+                />
+              </Field>
+            ) : null}
+          </div>
+        ) : null}
 
         <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
           <CollapsibleTrigger

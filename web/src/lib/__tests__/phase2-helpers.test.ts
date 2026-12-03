@@ -11,6 +11,7 @@ import {
   findReverseTunnelForOutbound,
   findTunnelPortHoppingConflict,
   formatTLSModeLabel,
+  formatTunnelCongestionLabel,
   listEntryNginxHttpsDomains,
   listMachineHysteria2UDPRanges,
   listNATBoundOutbounds,
@@ -29,7 +30,12 @@ import {
   validateWizardDomainAgainstCert,
   validateWizardStep,
 } from "../phase2-helpers.ts";
-import type { CertificateView, NginxConfig } from "../../types/api.ts";
+import type {
+  CertificateView,
+  NginxConfig,
+  TunnelCongestionControl,
+  TunnelObfsType,
+} from "../../types/api.ts";
 
 test("parseDNSSettings and buildDNSSettingsJSON apply Go compiler defaults and clamping", () => {
   assert.deepEqual(parseDNSSettings(""), {
@@ -1699,4 +1705,220 @@ test("suggestFreeInboundPort skips 443 when Nginx stream_sni or :443 http_site i
     }),
     8443,
   );
+});
+
+test("buildReverseTunnelDefaults and validateReverseTunnelDraft enforce HY2-grade quic_mux congestion, bandwidth, and Salamander rules", () => {
+  const quicDefaults = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-1", listen_port: 10443, tag: "vless-local" },
+    transport: "quic_mux",
+  });
+  assert.equal(quicDefaults.congestion_control, "bbr");
+  assert.equal(quicDefaults.up_mbps, 0);
+  assert.equal(quicDefaults.down_mbps, 0);
+  assert.equal(quicDefaults.obfs_type, "");
+  assert.equal(validateReverseTunnelDraft(quicDefaults), null);
+
+  // Brutal requires at least one positive direction
+  assert.ok(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "brutal",
+      up_mbps: 0,
+      down_mbps: 0,
+    })?.includes("Brutal"),
+  );
+  assert.ok(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "brutal",
+      up_mbps: undefined,
+      down_mbps: undefined,
+    })?.includes("Brutal"),
+  );
+
+  // Asymmetric and symmetric Brutal accepted
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "brutal",
+      up_mbps: 50,
+      down_mbps: 0,
+    }),
+    null,
+  );
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "brutal",
+      up_mbps: 0,
+      down_mbps: 100,
+    }),
+    null,
+  );
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "brutal",
+      up_mbps: 10000,
+      down_mbps: 10000,
+    }),
+    null,
+  );
+
+  // Bandwidth boundaries and integer checks
+  for (const invalidMbps of [-1, 10001, 50.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.ok(
+      validateReverseTunnelDraft({
+        ...quicDefaults,
+        up_mbps: invalidMbps,
+      })?.includes("up_mbps"),
+    );
+    assert.ok(
+      validateReverseTunnelDraft({
+        ...quicDefaults,
+        down_mbps: invalidMbps,
+      })?.includes("down_mbps"),
+    );
+  }
+
+  // Invalid congestion_control and obfs_type
+  assert.ok(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "cubic" as TunnelCongestionControl,
+    }),
+  );
+  assert.ok(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      obfs_type: "xor" as TunnelObfsType,
+    }),
+  );
+
+  // BBR + optional directional limit + Salamander + Reno
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "bbr",
+      up_mbps: 50,
+      obfs_type: "salamander",
+      obfs_password: "s3cr3t-password",
+    }),
+    null,
+  );
+  assert.equal(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      congestion_control: "reno",
+    }),
+    null,
+  );
+
+  // Salamander password rules on create vs edit preservation vs clear
+  assert.ok(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      obfs_type: "salamander",
+      obfs_password: "",
+    }),
+  );
+  assert.ok(
+    validateReverseTunnelDraft({
+      ...quicDefaults,
+      obfs_type: "salamander",
+      obfs_password: "   ",
+    }),
+  );
+  assert.equal(
+    validateReverseTunnelDraft(
+      {
+        ...quicDefaults,
+        obfs_type: "salamander",
+      },
+      { hasExistingObfsPassword: true },
+    ),
+    null,
+  );
+  assert.ok(
+    validateReverseTunnelDraft(
+      {
+        ...quicDefaults,
+        obfs_type: "salamander",
+        clear_obfs_password: true,
+      },
+      { hasExistingObfsPassword: true },
+    ),
+  );
+  assert.equal(
+    validateReverseTunnelDraft(
+      {
+        ...quicDefaults,
+        obfs_type: "",
+        clear_obfs_password: true,
+      },
+      { hasExistingObfsPassword: false },
+    ),
+    null,
+  );
+
+  // Non-QUIC transports reject QUIC-only congestion/bandwidth/obfs fields
+  const wssDefaults = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-1", listen_port: 10443, tag: "vless-local" },
+    transport: "wss_yamux",
+  });
+  const wgDefaults = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
+    targetMachine: { id: "m-nat", name: "cmcc" },
+    targetInbound: { id: "inb-1", listen_port: 10443, tag: "vless-local" },
+    transport: "wireguard",
+  });
+  for (const nonQuicBase of [wssDefaults, wgDefaults]) {
+    assert.ok(
+      validateReverseTunnelDraft({
+        ...nonQuicBase,
+        congestion_control: "brutal",
+        up_mbps: 100,
+      }),
+    );
+    assert.ok(
+      validateReverseTunnelDraft({
+        ...nonQuicBase,
+        up_mbps: 10,
+      }),
+    );
+    assert.ok(
+      validateReverseTunnelDraft({
+        ...nonQuicBase,
+        down_mbps: 10,
+      }),
+    );
+    assert.ok(
+      validateReverseTunnelDraft({
+        ...nonQuicBase,
+        obfs_type: "salamander",
+        obfs_password: "secret",
+      }),
+    );
+    assert.ok(
+      validateReverseTunnelDraft({
+        ...nonQuicBase,
+        obfs_password: "secret",
+      }),
+    );
+  }
+});
+
+test("formatTunnelCongestionLabel formats BBR, Brutal, Reno, and fallback labels", () => {
+  assert.equal(formatTunnelCongestionLabel(), "BBR 自动控速");
+  assert.equal(formatTunnelCongestionLabel("bbr"), "BBR 自动控速");
+  assert.equal(formatTunnelCongestionLabel("bbr", 50, 0), "BBR + Brutal (50/0 Mbps)");
+  assert.equal(formatTunnelCongestionLabel("brutal", 50, 100), "Brutal (50/100 Mbps)");
+  assert.equal(formatTunnelCongestionLabel("brutal", 0, 0), "Brutal 固定速率");
+  assert.equal(formatTunnelCongestionLabel("reno"), "Reno 兼容");
+  assert.equal(formatTunnelCongestionLabel("custom-cc"), "custom-cc");
+  assert.equal(formatTunnelCongestionLabel("   "), "BBR 自动控速");
 });

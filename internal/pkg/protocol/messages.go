@@ -150,9 +150,14 @@ type DesiredTunnel struct {
 	Protocols      []string `json:"protocols,omitempty"`
 	TLSServerName  string   `json:"tls_server_name,omitempty"`
 	TLSFingerprint string   `json:"tls_fingerprint,omitempty"`
-	CertPath       string   `json:"cert_path,omitempty"`
-	KeyPath        string   `json:"key_path,omitempty"`
-	TLSInsecure    *bool    `json:"tls_insecure,omitempty"`
+	CertPath          string   `json:"cert_path,omitempty"`
+	KeyPath           string   `json:"key_path,omitempty"`
+	TLSInsecure       *bool    `json:"tls_insecure,omitempty"`
+	CongestionControl string   `json:"congestion_control,omitempty"`
+	UpMbps            int      `json:"up_mbps,omitempty"`
+	DownMbps          int      `json:"down_mbps,omitempty"`
+	ObfsType          string   `json:"obfs_type,omitempty"`
+	ObfsPassword      string   `json:"obfs_password,omitempty"`
 }
 
 // DesiredNetTune describes host-level TCP/UDP network tuning parameters for an edge node.

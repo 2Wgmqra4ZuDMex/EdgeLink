@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,7 +22,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
+	congestion_meta2 "github.com/sagernet/sing-quic/congestion_meta2"
+	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
+	"github.com/sagernet/sing-quic/hysteria2"
+	singLogger "github.com/sagernet/sing/common/logger"
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
@@ -39,8 +44,10 @@ const (
 	quicCapUDPFrag  = "udp_frag_v1"
 	quicCapConnPool = "conn_pool_v1"
 
-	defaultQUICConnPoolSize = 4
-	maxQUICConnPoolSize     = 8
+	defaultQUICConnPoolSize  = 1
+	maxQUICConnPoolSize      = 8
+	maxQUICBandwidthMbps     = 10000
+	minQUICBrutalBytesPerSec = 65536
 )
 
 // QUICConfig configures a QUICMuxManager.
@@ -97,12 +104,14 @@ type quicRouteCert struct {
 }
 
 type sharedQUICServer struct {
-	key     string
-	udpConn net.PacketConn
-	tr      *quic.Transport
-	ln      *quic.Listener
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	key          string
+	udpConn      net.PacketConn
+	tr           *quic.Transport
+	ln           *quic.Listener
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	obfsType     string
+	obfsPassword string
 
 	routesMu    sync.RWMutex
 	routes      map[string]*quicManagedTunnel
@@ -424,6 +433,11 @@ func validateQUICTunnels(desired []protocol.DesiredTunnel) ([]validatedQUICTunne
 		tun.TLSFingerprint = strings.ToLower(strings.TrimSpace(raw.TLSFingerprint))
 		tun.CertPath = strings.TrimSpace(raw.CertPath)
 		tun.KeyPath = strings.TrimSpace(raw.KeyPath)
+		tun.CongestionControl = strings.ToLower(strings.TrimSpace(raw.CongestionControl))
+		if tun.CongestionControl == "" {
+			tun.CongestionControl = "bbr"
+		}
+		tun.ObfsType = strings.ToLower(strings.TrimSpace(raw.ObfsType))
 
 		if tun.ID == "" {
 			return nil, fmt.Errorf("%w: quic_mux tunnel id must not be empty", domain.ErrInvalidInput)
@@ -435,6 +449,33 @@ func validateQUICTunnels(desired []protocol.DesiredTunnel) ([]validatedQUICTunne
 
 		if tun.Secret == "" {
 			return nil, fmt.Errorf("%w: quic_mux tunnel %q secret must not be empty", domain.ErrInvalidInput, tun.ID)
+		}
+
+		switch tun.CongestionControl {
+		case "bbr", "brutal", "reno":
+		default:
+			return nil, fmt.Errorf("%w: quic_mux tunnel %q unsupported congestion_control %q", domain.ErrInvalidInput, tun.ID, raw.CongestionControl)
+		}
+		if tun.UpMbps < 0 || tun.UpMbps > maxQUICBandwidthMbps {
+			return nil, fmt.Errorf("%w: quic_mux tunnel %q up_mbps %d out of range [0, %d]", domain.ErrInvalidInput, tun.ID, tun.UpMbps, maxQUICBandwidthMbps)
+		}
+		if tun.DownMbps < 0 || tun.DownMbps > maxQUICBandwidthMbps {
+			return nil, fmt.Errorf("%w: quic_mux tunnel %q down_mbps %d out of range [0, %d]", domain.ErrInvalidInput, tun.ID, tun.DownMbps, maxQUICBandwidthMbps)
+		}
+		if tun.CongestionControl == "brutal" && tun.UpMbps == 0 && tun.DownMbps == 0 {
+			return nil, fmt.Errorf("%w: quic_mux tunnel %q brutal congestion_control requires up_mbps > 0 or down_mbps > 0", domain.ErrInvalidInput, tun.ID)
+		}
+		switch tun.ObfsType {
+		case "":
+			if tun.ObfsPassword != "" {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q obfs_password must be empty when obfs_type is empty", domain.ErrInvalidInput, tun.ID)
+			}
+		case hysteria2.ObfsTypeSalamander:
+			if strings.TrimSpace(tun.ObfsPassword) == "" {
+				return nil, fmt.Errorf("%w: quic_mux tunnel %q obfs_type %q requires non-empty obfs_password", domain.ErrInvalidInput, tun.ID, tun.ObfsType)
+			}
+		default:
+			return nil, fmt.Errorf("%w: quic_mux tunnel %q unsupported obfs_type %q", domain.ErrInvalidInput, tun.ID, raw.ObfsType)
 		}
 
 		ep, err := parseQUICTunnelEndpoint(tun.Endpoint)
@@ -724,11 +765,90 @@ func (m *QUICMuxManager) newQUICConfig() *quic.Config {
 		HandshakeIdleTimeout:           defaultDialTimeout,
 		MaxIdleTimeout:                 quicMaxIdleTimeout,
 		KeepAlivePeriod:                keepAlive,
-		InitialStreamReceiveWindow:     4 << 20,
+		InitialStreamReceiveWindow:     8 << 20,
 		MaxStreamReceiveWindow:         16 << 20,
-		InitialConnectionReceiveWindow: 8 << 20,
+		InitialConnectionReceiveWindow: 20 << 20,
 		MaxConnectionReceiveWindow:     32 << 20,
 	}
+}
+
+func applyQUICCongestionControl(qConn *quic.Conn, role, ccMode string, upMbps, downMbps int, poolSize int) string {
+	mode := strings.ToLower(strings.TrimSpace(ccMode))
+	if mode == "" {
+		mode = "bbr"
+	}
+	if mode == "reno" {
+		return "reno"
+	}
+
+	dirMbps := 0
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "client":
+		dirMbps = upMbps
+	case "server":
+		dirMbps = downMbps
+	}
+	if dirMbps > 0 {
+		div := uint64(maxInt(1, poolSize))
+		bps := uint64(dirMbps) * 1_000_000 / 8 / div
+		if bps < minQUICBrutalBytesPerSec {
+			bps = minQUICBrutalBytesPerSec
+		}
+		if qConn != nil {
+			qConn.SetCongestionControl(hyCC.NewBrutalSender(bps, qConn.InitialPacketSize(), false, singLogger.NOP()))
+		}
+		return "brutal"
+	}
+
+	if qConn != nil {
+		qConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithProfile(qConn.InitialPacketSize(), congestion_meta2.ProfileStandard))
+	}
+	return "bbr"
+}
+
+type nonSyscallPacketConn struct {
+	net.PacketConn
+}
+
+func wrapQUICPacketConnObfs(conn net.PacketConn, obfsType, obfsPassword string) (net.PacketConn, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("%w: packet conn must not be nil", domain.ErrInvalidInput)
+	}
+	t := strings.ToLower(strings.TrimSpace(obfsType))
+	switch t {
+	case "":
+		if obfsPassword != "" {
+			return nil, fmt.Errorf("%w: obfs_password must be empty when obfs_type is empty", domain.ErrInvalidInput)
+		}
+		return conn, nil
+	case hysteria2.ObfsTypeSalamander:
+		if strings.TrimSpace(obfsPassword) == "" {
+			return nil, fmt.Errorf("%w: salamander obfs requires non-empty obfs_password", domain.ErrInvalidInput)
+		}
+		base := conn
+		if runtime.GOOS == "windows" {
+			// Avoid sing's Windows SyscallVectorisedPacketWriter WSASendTo RawSockaddrAny
+			// pointer cast, which panics under Go -race/-d=checkptr.
+			base = nonSyscallPacketConn{PacketConn: conn}
+		}
+		return hysteria2.NewSalamanderConn(base, []byte(obfsPassword)), nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported obfs_type %q", domain.ErrInvalidInput, obfsType)
+	}
+}
+
+func quicObfsConfigEqual(aType, aPass, bType, bPass string) bool {
+	at := strings.ToLower(strings.TrimSpace(aType))
+	bt := strings.ToLower(strings.TrimSpace(bType))
+	if at != bt {
+		return false
+	}
+	if at == "" {
+		aEmpty := subtle.ConstantTimeCompare([]byte(aPass), nil) == 1
+		bEmpty := subtle.ConstantTimeCompare([]byte(bPass), nil) == 1
+		return aEmpty && bEmpty
+	}
+	return subtle.ConstantTimeCompare([]byte(aPass), []byte(bPass)) == 1
 }
 
 func (m *QUICMuxManager) advertisedCaps() []string {
@@ -807,6 +927,11 @@ func (m *QUICMuxManager) registerServerQUICRoute(mt *quicManagedTunnel) (func(),
 
 	if srv != nil {
 		srv.routesMu.Lock()
+		if !quicObfsConfigEqual(srv.obfsType, srv.obfsPassword, mt.spec.ObfsType, mt.spec.ObfsPassword) {
+			srv.routesMu.Unlock()
+			m.quicServersMu.Unlock()
+			return nil, fmt.Errorf("%w: tunnel %s obfs config conflicts with existing quic_mux listener on %s", domain.ErrConflict, mt.spec.ID, srv.key)
+		}
 		if prev, conflict := srv.routes[mt.spec.ID]; conflict && prev != mt && !prev.isStopped() {
 			srv.routesMu.Unlock()
 			m.quicServersMu.Unlock()
@@ -836,13 +961,23 @@ func (m *QUICMuxManager) registerServerQUICRoute(mt *quicManagedTunnel) (func(),
 		m.quicServersMu.Unlock()
 		return nil, fmt.Errorf("tunnel %s listen quic %s: %w", mt.spec.ID, listenAddr, err)
 	}
+	// Tune OS socket buffers on the raw UDP conn BEFORE wrapping with SalamanderPacketConn
+	// (SalamanderPacketConn exposes Upstream() rather than Unwrap()/SetReadBuffer).
 	setUDPSocketBuffers(quicUDPConn, tunnelUDPSocketBufSize)
+	obfsUDPConn, obfsErr := wrapQUICPacketConnObfs(quicUDPConn, mt.spec.ObfsType, mt.spec.ObfsPassword)
+	if obfsErr != nil {
+		_ = quicUDPConn.Close()
+		m.quicServersMu.Unlock()
+		return nil, fmt.Errorf("tunnel %s wrap quic obfs %s: %w", mt.spec.ID, listenAddr, obfsErr)
+	}
 
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	srv = &sharedQUICServer{
-		key:     effectiveKey,
-		udpConn: quicUDPConn,
-		cancel:  srvCancel,
+		key:          effectiveKey,
+		udpConn:      obfsUDPConn,
+		cancel:       srvCancel,
+		obfsType:     mt.spec.ObfsType,
+		obfsPassword: mt.spec.ObfsPassword,
 		routes: map[string]*quicManagedTunnel{
 			mt.spec.ID: mt,
 		},
@@ -853,12 +988,15 @@ func (m *QUICMuxManager) registerServerQUICRoute(mt *quicManagedTunnel) (func(),
 	srv.rebuildSortedCertsLocked()
 
 	tlsCfg := m.buildSharedServerTLSConfig(srv)
-	tr := &quic.Transport{Conn: quicUDPConn}
+	tr := &quic.Transport{
+		Conn:                             obfsUDPConn,
+		DisableVersionNegotiationPackets: mt.spec.ObfsType == hysteria2.ObfsTypeSalamander,
+	}
 	quicLn, lErr := tr.Listen(tlsCfg, m.newQUICConfig())
 	if lErr != nil {
 		srvCancel()
 		_ = tr.Close()
-		_ = quicUDPConn.Close()
+		_ = obfsUDPConn.Close()
 		m.quicServersMu.Unlock()
 		return nil, fmt.Errorf("tunnel %s listen quic %s: %w", mt.spec.ID, listenAddr, lErr)
 	}
@@ -1085,6 +1223,8 @@ func (m *QUICMuxManager) serveAuthenticatedQUICConn(
 		return
 	}
 
+	applyQUICCongestionControl(qConn, mt.spec.Role, mt.spec.CongestionControl, mt.spec.UpMbps, mt.spec.DownMbps, effectivePoolSize)
+
 	if pc.poolIndex == 0 {
 		mt.setStatus("connected", 0, "")
 	} else {
@@ -1304,20 +1444,34 @@ func (m *QUICMuxManager) dialClientQUICConn(ctx context.Context, mt *quicManaged
 		}
 		udpConn, lErr := net.ListenUDP(network, nil)
 		if lErr == nil {
+			// Tune OS socket buffers on the raw UDP conn BEFORE wrapping with SalamanderPacketConn.
 			setUDPSocketBuffers(udpConn, tunnelUDPSocketBufSize)
-			tr := &quic.Transport{Conn: udpConn}
+			pktConn, obfsErr := wrapQUICPacketConnObfs(udpConn, mt.spec.ObfsType, mt.spec.ObfsPassword)
+			if obfsErr != nil {
+				_ = udpConn.Close()
+				return nil, nil, obfsErr
+			}
+			tr := &quic.Transport{Conn: pktConn}
 			qConn, dErr := tr.Dial(ctx, raddr, tlsCfg, quicCfg)
 			if dErr != nil {
 				_ = tr.Close()
-				_ = udpConn.Close()
+				_ = pktConn.Close()
 				return nil, nil, dErr
 			}
 			cleanup := func() {
 				_ = tr.Close()
-				_ = udpConn.Close()
+				_ = pktConn.Close()
 			}
 			return qConn, cleanup, nil
 		}
+		if mt.spec.ObfsType != "" {
+			return nil, nil, fmt.Errorf("tunnel %s dial quic %s with obfs %q: listen udp: %w", mt.spec.ID, mt.endpoint.listenAddr, mt.spec.ObfsType, lErr)
+		}
+	} else if mt.spec.ObfsType != "" {
+		if err == nil {
+			err = errors.New("resolved nil UDP address")
+		}
+		return nil, nil, fmt.Errorf("tunnel %s dial quic %s with obfs %q: resolve udp: %w", mt.spec.ID, mt.endpoint.listenAddr, mt.spec.ObfsType, err)
 	}
 
 	qConn, err := quic.DialAddr(ctx, mt.endpoint.listenAddr, tlsCfg, quicCfg)
@@ -1414,6 +1568,8 @@ func (m *QUICMuxManager) runClientSession(ctx context.Context, mt *quicManagedTu
 			effectivePoolSize = 1
 		}
 	}
+
+	applyQUICCongestionControl(qConn, mt.spec.Role, mt.spec.CongestionControl, mt.spec.UpMbps, mt.spec.DownMbps, effectivePoolSize)
 
 	var ctrlWriteMu sync.Mutex
 	sendPing := func() error {
@@ -1596,6 +1752,12 @@ func (m *QUICMuxManager) runClientWorkerConn(
 	if err := json.Unmarshal(respBytes, &respMsg); err != nil || respMsg.Type != "auth_ok" {
 		return false
 	}
+
+	workerPoolSize := poolSize
+	if respMsg.PoolSize > 0 && respMsg.PoolSize < workerPoolSize {
+		workerPoolSize = respMsg.PoolSize
+	}
+	applyQUICCongestionControl(wConn, mt.spec.Role, mt.spec.CongestionControl, mt.spec.UpMbps, mt.spec.DownMbps, workerPoolSize)
 
 	negotiatedCaps := intersectCaps(caps, respMsg.Caps)
 	wPC := &quicPoolConn{
@@ -2165,7 +2327,7 @@ func sendQUICUDPPacketWithSender(
 	}
 
 	pktID := nextPktID()
-	startIdx := int(pktID % uint32(len(pool)))
+	startIdx := int(sid % uint32(len(pool)))
 	pc := pool[startIdx]
 
 	// Always try a single RFC 9221 datagram (0x02) first (no latch, no re-probe timer).

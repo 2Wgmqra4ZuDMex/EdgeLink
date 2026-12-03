@@ -654,7 +654,12 @@ func desiredTunnelEqual(a, b protocol.DesiredTunnel) bool {
 		a.TLSFingerprint == b.TLSFingerprint &&
 		a.CertPath == b.CertPath &&
 		a.KeyPath == b.KeyPath &&
-		boolPtrEqual(a.TLSInsecure, b.TLSInsecure)
+		boolPtrEqual(a.TLSInsecure, b.TLSInsecure) &&
+		a.CongestionControl == b.CongestionControl &&
+		a.UpMbps == b.UpMbps &&
+		a.DownMbps == b.DownMbps &&
+		a.ObfsType == b.ObfsType &&
+		a.ObfsPassword == b.ObfsPassword
 }
 
 func stringSliceEqual(a, b []string) bool {

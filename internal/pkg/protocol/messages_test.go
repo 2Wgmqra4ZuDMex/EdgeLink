@@ -406,7 +406,8 @@ func TestAdditiveFieldsBackwardsCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodePayload legacy sync.desired_state failed: %v", err)
 	}
-	if ds.NetTune != nil || len(ds.Tunnels) != 1 || ds.Tunnels[0].BindAddr != "" || len(ds.Tunnels[0].Protocols) != 0 || ds.Tunnels[0].TLSInsecure != nil {
+	if ds.NetTune != nil || len(ds.Tunnels) != 1 || ds.Tunnels[0].BindAddr != "" || len(ds.Tunnels[0].Protocols) != 0 || ds.Tunnels[0].TLSInsecure != nil ||
+		ds.Tunnels[0].CongestionControl != "" || ds.Tunnels[0].UpMbps != 0 || ds.Tunnels[0].DownMbps != 0 || ds.Tunnels[0].ObfsType != "" || ds.Tunnels[0].ObfsPassword != "" {
 		t.Fatalf("unexpected legacy SyncDesiredStatePayload decoded: %+v", ds)
 	}
 
@@ -427,7 +428,7 @@ func TestAdditiveFieldsBackwardsCompatibility(t *testing.T) {
 	}
 	tunSlice := dsMap["tunnels"].([]any)
 	tunMap := tunSlice[0].(map[string]any)
-	for _, k := range []string{"bind_addr", "protocols", "tls_server_name", "tls_fingerprint", "cert_path", "key_path", "tls_insecure"} {
+	for _, k := range []string{"bind_addr", "protocols", "tls_server_name", "tls_fingerprint", "cert_path", "key_path", "tls_insecure", "congestion_control", "up_mbps", "down_mbps", "obfs_type", "obfs_password"} {
 		if _, ok := tunMap[k]; ok {
 			t.Fatalf("expected DesiredTunnel.%s omitted when zero, got %s", k, string(dsBytes))
 		}
@@ -454,9 +455,14 @@ func TestAdditiveFieldsBackwardsCompatibility(t *testing.T) {
 			Protocols:      []string{"tcp", "udp"},
 			TLSServerName:  "edge.example",
 			TLSFingerprint: "chrome",
-			CertPath:       "/etc/edgelink/certs/c1/fullchain.pem",
-			KeyPath:        "/etc/edgelink/certs/c1/privkey.pem",
-			TLSInsecure:    &tlsInsecure,
+			CertPath:          "/etc/edgelink/certs/c1/fullchain.pem",
+			KeyPath:           "/etc/edgelink/certs/c1/privkey.pem",
+			TLSInsecure:       &tlsInsecure,
+			CongestionControl: "brutal",
+			UpMbps:            50,
+			DownMbps:          100,
+			ObfsType:          "salamander",
+			ObfsPassword:      "obfs-pw-test",
 		}},
 		NetTune: &DesiredNetTune{
 			Profile: "bbr_fq",
@@ -486,7 +492,9 @@ func TestAdditiveFieldsBackwardsCompatibility(t *testing.T) {
 	if gotTun.BindAddr != "127.0.0.1:28443" || len(gotTun.Protocols) != 2 || gotTun.Protocols[0] != "tcp" || gotTun.Protocols[1] != "udp" ||
 		gotTun.TLSServerName != "edge.example" || gotTun.TLSFingerprint != "chrome" ||
 		gotTun.CertPath != "/etc/edgelink/certs/c1/fullchain.pem" || gotTun.KeyPath != "/etc/edgelink/certs/c1/privkey.pem" ||
-		gotTun.TLSInsecure == nil || *gotTun.TLSInsecure != false {
+		gotTun.TLSInsecure == nil || *gotTun.TLSInsecure != false ||
+		gotTun.CongestionControl != "brutal" || gotTun.UpMbps != 50 || gotTun.DownMbps != 100 ||
+		gotTun.ObfsType != "salamander" || gotTun.ObfsPassword != "obfs-pw-test" {
 		t.Fatalf("unexpected DesiredTunnel roundtrip: %+v", gotTun)
 	}
 

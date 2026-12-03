@@ -362,23 +362,67 @@ func freeLoopbackUDPPort(t *testing.T) int {
 	return port
 }
 
+var pairedLoopbackPortCursor atomic.Uint32
+
 func freeLoopbackTCPUDPPort(t *testing.T) int {
 	t.Helper()
-	for i := 0; i < 64; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var (
+		held    []io.Closer
+		lastErr error
+	)
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+
+	// Phase 1: UDP-first OS ephemeral port (respects Windows UDP exclusions),
+	// holding failed UDP sockets open so sequential allocators advance.
+	for i := 0; i < 16; i++ {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
+			lastErr = err
 			continue
 		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		_ = ln.Close()
-
-		pc, uErr := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
-		if uErr == nil {
+		port := pc.LocalAddr().(*net.UDPAddr).Port
+		ln, tErr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if tErr == nil {
+			_ = ln.Close()
 			_ = pc.Close()
 			return port
 		}
+		lastErr = tErr
+		held = append(held, pc)
 	}
-	t.Fatalf("failed to allocate paired TCP+UDP loopback port after 64 attempts")
+
+	// Phase 2: Atomic-cursor prime-stride across 49152..65535 (gcd(1021, 16384) == 1)
+	// exits wide single-protocol Windows Hyper-V/WinNAT exclusion blocks in one step
+	// and avoids returning duplicate ports across consecutive calls.
+	const (
+		basePort = 49152
+		span     = 16384
+		stride   = 1021
+	)
+	for i := 0; i < 128; i++ {
+		idx := int(pairedLoopbackPortCursor.Add(1) - 1)
+		port := basePort + ((idx * stride) % span)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		pc, uErr := net.ListenPacket("udp", addr)
+		if uErr != nil {
+			lastErr = uErr
+			continue
+		}
+		ln, tErr := net.Listen("tcp", addr)
+		if tErr == nil {
+			_ = ln.Close()
+			_ = pc.Close()
+			return port
+		}
+		lastErr = tErr
+		_ = pc.Close()
+	}
+
+	t.Fatalf("failed to allocate paired TCP+UDP loopback port: %v", lastErr)
 	return 0
 }
 

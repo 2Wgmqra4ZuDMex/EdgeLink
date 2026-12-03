@@ -30,7 +30,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
 
 	"edgelink/internal/agent/client"
 	"edgelink/internal/agent/coredriver"
@@ -267,77 +267,113 @@ func e2eStartCustomEdgeAgent(
 	}
 }
 
-func e2eFreeTCPUDPPort(t *testing.T) int {
+var e2ePairedPortCursor atomic.Uint32
+
+func e2eBindPairedLoopbackTCPUDP(t *testing.T) (net.Listener, net.PacketConn, int) {
 	t.Helper()
-	for i := 0; i < 64; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var (
+		held    []io.Closer
+		lastErr error
+	)
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+
+	// Phase 1: UDP-first OS ephemeral port (respects Windows UDP exclusions),
+	// holding failed UDP sockets open so sequential allocators advance.
+	for i := 0; i < 16; i++ {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
+			lastErr = err
 			continue
 		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		_ = ln.Close()
-		pc, uErr := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
-		if uErr == nil {
-			_ = pc.Close()
-			return port
+		port := pc.LocalAddr().(*net.UDPAddr).Port
+		ln, tErr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if tErr == nil {
+			return ln, pc, port
 		}
+		lastErr = tErr
+		held = append(held, pc)
 	}
-	t.Fatalf("failed to allocate paired TCP+UDP loopback port after 64 attempts")
-	return 0
+
+	// Phase 2: Atomic-cursor prime-stride across 49152..65535 (gcd(1021, 16384) == 1)
+	// exits wide single-protocol Windows Hyper-V/WinNAT exclusion blocks in one step
+	// and avoids returning duplicate ports across consecutive calls.
+	const (
+		basePort = 49152
+		span     = 16384
+		stride   = 1021
+	)
+	for i := 0; i < 128; i++ {
+		idx := int(e2ePairedPortCursor.Add(1) - 1)
+		port := basePort + ((idx * stride) % span)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		pc, uErr := net.ListenPacket("udp", addr)
+		if uErr != nil {
+			lastErr = uErr
+			continue
+		}
+		ln, tErr := net.Listen("tcp", addr)
+		if tErr == nil {
+			return ln, pc, port
+		}
+		lastErr = tErr
+		_ = pc.Close()
+	}
+
+	t.Fatalf("failed to allocate paired TCP+UDP loopback port: %v", lastErr)
+	return nil, nil, 0
+}
+
+func e2eFreeTCPUDPPort(t *testing.T) int {
+	t.Helper()
+	ln, pc, port := e2eBindPairedLoopbackTCPUDP(t)
+	_ = ln.Close()
+	_ = pc.Close()
+	return port
 }
 
 func e2eStartPairedTCPUDPEchoServer(t *testing.T) (addr string, port int) {
 	t.Helper()
-	for i := 0; i < 64; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			continue
-		}
-		p := ln.Addr().(*net.TCPAddr).Port
-		pc, uErr := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", p))
-		if uErr != nil {
-			_ = ln.Close()
-			continue
-		}
+	ln, pc, p := e2eBindPairedLoopbackTCPUDP(t)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			<-ctx.Done()
-			_ = ln.Close()
-			_ = pc.Close()
-		}()
-		go func() {
-			for {
-				c, aErr := ln.Accept()
-				if aErr != nil {
-					return
-				}
-				go func(conn net.Conn) {
-					defer conn.Close()
-					_, _ = io.Copy(conn, conn)
-				}(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+		_ = pc.Close()
+	}()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
 			}
-		}()
-		go func() {
-			buf := make([]byte, 65535)
-			for {
-				n, remote, rErr := pc.ReadFrom(buf)
-				if rErr != nil {
-					return
-				}
-				_, _ = pc.WriteTo(buf[:n], remote)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, remote, rErr := pc.ReadFrom(buf)
+			if rErr != nil {
+				return
 			}
-		}()
+			_, _ = pc.WriteTo(buf[:n], remote)
+		}
+	}()
 
-		t.Cleanup(func() {
-			cancel()
-			_ = ln.Close()
-			_ = pc.Close()
-		})
-		return fmt.Sprintf("127.0.0.1:%d", p), p
-	}
-	t.Fatalf("failed to bind paired TCP+UDP echo server after 64 attempts")
-	return "", 0
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		_ = pc.Close()
+	})
+	return fmt.Sprintf("127.0.0.1:%d", p), p
 }
 
 func e2eTryTCPEcho(addr string, payload []byte) error {
@@ -740,6 +776,7 @@ func TestOpaqueE2ETunnelsAndNetTune(t *testing.T) {
 		// Wrong ALPN must fail TLS handshake.
 		badALPNDialCtx, badALPNCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if _, bErr := quic.DialAddr(badALPNDialCtx, quicListenAddr, &tls.Config{
+			ServerName: "127.0.0.1",
 			RootCAs:    certPool,
 			NextProtos: []string{"http/1.1"},
 			MinVersion: tls.VersionTLS13,
@@ -763,6 +800,7 @@ func TestOpaqueE2ETunnelsAndNetTune(t *testing.T) {
 		// First auth succeeds over TLS 1.3 ALPN "h3" with datagrams enabled.
 		probeCtx, probeCancel := context.WithTimeout(context.Background(), 4*time.Second)
 		qConn, err := quic.DialAddr(probeCtx, quicListenAddr, &tls.Config{
+			ServerName: "127.0.0.1",
 			RootCAs:    certPool,
 			NextProtos: []string{"h3"},
 			MinVersion: tls.VersionTLS13,
@@ -808,6 +846,7 @@ func TestOpaqueE2ETunnelsAndNetTune(t *testing.T) {
 		replayCtx, replayCancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer replayCancel()
 		rConn, err := quic.DialAddr(replayCtx, quicListenAddr, &tls.Config{
+			ServerName: "127.0.0.1",
 			RootCAs:    certPool,
 			NextProtos: []string{"h3"},
 			MinVersion: tls.VersionTLS13,

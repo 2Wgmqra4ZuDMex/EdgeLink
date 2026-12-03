@@ -25,8 +25,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
 
+	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/pkg/protocol"
 )
@@ -1655,11 +1656,12 @@ func TestQUICMux_MidBurstMTUShrinkRefragmentAndFallback(t *testing.T) {
 		var calls int
 		var fallbackCalls int
 		var sentFrags [][]byte
+		const retrySID uint32 = 43
 
-		// nextPktID() == 1 -> startIdx == 1 (pool[1]). Fail pool[1], retry pool[0], hit DTL, send 0x03 frags on pool[0].
+		// retrySID % 2 == 1 -> startIdx == 1 (pool[1]). Fail pool[1], retry pool[0], hit DTL, send 0x03 frags on pool[0].
 		err := sendQUICUDPPacketWithSender(
 			pool,
-			sid,
+			retrySID,
 			payload,
 			nextPktID,
 			func(pc *quicPoolConn, data []byte) error {
@@ -1707,7 +1709,7 @@ func TestQUICMux_MidBurstMTUShrinkRefragmentAndFallback(t *testing.T) {
 				gotPkt = p
 			}
 		}
-		if !completed || gotSID != sid || !bytes.Equal(gotPkt, payload) {
+		if !completed || gotSID != retrySID || !bytes.Equal(gotPkt, payload) {
 			t.Fatalf("reassembly mismatch after pool retry: completed=%v sid=%d len=%d", completed, gotSID, len(gotPkt))
 		}
 	})
@@ -1943,4 +1945,786 @@ func TestQUICMux_SharedPortUDPStartupTeardownRace(t *testing.T) {
 	waitTunnelCond(t, 5*time.Second, func() bool {
 		return runtime.NumGoroutine() <= baseGoroutines+6
 	}, "goroutines settled after shared-port UDP hammering")
+}
+
+func TestQUICMux_PerDirectionBrutalAndBBR(t *testing.T) {
+	t.Run("controller_selection_matrix", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			role     string
+			ccMode   string
+			upMbps   int
+			downMbps int
+			poolSize int
+			want     string
+		}{
+			{name: "empty_defaults_to_bbr_client", role: "client", ccMode: "", upMbps: 0, downMbps: 0, poolSize: 1, want: "bbr"},
+			{name: "empty_defaults_to_bbr_server", role: "server", ccMode: "", upMbps: 0, downMbps: 0, poolSize: 1, want: "bbr"},
+			{name: "bbr_asymmetric_up_client_brutal", role: "client", ccMode: "bbr", upMbps: 50, downMbps: 0, poolSize: 1, want: "brutal"},
+			{name: "bbr_asymmetric_up_server_bbr", role: "server", ccMode: "bbr", upMbps: 50, downMbps: 0, poolSize: 1, want: "bbr"},
+			{name: "bbr_asymmetric_down_client_bbr", role: "client", ccMode: "bbr", upMbps: 0, downMbps: 80, poolSize: 1, want: "bbr"},
+			{name: "bbr_asymmetric_down_server_brutal", role: "server", ccMode: "bbr", upMbps: 0, downMbps: 80, poolSize: 1, want: "brutal"},
+			{name: "brutal_both_directions_client", role: "client", ccMode: "brutal", upMbps: 40, downMbps: 80, poolSize: 2, want: "brutal"},
+			{name: "brutal_both_directions_server", role: "server", ccMode: "brutal", upMbps: 40, downMbps: 80, poolSize: 2, want: "brutal"},
+			{name: "reno_ignores_bandwidth_client", role: "client", ccMode: "reno", upMbps: 100, downMbps: 100, poolSize: 1, want: "reno"},
+			{name: "reno_ignores_bandwidth_server", role: "server", ccMode: "reno", upMbps: 100, downMbps: 100, poolSize: 1, want: "reno"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := applyQUICCongestionControl(nil, tc.role, tc.ccMode, tc.upMbps, tc.downMbps, tc.poolSize)
+				if got != tc.want {
+					t.Fatalf("applyQUICCongestionControl(%q, %q, %d, %d, %d) = %q, want %q",
+						tc.role, tc.ccMode, tc.upMbps, tc.downMbps, tc.poolSize, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("validate_cc_and_bandwidth", func(t *testing.T) {
+		base := protocol.DesiredTunnel{
+			ID:         "tun-cc-val",
+			Role:       "client",
+			Transport:  TransportQUICMux,
+			Endpoint:   "quic://127.0.0.1:24443",
+			TargetAddr: "127.0.0.1:10080",
+			Secret:     "sec-cc-val",
+		}
+		validated, err := validateQUICTunnels([]protocol.DesiredTunnel{base})
+		if err != nil {
+			t.Fatalf("validateQUICTunnels default failed: %v", err)
+		}
+		if validated[0].spec.CongestionControl != "bbr" {
+			t.Fatalf("expected default CongestionControl normalized to bbr, got %q", validated[0].spec.CongestionControl)
+		}
+
+		badCases := []protocol.DesiredTunnel{
+			func() protocol.DesiredTunnel { c := base; c.CongestionControl = "cubic"; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.UpMbps = -1; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.UpMbps = 10001; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.DownMbps = -1; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.DownMbps = 10001; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.CongestionControl = "brutal"; return c }(),
+		}
+		for i, bad := range badCases {
+			if _, vErr := validateQUICTunnels([]protocol.DesiredTunnel{bad}); !errors.Is(vErr, domain.ErrInvalidInput) {
+				t.Fatalf("case %d expected domain.ErrInvalidInput, got %v", i, vErr)
+			}
+		}
+	})
+
+	runE2ECC := func(t *testing.T, ccMode string, upMbps, downMbps int) {
+		t.Helper()
+		tcpEchoAddr, _ := startTCPEchoServer(t)
+		udpEchoAddr, _ := startUDPEchoServer(t)
+		entryQUICPort := freeLoopbackUDPPort(t)
+		entryLocalPort := freeLoopbackTCPUDPPort(t)
+		endpoint := fmt.Sprintf("quic://127.0.0.1:%d", entryQUICPort)
+		const secret = "cc-e2e-secret"
+
+		entryMgr := NewQUICMuxManager(QUICConfig{
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = entryMgr.Close() }()
+
+		targetMgr := NewQUICMuxManager(QUICConfig{
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = targetMgr.Close() }()
+
+		tunID := fmt.Sprintf("tun-cc-%s-%d-%d", ccMode, upMbps, downMbps)
+		if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:                tunID,
+				Role:              "server",
+				Transport:         TransportQUICMux,
+				Endpoint:          endpoint,
+				LocalPort:         entryLocalPort,
+				Secret:            secret,
+				Protocols:         []string{"tcp", "udp"},
+				CongestionControl: ccMode,
+				UpMbps:            upMbps,
+				DownMbps:          downMbps,
+			},
+		}); err != nil {
+			t.Fatalf("entry Reconcile: %v", err)
+		}
+
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:                tunID,
+				Role:              "client",
+				Transport:         TransportQUICMux,
+				Endpoint:          endpoint,
+				TargetAddr:        tcpEchoAddr,
+				Secret:            secret,
+				Protocols:         []string{"tcp"},
+				CongestionControl: ccMode,
+				UpMbps:            upMbps,
+				DownMbps:          downMbps,
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile(tcp): %v", err)
+		}
+
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			eTel := entryMgr.Telemetry()
+			tTel := targetMgr.Telemetry()
+			return len(eTel) == 1 && eTel[0].Status == "connected" &&
+				len(tTel) == 1 && tTel[0].Status == "connected"
+		}, "cc tunnel tcp connected")
+
+		localAddr := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
+		assertTCPEcho(t, localAddr, []byte("cc-tcp-echo-payload"))
+
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:                tunID,
+				Role:              "client",
+				Transport:         TransportQUICMux,
+				Endpoint:          endpoint,
+				TargetAddr:        udpEchoAddr,
+				Secret:            secret,
+				Protocols:         []string{"udp"},
+				CongestionControl: ccMode,
+				UpMbps:            upMbps,
+				DownMbps:          downMbps,
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile(udp): %v", err)
+		}
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			eTel := entryMgr.Telemetry()
+			tTel := targetMgr.Telemetry()
+			return len(eTel) == 1 && eTel[0].Status == "connected" &&
+				len(tTel) == 1 && tTel[0].Status == "connected"
+		}, "cc tunnel udp connected")
+
+		assertUDPEcho(t, localAddr, []byte("cc-udp-small"))
+		assertUDPEcho(t, localAddr, bytes.Repeat([]byte("U"), 4096))
+	}
+
+	t.Run("e2e_bbr_asymmetric", func(t *testing.T) {
+		runE2ECC(t, "bbr", 50, 0)
+	})
+	t.Run("e2e_brutal_bidirectional", func(t *testing.T) {
+		runE2ECC(t, "brutal", 40, 80)
+	})
+	t.Run("e2e_reno_compat", func(t *testing.T) {
+		runE2ECC(t, "reno", 0, 0)
+	})
+}
+
+func TestQUICMux_UDPSessionAffinityNoReordering(t *testing.T) {
+	t.Run("unit_session_pinning_and_dtl_frag", func(t *testing.T) {
+		pool := []*quicPoolConn{
+			{poolIndex: 0, supportsUDPFrag: true},
+			{poolIndex: 1, supportsUDPFrag: true},
+			{poolIndex: 2, supportsUDPFrag: true},
+			{poolIndex: 3, supportsUDPFrag: true},
+		}
+		var seq atomic.Uint32
+		nextPktID := func() uint32 {
+			return seq.Add(1)
+		}
+
+		// sid = 7 -> 7 % 4 == 3 for all 64 consecutive packets despite pktID incrementing 1..64.
+		for i := 0; i < 64; i++ {
+			err := sendQUICUDPPacketWithSender(
+				pool,
+				7,
+				[]byte("affinity-pkt"),
+				nextPktID,
+				func(pc *quicPoolConn, _ []byte) error {
+					if pc.poolIndex != 3 {
+						t.Fatalf("pkt %d for sid=7 routed to poolIndex %d, want 3", i, pc.poolIndex)
+					}
+					return nil
+				},
+				func(_ *quic.Conn, _ []byte) error {
+					t.Fatalf("unexpected fallback for sid=7")
+					return nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("sendQUICUDPPacketWithSender sid=7 iter %d: %v", i, err)
+			}
+		}
+
+		// sid = 8 -> 8 % 4 == 0 for all 64 consecutive packets.
+		for i := 0; i < 64; i++ {
+			err := sendQUICUDPPacketWithSender(
+				pool,
+				8,
+				[]byte("affinity-pkt-8"),
+				nextPktID,
+				func(pc *quicPoolConn, _ []byte) error {
+					if pc.poolIndex != 0 {
+						t.Fatalf("pkt %d for sid=8 routed to poolIndex %d, want 0", i, pc.poolIndex)
+					}
+					return nil
+				},
+				func(_ *quic.Conn, _ []byte) error {
+					t.Fatalf("unexpected fallback for sid=8")
+					return nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("sendQUICUDPPacketWithSender sid=8 iter %d: %v", i, err)
+			}
+		}
+
+		// DTL fragmentation for sid = 7 sends every 0x03 fragment on poolIndex == 3.
+		payload := bytes.Repeat([]byte("F"), 2400)
+		var call int
+		var fragCount int
+		err := sendQUICUDPPacketWithSender(
+			pool,
+			7,
+			payload,
+			nextPktID,
+			func(pc *quicPoolConn, data []byte) error {
+				call++
+				if pc.poolIndex != 3 {
+					t.Fatalf("call %d for sid=7 routed to poolIndex %d, want 3", call, pc.poolIndex)
+				}
+				if call == 1 {
+					return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+				}
+				if data[0] != StreamProtoUDPFrag {
+					t.Fatalf("expected StreamProtoUDPFrag, got 0x%02x", data[0])
+				}
+				fragCount++
+				return nil
+			},
+			func(_ *quic.Conn, _ []byte) error {
+				t.Fatalf("unexpected fallback on fragmented sid=7")
+				return nil
+			},
+		)
+		if err != nil || fragCount < 2 {
+			t.Fatalf("expected fragmented send success on poolIndex 3, err=%v fragCount=%d", err, fragCount)
+		}
+	})
+
+	t.Run("live_pool4_single_socket_burst", func(t *testing.T) {
+		udpEchoAddr, _ := startUDPEchoServer(t)
+		entryQUICPort := freeLoopbackUDPPort(t)
+		entryLocalPort := freeLoopbackUDPPort(t)
+		endpoint := fmt.Sprintf("quic://127.0.0.1:%d", entryQUICPort)
+		const secret = "affinity-live-secret"
+
+		entryMgr := NewQUICMuxManager(QUICConfig{
+			ConnPoolSize: 4,
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = entryMgr.Close() }()
+
+		targetMgr := NewQUICMuxManager(QUICConfig{
+			ConnPoolSize: 4,
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = targetMgr.Close() }()
+
+		if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:        "tun-aff-live",
+				Role:      "server",
+				Transport: TransportQUICMux,
+				Endpoint:  endpoint,
+				LocalPort: entryLocalPort,
+				Secret:    secret,
+				Protocols: []string{"udp"},
+			},
+		}); err != nil {
+			t.Fatalf("entry Reconcile: %v", err)
+		}
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:         "tun-aff-live",
+				Role:       "client",
+				Transport:  TransportQUICMux,
+				Endpoint:   endpoint,
+				TargetAddr: udpEchoAddr,
+				Secret:     secret,
+				Protocols:  []string{"udp"},
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile: %v", err)
+		}
+
+		var targetMT, entryMT *quicManagedTunnel
+		waitTunnelCond(t, 6*time.Second, func() bool {
+			entryMgr.stateMu.RLock()
+			entryMT = entryMgr.tunnels["tun-aff-live"]
+			entryMgr.stateMu.RUnlock()
+			targetMgr.stateMu.RLock()
+			targetMT = targetMgr.tunnels["tun-aff-live"]
+			targetMgr.stateMu.RUnlock()
+			if entryMT == nil || targetMT == nil {
+				return false
+			}
+			_, _, eConns := entryMT.poolSnapshot()
+			hub := targetMT.getActiveTargetHub()
+			return len(eConns) == 4 && hub != nil && len(hub.getPoolSnapshot()) == 4
+		}, "4-conn pool ready on Entry and Target")
+
+		udpConn, err := net.DialTimeout("udp", fmt.Sprintf("127.0.0.1:%d", entryLocalPort), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial udp: %v", err)
+		}
+		defer udpConn.Close()
+		_ = udpConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		buf := make([]byte, 512)
+		for i := 0; i < 64; i++ {
+			msg := fmt.Sprintf("seq-%03d-affinity", i)
+			if _, wErr := udpConn.Write([]byte(msg)); wErr != nil {
+				t.Fatalf("write burst %d: %v", i, wErr)
+			}
+			n, rErr := udpConn.Read(buf)
+			if rErr != nil {
+				t.Fatalf("read burst %d: %v", i, rErr)
+			}
+			if string(buf[:n]) != msg {
+				t.Fatalf("burst %d mismatch: got %q want %q", i, string(buf[:n]), msg)
+			}
+		}
+	})
+}
+
+func TestQUICMux_SalamanderObfsAndSharedPortParity(t *testing.T) {
+	t.Run("validate_obfs_rules", func(t *testing.T) {
+		base := protocol.DesiredTunnel{
+			ID:         "tun-obfs-val",
+			Role:       "client",
+			Transport:  TransportQUICMux,
+			Endpoint:   "quic://127.0.0.1:24443",
+			TargetAddr: "127.0.0.1:10080",
+			Secret:     "sec-obfs-val",
+		}
+		badCases := []protocol.DesiredTunnel{
+			func() protocol.DesiredTunnel { c := base; c.ObfsType = "salamander"; c.ObfsPassword = ""; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.ObfsType = "salamander"; c.ObfsPassword = "   "; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.ObfsType = ""; c.ObfsPassword = "stray-password"; return c }(),
+			func() protocol.DesiredTunnel { c := base; c.ObfsType = "xor"; c.ObfsPassword = "abc"; return c }(),
+		}
+		for i, bad := range badCases {
+			if _, err := validateQUICTunnels([]protocol.DesiredTunnel{bad}); !errors.Is(err, domain.ErrInvalidInput) {
+				t.Fatalf("case %d expected domain.ErrInvalidInput, got %v", i, err)
+			}
+		}
+	})
+
+	tcpEchoAddr, _ := startTCPEchoServer(t)
+	udpEchoAddr, _ := startUDPEchoServer(t)
+	sharedQUICPort := freeLoopbackUDPPort(t)
+	localPortA := freeLoopbackTCPUDPPort(t)
+	localPortB := freeLoopbackTCPUDPPort(t)
+	for localPortB == localPortA {
+		localPortB = freeLoopbackTCPUDPPort(t)
+	}
+	localPortC := freeLoopbackTCPUDPPort(t)
+	for localPortC == localPortA || localPortC == localPortB {
+		localPortC = freeLoopbackTCPUDPPort(t)
+	}
+
+	sharedEndpoint := fmt.Sprintf("quic://127.0.0.1:%d", sharedQUICPort)
+	sharedBindAddr := fmt.Sprintf("127.0.0.1:%d", sharedQUICPort)
+	const obfsPass = "test-salamander-key"
+
+	entryMgr := NewQUICMuxManager(QUICConfig{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	defer func() { _ = entryMgr.Close() }()
+
+	targetMgrA := NewQUICMuxManager(QUICConfig{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	defer func() { _ = targetMgrA.Close() }()
+
+	tunAEntry := protocol.DesiredTunnel{
+		ID:           "tun-sal-a",
+		Role:         "server",
+		Transport:    TransportQUICMux,
+		Endpoint:     sharedEndpoint,
+		BindAddr:     sharedBindAddr,
+		LocalPort:    localPortA,
+		Secret:       "secret-sal-a",
+		Protocols:    []string{"tcp", "udp"},
+		ObfsType:     "salamander",
+		ObfsPassword: obfsPass,
+	}
+	tunATargetTCP := protocol.DesiredTunnel{
+		ID:           "tun-sal-a",
+		Role:         "client",
+		Transport:    TransportQUICMux,
+		Endpoint:     sharedEndpoint,
+		TargetAddr:   tcpEchoAddr,
+		Secret:       "secret-sal-a",
+		Protocols:    []string{"tcp"},
+		ObfsType:     "salamander",
+		ObfsPassword: obfsPass,
+	}
+	tunATargetUDP := protocol.DesiredTunnel{
+		ID:           "tun-sal-a",
+		Role:         "client",
+		Transport:    TransportQUICMux,
+		Endpoint:     sharedEndpoint,
+		TargetAddr:   udpEchoAddr,
+		Secret:       "secret-sal-a",
+		Protocols:    []string{"udp"},
+		ObfsType:     "salamander",
+		ObfsPassword: obfsPass,
+	}
+
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{tunAEntry}); err != nil {
+		t.Fatalf("entry Reconcile(tunA): %v", err)
+	}
+	if err := targetMgrA.Reconcile(context.Background(), []protocol.DesiredTunnel{tunATargetTCP}); err != nil {
+		t.Fatalf("targetMgrA Reconcile(tcp): %v", err)
+	}
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		eTel := entryMgr.Telemetry()
+		tTel := targetMgrA.Telemetry()
+		return len(eTel) == 1 && eTel[0].Status == "connected" &&
+			len(tTel) == 1 && tTel[0].Status == "connected"
+	}, "salamander tunnel A tcp connected")
+	assertTCPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPortA), []byte("salamander-tcp-ok"))
+
+	if err := targetMgrA.Reconcile(context.Background(), []protocol.DesiredTunnel{tunATargetUDP}); err != nil {
+		t.Fatalf("targetMgrA Reconcile(udp): %v", err)
+	}
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		tTel := targetMgrA.Telemetry()
+		return len(tTel) == 1 && tTel[0].Status == "connected"
+	}, "salamander tunnel A udp connected")
+	assertUDPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPortA), bytes.Repeat([]byte("S"), 4096))
+
+	// Wrong Salamander password must fail QUIC handshake.
+	raddr, err := net.ResolveUDPAddr("udp", sharedBindAddr)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	wrongRaw, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	wrongWrapped, err := wrapQUICPacketConnObfs(wrongRaw, "salamander", "wrong-password")
+	if err != nil {
+		_ = wrongRaw.Close()
+		t.Fatalf("wrapQUICPacketConnObfs wrong: %v", err)
+	}
+	wrongTr := &quic.Transport{Conn: wrongWrapped}
+	wrongCtx, wrongCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	_, wrongDialErr := wrongTr.Dial(wrongCtx, raddr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, &quic.Config{HandshakeIdleTimeout: 500 * time.Millisecond})
+	wrongCancel()
+	_ = wrongTr.Close()
+	_ = wrongWrapped.Close()
+	if wrongDialErr == nil {
+		t.Fatalf("expected QUIC handshake to fail with wrong Salamander password")
+	}
+
+	// Unobfuscated raw QUIC dial against Salamander Entry listener must also fail.
+	rawCtx, rawCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	_, rawDialErr := quic.DialAddr(rawCtx, sharedBindAddr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, &quic.Config{HandshakeIdleTimeout: 500 * time.Millisecond})
+	rawCancel()
+	if rawDialErr == nil {
+		t.Fatalf("expected raw unobfuscated QUIC dial against Salamander listener to fail")
+	}
+
+	// Second tunnel on same Entry UDP port with matching Salamander password succeeds and shares 1 listener.
+	tunBEntry := protocol.DesiredTunnel{
+		ID:           "tun-sal-b",
+		Role:         "server",
+		Transport:    TransportQUICMux,
+		Endpoint:     sharedEndpoint,
+		BindAddr:     sharedBindAddr,
+		LocalPort:    localPortB,
+		Secret:       "secret-sal-b",
+		Protocols:    []string{"udp"},
+		ObfsType:     "salamander",
+		ObfsPassword: obfsPass,
+	}
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{tunAEntry, tunBEntry}); err != nil {
+		t.Fatalf("entry Reconcile(tunA+tunB matching obfs): %v", err)
+	}
+	entryMgr.quicServersMu.Lock()
+	srvCount := len(entryMgr.quicServers)
+	entryMgr.quicServersMu.Unlock()
+	if srvCount != 1 {
+		t.Fatalf("expected 1 sharedQUICServer for matching obfs tunnels, got %d", srvCount)
+	}
+
+	targetMgrB := NewQUICMuxManager(QUICConfig{
+		PingInterval: 50 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	defer func() { _ = targetMgrB.Close() }()
+	if err := targetMgrB.Reconcile(context.Background(), []protocol.DesiredTunnel{
+		{
+			ID:           "tun-sal-b",
+			Role:         "client",
+			Transport:    TransportQUICMux,
+			Endpoint:     sharedEndpoint,
+			TargetAddr:   udpEchoAddr,
+			Secret:       "secret-sal-b",
+			Protocols:    []string{"udp"},
+			ObfsType:     "salamander",
+			ObfsPassword: obfsPass,
+		},
+	}); err != nil {
+		t.Fatalf("targetMgrB Reconcile: %v", err)
+	}
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		bTel := targetMgrB.Telemetry()
+		return len(bTel) == 1 && bTel[0].Status == "connected"
+	}, "salamander tunnel B connected")
+	assertUDPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPortB), []byte("salamander-shared-b-udp"))
+
+	// Third tunnel on the same shared port with mismatched Salamander password or empty obfs must fail with ErrConflict.
+	tunCMismatch := protocol.DesiredTunnel{
+		ID:           "tun-sal-c",
+		Role:         "server",
+		Transport:    TransportQUICMux,
+		Endpoint:     sharedEndpoint,
+		BindAddr:     sharedBindAddr,
+		LocalPort:    localPortC,
+		Secret:       "secret-sal-c",
+		Protocols:    []string{"udp"},
+		ObfsType:     "salamander",
+		ObfsPassword: "different-password",
+	}
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{tunAEntry, tunBEntry, tunCMismatch}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected domain.ErrConflict for mismatched Salamander password on shared port, got %v", err)
+	}
+
+	tunCEmptyObfs := tunCMismatch
+	tunCEmptyObfs.ObfsType = ""
+	tunCEmptyObfs.ObfsPassword = ""
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{tunAEntry, tunBEntry, tunCEmptyObfs}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected domain.ErrConflict for empty obfs on Salamander shared port, got %v", err)
+	}
+
+	// Rotating Salamander password on a single active tunnel tears down and recreates sharedQUICServer cleanly.
+	_ = targetMgrB.Reconcile(context.Background(), nil)
+	const rotatedPass = "rotated-salamander-key-v2"
+	tunARotatedEntry := tunAEntry
+	tunARotatedEntry.ObfsPassword = rotatedPass
+	if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{tunARotatedEntry}); err != nil {
+		t.Fatalf("entry Reconcile(rotated pass): %v", err)
+	}
+	tunARotatedTarget := tunATargetTCP
+	tunARotatedTarget.ObfsPassword = rotatedPass
+	if err := targetMgrA.Reconcile(context.Background(), []protocol.DesiredTunnel{tunARotatedTarget}); err != nil {
+		t.Fatalf("targetMgrA Reconcile(rotated pass): %v", err)
+	}
+	waitTunnelCond(t, 5*time.Second, func() bool {
+		eTel := entryMgr.Telemetry()
+		tTel := targetMgrA.Telemetry()
+		return len(eTel) == 1 && eTel[0].Status == "connected" &&
+			len(tTel) == 1 && tTel[0].Status == "connected"
+	}, "rotated salamander tunnel connected")
+	assertTCPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPortA), []byte("salamander-rotated-tcp-ok"))
+}
+
+func TestQUICMux_BBRAndBrutalRollingCompat(t *testing.T) {
+	t.Run("v062_client_pool4_to_v063_entry_bbr", func(t *testing.T) {
+		tcpEchoAddr, _ := startTCPEchoServer(t)
+		udpEchoAddr, _ := startUDPEchoServer(t)
+		entryQUICPort := freeLoopbackUDPPort(t)
+		entryLocalPort := freeLoopbackTCPUDPPort(t)
+		endpoint := fmt.Sprintf("quic://127.0.0.1:%d", entryQUICPort)
+		const secret = "compat-v062-client-secret"
+
+		// v0.6.3 Entry uses default QUICConfig (ConnPoolSize == 1, BBR).
+		entryMgr := NewQUICMuxManager(QUICConfig{
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = entryMgr.Close() }()
+
+		// Simulated v0.6.2 Target requests ConnPoolSize == 4 with zero new DesiredTunnel fields.
+		targetMgr := NewQUICMuxManager(QUICConfig{
+			ConnPoolSize: 4,
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = targetMgr.Close() }()
+
+		if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:                "tun-compat-a",
+				Role:              "server",
+				Transport:         TransportQUICMux,
+				Endpoint:          endpoint,
+				LocalPort:         entryLocalPort,
+				Secret:            secret,
+				Protocols:         []string{"tcp", "udp"},
+				CongestionControl: "bbr",
+			},
+		}); err != nil {
+			t.Fatalf("entry Reconcile: %v", err)
+		}
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:         "tun-compat-a",
+				Role:       "client",
+				Transport:  TransportQUICMux,
+				Endpoint:   endpoint,
+				TargetAddr: tcpEchoAddr,
+				Secret:     secret,
+				Protocols:  []string{"tcp"},
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile(tcp): %v", err)
+		}
+
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			eTel := entryMgr.Telemetry()
+			tTel := targetMgr.Telemetry()
+			if len(eTel) != 1 || len(tTel) != 1 {
+				return false
+			}
+			return eTel[0].Status == "connected" && tTel[0].Status == "connected" &&
+				eTel[0].LastError == "" && tTel[0].LastError == ""
+		}, "compat A connected cleanly")
+
+		entryMgr.stateMu.RLock()
+		entryMT := entryMgr.tunnels["tun-compat-a"]
+		entryMgr.stateMu.RUnlock()
+		targetMgr.stateMu.RLock()
+		targetMT := targetMgr.tunnels["tun-compat-a"]
+		targetMgr.stateMu.RUnlock()
+		_, _, eConns := entryMT.poolSnapshot()
+		hub := targetMT.getActiveTargetHub()
+		if len(eConns) != 1 || hub == nil || len(hub.getPoolSnapshot()) != 1 {
+			t.Fatalf("expected negotiated PoolSize=1, got entry=%d target=%d", len(eConns), len(hub.getPoolSnapshot()))
+		}
+
+		localAddr := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
+		assertTCPEcho(t, localAddr, []byte("compat-a-tcp-ok"))
+
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:         "tun-compat-a",
+				Role:       "client",
+				Transport:  TransportQUICMux,
+				Endpoint:   endpoint,
+				TargetAddr: udpEchoAddr,
+				Secret:     secret,
+				Protocols:  []string{"udp"},
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile(udp): %v", err)
+		}
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			tTel := targetMgr.Telemetry()
+			return len(tTel) == 1 && tTel[0].Status == "connected" && tTel[0].LastError == ""
+		}, "compat A udp connected")
+		assertUDPEcho(t, localAddr, bytes.Repeat([]byte("C"), 4096))
+	})
+
+	t.Run("v063_client_brutal_to_v062_entry_pool4", func(t *testing.T) {
+		tcpEchoAddr, _ := startTCPEchoServer(t)
+		udpEchoAddr, _ := startUDPEchoServer(t)
+		entryQUICPort := freeLoopbackUDPPort(t)
+		entryLocalPort := freeLoopbackTCPUDPPort(t)
+		endpoint := fmt.Sprintf("quic://127.0.0.1:%d", entryQUICPort)
+		const secret = "compat-v062-entry-secret"
+
+		// Simulated v0.6.2 Entry uses ConnPoolSize == 4 and zero new fields.
+		entryMgr := NewQUICMuxManager(QUICConfig{
+			ConnPoolSize: 4,
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = entryMgr.Close() }()
+
+		// v0.6.3 Target uses default ConnPoolSize == 1 and UpMbps: 50.
+		targetMgr := NewQUICMuxManager(QUICConfig{
+			PingInterval: 50 * time.Millisecond,
+			ReconnectMin: 50 * time.Millisecond,
+			ReconnectMax: 200 * time.Millisecond,
+		})
+		defer func() { _ = targetMgr.Close() }()
+
+		if err := entryMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:        "tun-compat-b",
+				Role:      "server",
+				Transport: TransportQUICMux,
+				Endpoint:  endpoint,
+				LocalPort: entryLocalPort,
+				Secret:    secret,
+				Protocols: []string{"tcp", "udp"},
+			},
+		}); err != nil {
+			t.Fatalf("entry Reconcile: %v", err)
+		}
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:                "tun-compat-b",
+				Role:              "client",
+				Transport:         TransportQUICMux,
+				Endpoint:          endpoint,
+				TargetAddr:        tcpEchoAddr,
+				Secret:            secret,
+				Protocols:         []string{"tcp"},
+				CongestionControl: "bbr",
+				UpMbps:            50,
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile(tcp): %v", err)
+		}
+
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			eTel := entryMgr.Telemetry()
+			tTel := targetMgr.Telemetry()
+			if len(eTel) != 1 || len(tTel) != 1 {
+				return false
+			}
+			return eTel[0].Status == "connected" && tTel[0].Status == "connected" &&
+				eTel[0].LastError == "" && tTel[0].LastError == ""
+		}, "compat B connected cleanly")
+
+		localAddr := fmt.Sprintf("127.0.0.1:%d", entryLocalPort)
+		assertTCPEcho(t, localAddr, []byte("compat-b-tcp-ok"))
+
+		if err := targetMgr.Reconcile(context.Background(), []protocol.DesiredTunnel{
+			{
+				ID:                "tun-compat-b",
+				Role:              "client",
+				Transport:         TransportQUICMux,
+				Endpoint:          endpoint,
+				TargetAddr:        udpEchoAddr,
+				Secret:            secret,
+				Protocols:         []string{"udp"},
+				CongestionControl: "bbr",
+				UpMbps:            50,
+			},
+		}); err != nil {
+			t.Fatalf("target Reconcile(udp): %v", err)
+		}
+		waitTunnelCond(t, 5*time.Second, func() bool {
+			tTel := targetMgr.Telemetry()
+			return len(tTel) == 1 && tTel[0].Status == "connected" && tTel[0].LastError == ""
+		}, "compat B udp connected")
+		assertUDPEcho(t, localAddr, bytes.Repeat([]byte("D"), 4096))
+	})
 }

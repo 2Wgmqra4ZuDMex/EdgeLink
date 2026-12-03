@@ -613,23 +613,27 @@ func (b *opsBroker) pumpAgentToPeer(h *Hub, sess *opsSession, agentWS *websocket
 			sess.adminWriteMu.Lock()
 			_ = adminWS.SetWriteDeadline(time.Now().Add(h.writeTimeout))
 			wErr := adminWS.WriteMessage(msgType, data)
+			if wErr == nil {
+				sess.bytesRX.Add(int64(len(data)))
+			}
 			sess.adminWriteMu.Unlock()
 			if wErr != nil {
 				b.finalizeSession(h, sess, "closed", "admin_write_error", true)
 				return
 			}
-			sess.bytesRX.Add(int64(len(data)))
 		} else if localTCP != nil {
 			sess.tcpWriteMu.Lock()
 			_ = localTCP.SetWriteDeadline(time.Now().Add(h.writeTimeout))
 			wErr := writeAllTCP(localTCP, data)
 			_ = localTCP.SetWriteDeadline(time.Time{})
+			if wErr == nil {
+				sess.bytesRX.Add(int64(len(data)))
+			}
 			sess.tcpWriteMu.Unlock()
 			if wErr != nil {
 				b.finalizeSession(h, sess, "closed", "tcp_write_error", true)
 				return
 			}
-			sess.bytesRX.Add(int64(len(data)))
 		}
 	}
 }
@@ -656,12 +660,14 @@ func (b *opsBroker) pumpAdminWSToAgent(h *Hub, sess *opsSession, adminWS *websoc
 		sess.agentWriteMu.Lock()
 		_ = agentWS.SetWriteDeadline(time.Now().Add(h.writeTimeout))
 		wErr := agentWS.WriteMessage(msgType, data)
+		if wErr == nil {
+			sess.bytesTX.Add(int64(len(data)))
+		}
 		sess.agentWriteMu.Unlock()
 		if wErr != nil {
 			b.finalizeSession(h, sess, "closed", "agent_write_error", true)
 			return
 		}
-		sess.bytesTX.Add(int64(len(data)))
 	}
 }
 
@@ -679,11 +685,13 @@ func (b *opsBroker) pumpTCPToAgentWS(h *Hub, sess *opsSession, conn net.Conn) {
 			sess.agentWriteMu.Lock()
 			_ = agentWS.SetWriteDeadline(time.Now().Add(h.writeTimeout))
 			wErr := agentWS.WriteMessage(websocket.BinaryMessage, buf[:n])
+			if wErr == nil {
+				sess.bytesTX.Add(int64(n))
+			}
 			sess.agentWriteMu.Unlock()
 			if wErr != nil {
 				return
 			}
-			sess.bytesTX.Add(int64(n))
 		}
 		if err != nil {
 			return
@@ -754,6 +762,16 @@ func (b *opsBroker) finalizeSession(h *Hub, sess *opsSession, status, reason str
 			}
 		}
 
+		// A peer can read a frame before the writer returns and counts its bytes.
+		// Close the connections first to unblock pending I/O, then wait for accounting.
+		sess.agentWriteMu.Lock()
+		sess.adminWriteMu.Lock()
+		sess.tcpWriteMu.Lock()
+		bytesTX, bytesRX := sess.bytesTX.Load(), sess.bytesRX.Load()
+		sess.tcpWriteMu.Unlock()
+		sess.adminWriteMu.Unlock()
+		sess.agentWriteMu.Unlock()
+
 		auditCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = h.store.CloseOpsAuditLog(
@@ -761,8 +779,8 @@ func (b *opsBroker) finalizeSession(h *Hub, sess *opsSession, status, reason str
 			sess.sessionID,
 			status,
 			reason,
-			sess.bytesTX.Load(),
-			sess.bytesRX.Load(),
+			bytesTX,
+			bytesRX,
 			time.Now().UTC(),
 		)
 	})

@@ -1253,6 +1253,17 @@ export function formatTunnelProtocolsLabel(
   }
 }
 
+export function getTunnelBandwidthDescription(mode: TunnelCongestionControl): string {
+  switch (mode) {
+    case "reno":
+      return "Reno 兼容模式下，上传和下载的带宽设置均不生效。切回 BBR 或 Brutal 后可继续使用原来填写的数值。";
+    case "brutal":
+      return "至少填写一个方向的带宽（1–10000 Mbps）。另一个方向留空或填 0 时使用 BBR 自动控速。";
+    default:
+      return "每个方向留空或填 0 时使用 BBR 自动控速，填写正整数则在该方向使用 Brutal 固定速率。";
+  }
+}
+
 export function formatTunnelCongestionLabel(
   cc?: TunnelCongestionControl | string,
   upMbps?: number,

@@ -4,6 +4,7 @@ references/
 # Local tools & caches
 .codegraph/
 .agents/
+docs/superpowers/
 .env
 .env.*
 !.env.example

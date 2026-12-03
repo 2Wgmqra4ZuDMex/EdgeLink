@@ -37,6 +37,7 @@ jobs:
   backend:
     needs: frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,11 +53,24 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run go vet and unit/race tests
+      - name: Run go vet
+        run: CGO_ENABLED=0 go vet ./...
+
+      - name: Run unit tests (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Run race detector tests
         run: |
-          CGO_ENABLED=0 go vet ./...
-          CGO_ENABLED=0 go test -count=1 ./...
-          CGO_ENABLED=1 go test -race -count=1 ./...
+          set -o pipefail
+          CGO_ENABLED=1 go test -race -count=1 ./... 2>&1 | tee /tmp/go-test-race.log
+
+      - name: Upload race test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-race-log
+          path: /tmp/go-test-race.log
+          if-no-files-found: ignore
 
   e2e-opaque:
     needs: frontend

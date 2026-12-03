@@ -47,6 +47,7 @@ import {
   extractTunnelPublicUDPPort,
   findTunnelPortHoppingConflict,
   generateTunnelWsPath,
+  getTunnelBandwidthDescription,
   isLoopbackTunnelBindAddr,
   listEntryNginxHttpsDomains,
   normalizeReverseTunnelSubmitBindAddr,
@@ -1375,13 +1376,14 @@ export function NatTunnelOrchestrationForm({
             </Field>
 
             <div className="flex flex-col gap-2">
-              <div className="grid gap-3 sm:grid-cols-2">
+              <FieldGroup className="grid gap-3 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="tunnel-up-mbps">
-                    无公网机上行 Mbps（客户端下载，留空走 BBR）
+                    无公网机上行 Mbps（客户端下载）
                   </FieldLabel>
                   <Input
                     id="tunnel-up-mbps"
+                    aria-describedby="tunnel-bandwidth-description"
                     type="number"
                     min={0}
                     max={10000}
@@ -1394,10 +1396,11 @@ export function NatTunnelOrchestrationForm({
 
                 <Field>
                   <FieldLabel htmlFor="tunnel-down-mbps">
-                    入口机下行 Mbps（客户端上传，留空走 BBR）
+                    入口机下行 Mbps（客户端上传）
                   </FieldLabel>
                   <Input
                     id="tunnel-down-mbps"
+                    aria-describedby="tunnel-bandwidth-description"
                     type="number"
                     min={0}
                     max={10000}
@@ -1407,10 +1410,10 @@ export function NatTunnelOrchestrationForm({
                     placeholder="0 或留空"
                   />
                 </Field>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                BBR 模式下留空或填 0 将自动探测可用带宽，填正整数则按方向叠加 Brutal 速率上限；Brutal 模式至少需填写一个方向（1–10000 Mbps）。
-              </p>
+              </FieldGroup>
+              <FieldDescription id="tunnel-bandwidth-description" aria-live="polite">
+                {getTunnelBandwidthDescription(congestionControl)}
+              </FieldDescription>
             </div>
 
             <Field>

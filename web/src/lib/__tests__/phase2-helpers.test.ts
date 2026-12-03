@@ -12,6 +12,7 @@ import {
   findTunnelPortHoppingConflict,
   formatTLSModeLabel,
   formatTunnelCongestionLabel,
+  getTunnelBandwidthDescription,
   listEntryNginxHttpsDomains,
   listMachineHysteria2UDPRanges,
   listNATBoundOutbounds,
@@ -1921,4 +1922,10 @@ test("formatTunnelCongestionLabel formats BBR, Brutal, Reno, and fallback labels
   assert.equal(formatTunnelCongestionLabel("reno"), "Reno 兼容");
   assert.equal(formatTunnelCongestionLabel("custom-cc"), "custom-cc");
   assert.equal(formatTunnelCongestionLabel("   "), "BBR 自动控速");
+});
+
+test("QUIC bandwidth guidance explains both inactive directions in Reno mode", () => {
+  assert.match(getTunnelBandwidthDescription("reno"), /上传和下载的带宽设置均不生效/);
+  assert.match(getTunnelBandwidthDescription("bbr"), /留空或填 0/);
+  assert.match(getTunnelBandwidthDescription("brutal"), /至少填写一个方向/);
 });

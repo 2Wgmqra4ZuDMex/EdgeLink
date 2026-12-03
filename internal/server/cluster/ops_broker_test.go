@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,7 +25,7 @@ type opsTestHarness struct {
 	dialer *websocket.Dialer
 }
 
-func startInMemoryOpsServer(t *testing.T, hub *Hub) *opsTestHarness {
+func startInMemoryOpsServer(t *testing.T, hub *Hub, wrapConn ...func(net.Conn) net.Conn) *opsTestHarness {
 	t.Helper()
 	ln := newPipeListener()
 	mux := http.NewServeMux()
@@ -56,6 +58,9 @@ func startInMemoryOpsServer(t *testing.T, hub *Hub) *opsTestHarness {
 	dialer := &websocket.Dialer{
 		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			clientConn, serverConn := net.Pipe()
+			for _, wrap := range wrapConn {
+				serverConn = wrap(serverConn)
+			}
 			select {
 			case ln.ch <- serverConn:
 				return clientConn, nil
@@ -71,6 +76,125 @@ func startInMemoryOpsServer(t *testing.T, hub *Hub) *opsTestHarness {
 		},
 	}
 	return &opsTestHarness{dialer: dialer}
+}
+
+type opsOutputWriteBarrier struct {
+	net.Conn
+	output    []byte
+	delivered chan<- struct{}
+	resume    <-chan struct{}
+}
+
+func (c opsOutputWriteBarrier) Write(data []byte) (int, error) {
+	n, err := c.Conn.Write(data)
+	if err == nil && bytes.Contains(data[:n], c.output) {
+		close(c.delivered)
+		<-c.resume
+	}
+	return n, err
+}
+
+type opsAuditCloseRecorder struct {
+	domain.Store
+	finalized chan error
+}
+
+func (s opsAuditCloseRecorder) CloseOpsAuditLog(ctx context.Context, sessionID, status, reason string, bytesTX, bytesRX int64, closedAt time.Time) error {
+	err := s.Store.CloseOpsAuditLog(ctx, sessionID, status, reason, bytesTX, bytesRX, closedAt)
+	s.finalized <- err
+	return err
+}
+
+func TestOpsBroker_FinalAuditIncludesWebPTYOutputDeliveredDuringClose(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	machineToken := "ops-test-machine"
+	m := &domain.Machine{Name: "ops-audit-edge", OpsSSHEnabled: true, TokenHash: crypto.HashToken(machineToken)}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	finalized := make(chan error, 1)
+	hub := NewHub(opsAuditCloseRecorder{Store: st, finalized: finalized}, compiler.NewCompiler())
+	defer hub.Close()
+
+	output := []byte("last output before closing the terminal")
+	delivered := make(chan struct{})
+	resume := make(chan struct{})
+	resumeWrite := sync.OnceFunc(func() { close(resume) })
+	defer resumeWrite()
+	srv := startInMemoryOpsServer(t, hub, func(conn net.Conn) net.Conn {
+		return opsOutputWriteBarrier{Conn: conn, output: output, delivered: delivered, resume: resume}
+	})
+	ctrl := connectMockAgent(t, srv, m.ID, machineToken)
+	pty, err := hub.OpenOpsSession(ctx, OpsOpenRequest{MachineID: m.ID, Mode: domain.OpsSessionModeWebPTY, TTLSec: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, err := protocol.DecodePayload[protocol.OpsSessionOpenPayload](waitForControlEnvelope(t, ctrl, protocol.TypeOpsSessionOpen, 2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, _, err := srv.dialer.Dial("ws://in-memory/agent/ops/"+pty.SessionID, http.Header{
+		"X-Machine-Token":     []string{machineToken},
+		"X-Ops-Session-Token": []string{open.SessionToken},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	admin, _, err := srv.dialer.Dial("ws://in-memory/admin/ops/"+pty.SessionID+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	if err := agent.WriteMessage(websocket.BinaryMessage, output); err != nil {
+		t.Fatal(err)
+	}
+	_ = admin.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, got, err := admin.ReadMessage(); err != nil || !bytes.Equal(got, output) {
+		t.Fatalf("terminal output = %q, %v", got, err)
+	}
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not reach the write barrier")
+	}
+
+	if err := admin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = agent.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := agent.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+		t.Fatalf("agent did not receive the browser-triggered close frame: %v", err)
+	}
+	select {
+	case err := <-finalized:
+		if err != nil {
+			t.Fatal(err)
+		}
+		log, err := st.GetOpsAuditLogBySessionID(ctx, pty.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Fatalf("audit finalized before delivered output could be counted: bytes_rx=%d, want %d", log.BytesRX, len(output))
+	case <-time.After(time.Second):
+	}
+	resumeWrite()
+	select {
+	case err := <-finalized:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("audit did not finalize after the pending write finished")
+	}
+	log, err := st.GetOpsAuditLogBySessionID(ctx, pty.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log.Status != "closed" || log.CloseReason != "admin_disconnected" || log.BytesRX != int64(len(output)) {
+		t.Fatalf("audit status=%s reason=%s bytes_rx=%d, want closed by admin disconnect and %d bytes", log.Status, log.CloseReason, log.BytesRX, len(output))
+	}
 }
 
 func connectMockAgent(t *testing.T, h *opsTestHarness, machineID, machineToken string) *websocket.Conn {

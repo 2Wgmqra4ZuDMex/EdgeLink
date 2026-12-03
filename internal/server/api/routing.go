@@ -906,23 +906,30 @@ func isTrueDirectOutbound(out domain.Outbound) bool {
 // Reverse Tunnels CRUD (/api/reverse-tunnels)
 // ============================================================================
 
+const maxReverseTunnelBandwidthMbps = 10000
+
 type reverseTunnelCreateRequest struct {
-	Name                    string                    `json:"name"`
-	EntryMachineID          string                    `json:"entry_machine_id"`
-	TargetMachineID         string                    `json:"target_machine_id"`
-	Transport               domain.TunnelTransport    `json:"transport"`
-	EntryListenEndpoint     string                    `json:"entry_listen_endpoint"`
-	EntryBindAddr           string                    `json:"entry_bind_addr"`
-	EntryLocalPort          int                       `json:"entry_local_port"`
-	TargetInboundID         string                    `json:"target_inbound_id"`
-	CertificateID           *string                   `json:"certificate_id"`
-	Protocols               domain.TunnelProtocolMode `json:"protocols"`
-	TLSFingerprint          string                    `json:"tls_fingerprint"`
-	Enabled                 *bool                     `json:"enabled"`
-	AutoCreateTargetInbound bool                      `json:"auto_create_target_inbound"`
-	InnerProtocol           domain.InboundProtocol    `json:"inner_protocol"`
-	AutoCreateEntryOutbound bool                      `json:"auto_create_entry_outbound"`
-	EntryOutboundTag        string                    `json:"entry_outbound_tag"`
+	Name                    string                         `json:"name"`
+	EntryMachineID          string                         `json:"entry_machine_id"`
+	TargetMachineID         string                         `json:"target_machine_id"`
+	Transport               domain.TunnelTransport         `json:"transport"`
+	EntryListenEndpoint     string                         `json:"entry_listen_endpoint"`
+	EntryBindAddr           string                         `json:"entry_bind_addr"`
+	EntryLocalPort          int                            `json:"entry_local_port"`
+	TargetInboundID         string                         `json:"target_inbound_id"`
+	CertificateID           *string                        `json:"certificate_id"`
+	Protocols               domain.TunnelProtocolMode      `json:"protocols"`
+	TLSFingerprint          string                         `json:"tls_fingerprint"`
+	CongestionControl       domain.TunnelCongestionControl `json:"congestion_control"`
+	UpMbps                  int                            `json:"up_mbps"`
+	DownMbps                int                            `json:"down_mbps"`
+	ObfsType                domain.TunnelObfsType          `json:"obfs_type"`
+	ObfsPassword            string                         `json:"obfs_password"`
+	Enabled                 *bool                          `json:"enabled"`
+	AutoCreateTargetInbound bool                           `json:"auto_create_target_inbound"`
+	InnerProtocol           domain.InboundProtocol         `json:"inner_protocol"`
+	AutoCreateEntryOutbound bool                           `json:"auto_create_entry_outbound"`
+	EntryOutboundTag        string                         `json:"entry_outbound_tag"`
 }
 
 type reverseTunnelCreateResponse struct {
@@ -932,18 +939,24 @@ type reverseTunnelCreateResponse struct {
 }
 
 type reverseTunnelUpdateRequest struct {
-	Name                *string                    `json:"name"`
-	EntryMachineID      *string                    `json:"entry_machine_id"`
-	TargetMachineID     *string                    `json:"target_machine_id"`
-	Transport           *domain.TunnelTransport    `json:"transport"`
-	EntryListenEndpoint *string                    `json:"entry_listen_endpoint"`
-	EntryBindAddr       *string                    `json:"entry_bind_addr"`
-	EntryLocalPort      *int                       `json:"entry_local_port"`
-	TargetInboundID     *string                    `json:"target_inbound_id"`
-	CertificateID       nullableString             `json:"certificate_id"`
-	Protocols           *domain.TunnelProtocolMode `json:"protocols"`
-	TLSFingerprint      *string                    `json:"tls_fingerprint"`
-	Enabled             *bool                      `json:"enabled"`
+	Name                *string                         `json:"name"`
+	EntryMachineID      *string                         `json:"entry_machine_id"`
+	TargetMachineID     *string                         `json:"target_machine_id"`
+	Transport           *domain.TunnelTransport         `json:"transport"`
+	EntryListenEndpoint *string                         `json:"entry_listen_endpoint"`
+	EntryBindAddr       *string                         `json:"entry_bind_addr"`
+	EntryLocalPort      *int                            `json:"entry_local_port"`
+	TargetInboundID     *string                         `json:"target_inbound_id"`
+	CertificateID       nullableString                  `json:"certificate_id"`
+	Protocols           *domain.TunnelProtocolMode      `json:"protocols"`
+	TLSFingerprint      *string                         `json:"tls_fingerprint"`
+	CongestionControl   *domain.TunnelCongestionControl `json:"congestion_control"`
+	UpMbps              *int                            `json:"up_mbps"`
+	DownMbps            *int                            `json:"down_mbps"`
+	ObfsType            *domain.TunnelObfsType          `json:"obfs_type"`
+	ObfsPassword        *string                         `json:"obfs_password"`
+	ClearObfsPassword   bool                            `json:"clear_obfs_password"`
+	Enabled             *bool                           `json:"enabled"`
 }
 
 func (s *Server) routeReverseTunnels(w http.ResponseWriter, r *http.Request, rest []string) {
@@ -993,6 +1006,9 @@ func (s *Server) handleListReverseTunnels(w http.ResponseWriter, r *http.Request
 	if items == nil {
 		items = []domain.ReverseTunnel{}
 	}
+	for i := range items {
+		s.enrichReverseTunnelView(&items[i])
+	}
 	writeJSON(w, http.StatusOK, items)
 }
 
@@ -1002,6 +1018,7 @@ func (s *Server) handleGetReverseTunnel(w http.ResponseWriter, r *http.Request, 
 		writeDomainError(w, err)
 		return
 	}
+	s.enrichReverseTunnelView(tun)
 	writeJSON(w, http.StatusOK, tun)
 }
 
@@ -1054,19 +1071,25 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 	if protocols == "" {
 		protocols = domain.TunnelProtocolAuto
 	}
+	transport := domain.TunnelTransport(strings.TrimSpace(string(req.Transport)))
+	cc, upMbps, downMbps, obfsType, obfsPassword, err := resolveCreateReverseTunnelQUICSettings(req, transport)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
 
 	autoCreateMode := req.AutoCreateTargetInbound || req.AutoCreateEntryOutbound
-	if autoCreateMode {
-		unlock := s.lockChainKeys("machine:"+entryID, "machine:"+targetID)
-		defer unlock()
-	}
+	// Always serialize tunnel creation across entry/target machines (including manual
+	// target_inbound_id mode) so concurrent WAL readDB checks cannot race on port/obfs parity.
+	unlock := s.lockChainKeys("machine:"+entryID, "machine:"+targetID)
+	defer unlock()
 
 	tun := &domain.ReverseTunnel{
 		ID:                  uuid.NewString(),
 		Name:                strings.TrimSpace(req.Name),
 		EntryMachineID:      entryID,
 		TargetMachineID:     targetID,
-		Transport:           domain.TunnelTransport(strings.TrimSpace(string(req.Transport))),
+		Transport:           transport,
 		EntryListenEndpoint: strings.TrimSpace(req.EntryListenEndpoint),
 		EntryBindAddr:       strings.TrimSpace(req.EntryBindAddr),
 		EntryLocalPort:      req.EntryLocalPort,
@@ -1074,6 +1097,10 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		CertificateID:       certID,
 		Protocols:           protocols,
 		TLSFingerprint:      strings.ToLower(strings.TrimSpace(req.TLSFingerprint)),
+		CongestionControl:   cc,
+		UpMbps:              upMbps,
+		DownMbps:            downMbps,
+		ObfsType:            obfsType,
 		Status:              "pending",
 		Enabled:             enabled,
 	}
@@ -1088,7 +1115,6 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		plannedTargetInb       *domain.Inbound
 		entryOutbound          *domain.Outbound
 		relayCred              string
-		err                    error
 	)
 
 	if autoCreateMode {
@@ -1217,7 +1243,7 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	targetInb, err := s.validateReverseTunnelCandidate(ctx, tun, "", plannedTargetInb)
+	targetInb, err := s.validateReverseTunnelCandidateWithObfs(ctx, tun, "", plannedTargetInb, obfsPassword)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1267,7 +1293,7 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	secretEnc, err := s.generateEncryptedTunnelSecretBundle(ctx, tun.ID)
+	secretEnc, err := s.generateEncryptedTunnelSecretBundleWithObfs(ctx, tun.ID, obfsPassword)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1402,6 +1428,7 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.bumpAndNotifyMachines(ctx, tun.EntryMachineID, tun.TargetMachineID)
+	s.enrichReverseTunnelView(tun)
 	if !autoCreateMode {
 		writeJSON(w, http.StatusCreated, tun)
 		return
@@ -1416,18 +1443,72 @@ func (s *Server) handleCreateReverseTunnel(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleUpdateReverseTunnel(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	cur, err := s.store.GetReverseTunnel(ctx, id)
+	peek, err := s.store.GetReverseTunnel(ctx, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	oldEntryID := cur.EntryMachineID
-	oldTargetID := cur.TargetMachineID
 
 	var req reverseTunnelUpdateRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
 		return
+	}
+
+	collectMachineKeys := func(curEntryID, curTargetID string) []string {
+		keys := make([]string, 0, 4)
+		for _, mid := range []string{curEntryID, curTargetID} {
+			if trimmed := strings.TrimSpace(mid); trimmed != "" {
+				keys = append(keys, "machine:"+trimmed)
+			}
+		}
+		if req.EntryMachineID != nil {
+			if trimmed := strings.TrimSpace(*req.EntryMachineID); trimmed != "" {
+				keys = append(keys, "machine:"+trimmed)
+			}
+		}
+		if req.TargetMachineID != nil {
+			if trimmed := strings.TrimSpace(*req.TargetMachineID); trimmed != "" {
+				keys = append(keys, "machine:"+trimmed)
+			}
+		}
+		return keys
+	}
+
+	lockEntryID := peek.EntryMachineID
+	lockTargetID := peek.TargetMachineID
+	var (
+		cur    *domain.ReverseTunnel
+		unlock func()
+	)
+	for {
+		unlock = s.lockChainKeys(collectMachineKeys(lockEntryID, lockTargetID)...)
+		cur, err = s.store.GetReverseTunnel(ctx, id)
+		if err != nil {
+			unlock()
+			writeDomainError(w, err)
+			return
+		}
+		if cur.EntryMachineID == lockEntryID && cur.TargetMachineID == lockTargetID {
+			break
+		}
+		unlock()
+		lockEntryID = cur.EntryMachineID
+		lockTargetID = cur.TargetMachineID
+	}
+	defer unlock()
+
+	oldEntryID := cur.EntryMachineID
+	oldTargetID := cur.TargetMachineID
+
+	var existingObfsPassword string
+	if strings.TrimSpace(cur.SecretEnc) != "" {
+		bundle, dErr := compiler.DecryptTunnelSecrets(s.cfg.MasterKey, cur.SecretEnc)
+		if dErr != nil {
+			writeDomainError(w, fmt.Errorf("decrypt reverse tunnel secrets: %v", dErr))
+			return
+		}
+		existingObfsPassword = bundle.ObfsPassword
 	}
 
 	if req.Name != nil {
@@ -1471,14 +1552,27 @@ func (s *Server) handleUpdateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		cur.Enabled = *req.Enabled
 	}
 
-	targetInb, err := s.validateReverseTunnelCandidate(ctx, cur, cur.ID, nil)
+	nextObfsPassword, err := resolveUpdateReverseTunnelQUICSettings(cur, req, existingObfsPassword)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	targetInb, err := s.validateReverseTunnelCandidateWithObfs(ctx, cur, cur.ID, nil, nextObfsPassword)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 
 	if strings.TrimSpace(cur.SecretEnc) == "" {
-		secretEnc, err := s.generateEncryptedTunnelSecretBundle(ctx, cur.ID)
+		secretEnc, err := s.generateEncryptedTunnelSecretBundleWithObfs(ctx, cur.ID, nextObfsPassword)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		cur.SecretEnc = secretEnc
+	} else if nextObfsPassword != existingObfsPassword {
+		secretEnc, err := s.updateEncryptedTunnelSecretObfs(cur.SecretEnc, nextObfsPassword)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -1496,16 +1590,52 @@ func (s *Server) handleUpdateReverseTunnel(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.bumpAndNotifyMachines(ctx, oldEntryID, oldTargetID, cur.EntryMachineID, cur.TargetMachineID)
+	s.enrichReverseTunnelView(cur)
 	writeJSON(w, http.StatusOK, cur)
 }
 
 func (s *Server) handleDeleteReverseTunnel(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	cur, err := s.store.GetReverseTunnel(ctx, id)
+	peek, err := s.store.GetReverseTunnel(ctx, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+
+	collectMachineKeys := func(entryID, targetID string) []string {
+		keys := make([]string, 0, 2)
+		if trimmed := strings.TrimSpace(entryID); trimmed != "" {
+			keys = append(keys, "machine:"+trimmed)
+		}
+		if trimmed := strings.TrimSpace(targetID); trimmed != "" {
+			keys = append(keys, "machine:"+trimmed)
+		}
+		return keys
+	}
+
+	lockEntryID := peek.EntryMachineID
+	lockTargetID := peek.TargetMachineID
+	var (
+		cur    *domain.ReverseTunnel
+		unlock func()
+	)
+	for {
+		unlock = s.lockChainKeys(collectMachineKeys(lockEntryID, lockTargetID)...)
+		cur, err = s.store.GetReverseTunnel(ctx, id)
+		if err != nil {
+			unlock()
+			writeDomainError(w, err)
+			return
+		}
+		if cur.EntryMachineID == lockEntryID && cur.TargetMachineID == lockTargetID {
+			break
+		}
+		unlock()
+		lockEntryID = cur.EntryMachineID
+		lockTargetID = cur.TargetMachineID
+	}
+	defer unlock()
+
 	if err := s.store.DeleteReverseTunnel(ctx, id); err != nil {
 		writeDomainError(w, err)
 		return
@@ -1515,6 +1645,10 @@ func (s *Server) handleDeleteReverseTunnel(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain.ReverseTunnel, excludeID string, plannedTargetInb *domain.Inbound) (*domain.Inbound, error) {
+	return s.validateReverseTunnelCandidateWithObfs(ctx, tun, excludeID, plannedTargetInb, "")
+}
+
+func (s *Server) validateReverseTunnelCandidateWithObfs(ctx context.Context, tun *domain.ReverseTunnel, excludeID string, plannedTargetInb *domain.Inbound, candidateObfsPassword string) (*domain.Inbound, error) {
 	if tun.Name == "" {
 		return nil, fmt.Errorf("%w: name is required", domain.ErrInvalidInput)
 	}
@@ -1583,6 +1717,14 @@ func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain
 	if targetInb.ListenPort < 1 || targetInb.ListenPort > 65535 {
 		return nil, fmt.Errorf("%w: target inbound %q has invalid listen_port %d", domain.ErrInvalidInput, targetInb.ID, targetInb.ListenPort)
 	}
+	if !inboundCoversLoopback(targetInb.Listen) {
+		return nil, fmt.Errorf("%w: target inbound %q listen address %q must cover loopback (127.0.0.1 or 0.0.0.0)",
+			domain.ErrConflict, targetInb.Tag, targetInb.Listen)
+	}
+	if tun.Enabled && !targetInb.Enabled {
+		return nil, fmt.Errorf("%w: target inbound %q must be enabled when reverse tunnel is enabled",
+			domain.ErrInvalidInput, targetInb.Tag)
+	}
 
 	entryTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, tun.EntryMachineID)
 	if err != nil {
@@ -1592,7 +1734,7 @@ func (s *Server) validateReverseTunnelCandidate(ctx context.Context, tun *domain
 	if err != nil {
 		return nil, err
 	}
-	if err := checkTunnelPortConflicts(entryInbounds, entryTunnels, tun, excludeID); err != nil {
+	if err := checkTunnelPortConflictsWithObfs(entryInbounds, entryTunnels, tun, excludeID, s.cfg.MasterKey, candidateObfsPassword); err != nil {
 		return nil, err
 	}
 
@@ -1813,7 +1955,163 @@ func hasUnsafeTunnelStr(s string) bool {
 	return false
 }
 
+func (s *Server) enrichReverseTunnelView(tun *domain.ReverseTunnel) {
+	if tun == nil {
+		return
+	}
+	if tun.CongestionControl == "" {
+		tun.CongestionControl = domain.TunnelCCBBR
+	}
+	if strings.TrimSpace(tun.SecretEnc) == "" {
+		tun.HasObfsPassword = false
+		return
+	}
+	bundle, err := compiler.DecryptTunnelSecrets(s.cfg.MasterKey, tun.SecretEnc)
+	if err != nil {
+		tun.HasObfsPassword = false
+		return
+	}
+	tun.HasObfsPassword = strings.TrimSpace(bundle.ObfsPassword) != ""
+}
+
+func resolveCreateReverseTunnelQUICSettings(req reverseTunnelCreateRequest, transport domain.TunnelTransport) (domain.TunnelCongestionControl, int, int, domain.TunnelObfsType, string, error) {
+	if req.ObfsPassword != "" && strings.TrimSpace(req.ObfsPassword) == "" {
+		return "", 0, 0, "", "", fmt.Errorf("%w: obfs_password must not be whitespace-only", domain.ErrInvalidInput)
+	}
+	cc := domain.TunnelCongestionControl(strings.ToLower(strings.TrimSpace(string(req.CongestionControl))))
+	if cc == "" {
+		cc = domain.TunnelCCBBR
+	}
+	if !cc.Valid() {
+		return "", 0, 0, "", "", fmt.Errorf("%w: invalid congestion_control %q (expected bbr, brutal, or reno)", domain.ErrInvalidInput, req.CongestionControl)
+	}
+	if req.UpMbps < 0 || req.UpMbps > maxReverseTunnelBandwidthMbps || req.DownMbps < 0 || req.DownMbps > maxReverseTunnelBandwidthMbps {
+		return "", 0, 0, "", "", fmt.Errorf("%w: up_mbps and down_mbps must be between 0 and %d", domain.ErrInvalidInput, maxReverseTunnelBandwidthMbps)
+	}
+	obfsType := domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(req.ObfsType))))
+	if !obfsType.Valid() {
+		return "", 0, 0, "", "", fmt.Errorf("%w: invalid obfs_type %q (expected empty or salamander)", domain.ErrInvalidInput, req.ObfsType)
+	}
+
+	if transport != domain.TunnelTransportQUICMux {
+		if cc != domain.TunnelCCBBR || req.UpMbps != 0 || req.DownMbps != 0 || obfsType != domain.TunnelObfsNone || req.ObfsPassword != "" {
+			return "", 0, 0, "", "", fmt.Errorf("%w: congestion_control, up_mbps, down_mbps, and salamander obfuscation are only supported for quic_mux tunnels", domain.ErrInvalidInput)
+		}
+		return domain.TunnelCCBBR, 0, 0, domain.TunnelObfsNone, "", nil
+	}
+
+	if cc == domain.TunnelCCBrutal && req.UpMbps == 0 && req.DownMbps == 0 {
+		return "", 0, 0, "", "", fmt.Errorf("%w: brutal congestion_control requires up_mbps > 0 or down_mbps > 0", domain.ErrInvalidInput)
+	}
+	if req.ObfsPassword != "" && obfsType == domain.TunnelObfsNone {
+		obfsType = domain.TunnelObfsSalamander
+	}
+	if obfsType == domain.TunnelObfsSalamander && strings.TrimSpace(req.ObfsPassword) == "" {
+		return "", 0, 0, "", "", fmt.Errorf("%w: salamander obfuscation requires obfs_password", domain.ErrInvalidInput)
+	}
+	return cc, req.UpMbps, req.DownMbps, obfsType, req.ObfsPassword, nil
+}
+
+func resolveUpdateReverseTunnelQUICSettings(cur *domain.ReverseTunnel, req reverseTunnelUpdateRequest, existingObfsPassword string) (string, error) {
+	var reqCC domain.TunnelCongestionControl
+	if req.CongestionControl != nil {
+		reqCC = domain.TunnelCongestionControl(strings.ToLower(strings.TrimSpace(string(*req.CongestionControl))))
+		if reqCC == "" {
+			reqCC = domain.TunnelCCBBR
+		}
+		if !reqCC.Valid() {
+			return "", fmt.Errorf("%w: invalid congestion_control %q (expected bbr, brutal, or reno)", domain.ErrInvalidInput, *req.CongestionControl)
+		}
+	}
+	if req.UpMbps != nil && (*req.UpMbps < 0 || *req.UpMbps > maxReverseTunnelBandwidthMbps) {
+		return "", fmt.Errorf("%w: up_mbps must be between 0 and %d", domain.ErrInvalidInput, maxReverseTunnelBandwidthMbps)
+	}
+	if req.DownMbps != nil && (*req.DownMbps < 0 || *req.DownMbps > maxReverseTunnelBandwidthMbps) {
+		return "", fmt.Errorf("%w: down_mbps must be between 0 and %d", domain.ErrInvalidInput, maxReverseTunnelBandwidthMbps)
+	}
+	var reqObfsType domain.TunnelObfsType
+	if req.ObfsType != nil {
+		reqObfsType = domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(*req.ObfsType))))
+		if !reqObfsType.Valid() {
+			return "", fmt.Errorf("%w: invalid obfs_type %q (expected empty or salamander)", domain.ErrInvalidInput, *req.ObfsType)
+		}
+	}
+	if req.ObfsPassword != nil && *req.ObfsPassword != "" && strings.TrimSpace(*req.ObfsPassword) == "" {
+		return "", fmt.Errorf("%w: obfs_password must not be whitespace-only", domain.ErrInvalidInput)
+	}
+	if req.ClearObfsPassword && ((req.ObfsType != nil && reqObfsType == domain.TunnelObfsSalamander) || (req.ObfsPassword != nil && *req.ObfsPassword != "")) {
+		return "", fmt.Errorf("%w: cannot set salamander obfuscation or obfs_password while clear_obfs_password is true", domain.ErrInvalidInput)
+	}
+
+	if cur.Transport != domain.TunnelTransportQUICMux {
+		if (req.CongestionControl != nil && reqCC != domain.TunnelCCBBR) ||
+			(req.UpMbps != nil && *req.UpMbps != 0) ||
+			(req.DownMbps != nil && *req.DownMbps != 0) ||
+			(req.ObfsType != nil && reqObfsType != domain.TunnelObfsNone) ||
+			(req.ObfsPassword != nil && *req.ObfsPassword != "") {
+			return "", fmt.Errorf("%w: congestion_control, up_mbps, down_mbps, and salamander obfuscation are only supported for quic_mux tunnels", domain.ErrInvalidInput)
+		}
+		cur.CongestionControl = domain.TunnelCCBBR
+		cur.UpMbps = 0
+		cur.DownMbps = 0
+		cur.ObfsType = domain.TunnelObfsNone
+		return "", nil
+	}
+
+	if req.CongestionControl != nil {
+		cur.CongestionControl = reqCC
+	} else {
+		cur.CongestionControl = domain.TunnelCongestionControl(strings.ToLower(strings.TrimSpace(string(cur.CongestionControl))))
+		if cur.CongestionControl == "" {
+			cur.CongestionControl = domain.TunnelCCBBR
+		}
+	}
+	if req.UpMbps != nil {
+		cur.UpMbps = *req.UpMbps
+	}
+	if req.DownMbps != nil {
+		cur.DownMbps = *req.DownMbps
+	}
+	if cur.UpMbps < 0 || cur.UpMbps > maxReverseTunnelBandwidthMbps || cur.DownMbps < 0 || cur.DownMbps > maxReverseTunnelBandwidthMbps {
+		return "", fmt.Errorf("%w: up_mbps and down_mbps must be between 0 and %d", domain.ErrInvalidInput, maxReverseTunnelBandwidthMbps)
+	}
+	if cur.CongestionControl == domain.TunnelCCBrutal && cur.UpMbps == 0 && cur.DownMbps == 0 {
+		return "", fmt.Errorf("%w: brutal congestion_control requires up_mbps > 0 or down_mbps > 0", domain.ErrInvalidInput)
+	}
+
+	if req.ClearObfsPassword {
+		cur.ObfsType = domain.TunnelObfsNone
+		return "", nil
+	}
+
+	hasNewPass := req.ObfsPassword != nil && *req.ObfsPassword != ""
+	if req.ObfsType != nil {
+		cur.ObfsType = reqObfsType
+	} else {
+		cur.ObfsType = domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(cur.ObfsType))))
+	}
+	if hasNewPass && cur.ObfsType == domain.TunnelObfsNone {
+		cur.ObfsType = domain.TunnelObfsSalamander
+	}
+	if cur.ObfsType == domain.TunnelObfsNone {
+		return "", nil
+	}
+
+	nextPass := existingObfsPassword
+	if hasNewPass {
+		nextPass = *req.ObfsPassword
+	}
+	if strings.TrimSpace(nextPass) == "" {
+		return "", fmt.Errorf("%w: salamander obfuscation requires obfs_password", domain.ErrInvalidInput)
+	}
+	return nextPass, nil
+}
+
 func (s *Server) generateEncryptedTunnelSecretBundle(ctx context.Context, tunnelID string) (string, error) {
+	return s.generateEncryptedTunnelSecretBundleWithObfs(ctx, tunnelID, "")
+}
+
+func (s *Server) generateEncryptedTunnelSecretBundleWithObfs(ctx context.Context, tunnelID, obfsPassword string) (string, error) {
 	existing, err := s.store.ListReverseTunnels(ctx)
 	if err != nil {
 		return "", err
@@ -1857,7 +2155,20 @@ func (s *Server) generateEncryptedTunnelSecretBundle(ctx context.Context, tunnel
 		EntryTunnelIP:    entryIP,
 		TargetTunnelIP:   targetIP,
 		SharedToken:      sharedToken,
+		ObfsPassword:     obfsPassword,
 	}
+	return compiler.EncryptTunnelSecrets(s.cfg.MasterKey, bundle)
+}
+
+func (s *Server) updateEncryptedTunnelSecretObfs(secretEnc, obfsPassword string) (string, error) {
+	bundle, err := compiler.DecryptTunnelSecrets(s.cfg.MasterKey, secretEnc)
+	if err != nil {
+		return "", fmt.Errorf("decrypt tunnel secrets for obfuscation update: %v", err)
+	}
+	if bundle.ObfsPassword == obfsPassword {
+		return secretEnc, nil
+	}
+	bundle.ObfsPassword = obfsPassword
 	return compiler.EncryptTunnelSecrets(s.cfg.MasterKey, bundle)
 }
 

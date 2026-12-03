@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/porthop"
+	"edgelink/internal/server/compiler"
 )
 
 func extractInboundHysteria2UDPRanges(in domain.Inbound) ([]porthop.Range, error) {
@@ -278,7 +280,18 @@ func formatPortRange(r porthop.Range) string {
 	return fmt.Sprintf("%d-%d", r.Start, r.End)
 }
 
+func tunnelObfsDisplayLabel(o domain.TunnelObfsType) string {
+	if o == "" {
+		return "none"
+	}
+	return string(o)
+}
+
 func checkTunnelPortConflicts(entryInbounds []domain.Inbound, entryTunnels []domain.ReverseTunnel, candidate *domain.ReverseTunnel, excludeTunnelID string) error {
+	return checkTunnelPortConflictsWithObfs(entryInbounds, entryTunnels, candidate, excludeTunnelID, nil, "")
+}
+
+func checkTunnelPortConflictsWithObfs(entryInbounds []domain.Inbound, entryTunnels []domain.ReverseTunnel, candidate *domain.ReverseTunnel, excludeTunnelID string, decryptKey []byte, candidateObfsPassword string) error {
 	if candidate == nil {
 		return nil
 	}
@@ -356,6 +369,43 @@ func checkTunnelPortConflicts(entryInbounds []domain.Inbound, entryTunnels []dom
 			} else if existing.Transport == domain.TunnelTransportWireGuard {
 				return fmt.Errorf("%w: quic_mux public UDP port %d collides with enabled wireguard tunnel %q on machine %s",
 					domain.ErrConflict, candPort, existing.Name, candidate.EntryMachineID)
+			} else if candidate.Transport == domain.TunnelTransportQUICMux && existing.Transport == domain.TunnelTransportQUICMux {
+				candObfs := domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(candidate.ObfsType))))
+				existObfs := domain.TunnelObfsType(strings.ToLower(strings.TrimSpace(string(existing.ObfsType))))
+				if candObfs != existObfs {
+					return fmt.Errorf("%w: quic_mux public UDP port %d obfs_type (%s) collides with enabled tunnel %q (%s) on machine %s",
+						domain.ErrConflict, candPort, tunnelObfsDisplayLabel(candObfs), existing.Name, tunnelObfsDisplayLabel(existObfs), candidate.EntryMachineID)
+				}
+				if candObfs == domain.TunnelObfsSalamander {
+					candPass := candidateObfsPassword
+					if candPass == "" && strings.TrimSpace(candidate.SecretEnc) != "" {
+						if len(decryptKey) != 32 {
+							return fmt.Errorf("verify candidate quic_mux UDP port %d salamander parity: missing 32-byte decrypt key", candPort)
+						}
+						candBundle, dErr := compiler.DecryptTunnelSecrets(decryptKey, candidate.SecretEnc)
+						if dErr != nil {
+							return fmt.Errorf("verify candidate quic_mux UDP port %d salamander parity: %v", candPort, dErr)
+						}
+						candPass = candBundle.ObfsPassword
+					}
+					if strings.TrimSpace(candPass) == "" {
+						return fmt.Errorf("%w: salamander obfuscation requires obfs_password", domain.ErrInvalidInput)
+					}
+					if len(decryptKey) != 32 || strings.TrimSpace(existing.SecretEnc) == "" {
+						return fmt.Errorf("verify shared quic_mux UDP port %d salamander parity with tunnel %q: missing encrypted secret or key", candPort, existing.Name)
+					}
+					existBundle, dErr := compiler.DecryptTunnelSecrets(decryptKey, existing.SecretEnc)
+					if dErr != nil {
+						return fmt.Errorf("verify shared quic_mux UDP port %d salamander parity with tunnel %q: %v", candPort, existing.Name, dErr)
+					}
+					if strings.TrimSpace(existBundle.ObfsPassword) == "" {
+						return fmt.Errorf("verify shared quic_mux UDP port %d salamander parity with tunnel %q: empty stored obfs_password", candPort, existing.Name)
+					}
+					if subtle.ConstantTimeCompare([]byte(candPass), []byte(existBundle.ObfsPassword)) != 1 {
+						return fmt.Errorf("%w: quic_mux public UDP port %d salamander obfs_password collides with enabled tunnel %q on machine %s",
+							domain.ErrConflict, candPort, existing.Name, candidate.EntryMachineID)
+					}
+				}
 			}
 		}
 

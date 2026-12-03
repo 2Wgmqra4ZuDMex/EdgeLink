@@ -281,6 +281,20 @@ func (s *Server) handleWizardProvision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	groupIDs := normalizeWizardStringSlice(req.GroupIDs)
+	lockKeys := make([]string, 0, 2+len(groupIDs))
+	if mid := strings.TrimSpace(req.MachineID); mid != "" {
+		lockKeys = append(lockKeys, "machine:"+mid)
+	}
+	if entryID := strings.TrimSpace(req.EntryMachineID); entryID != "" {
+		lockKeys = append(lockKeys, "machine:"+entryID)
+	}
+	for _, gid := range groupIDs {
+		lockKeys = append(lockKeys, "group:"+gid)
+	}
+	unlock := s.lockChainKeys(lockKeys...)
+	defer unlock()
+
 	plan, err := s.buildWizardPlan(ctx, req)
 	if err != nil {
 		writeDomainError(w, err)
@@ -1541,22 +1555,41 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		}
 	}
 
-	// Collect Entry UDP ports for WireGuard listen_port auto-allocation / collision guard.
+	// Collect Entry UDP ports for WireGuard / QUICMux listen_port auto-allocation / collision guard.
 	usedEntryUDPPorts := make(map[int]string)
 	for _, existing := range entryTunnels {
-		if existing.EntryMachineID != entryID || existing.Transport != domain.TunnelTransportWireGuard {
+		if existing.EntryMachineID != entryID || !existing.Enabled {
 			continue
 		}
-		if p, ok := parseWireGuardEndpointPort(existing.EntryListenEndpoint); ok {
+		if existing.Transport != domain.TunnelTransportWireGuard && existing.Transport != domain.TunnelTransportQUICMux {
+			continue
+		}
+		if p, ok := extractReverseTunnelEntryPublicUDPPort(existing); ok {
 			if _, exists := usedEntryUDPPorts[p]; !exists {
-				usedEntryUDPPorts[p] = fmt.Sprintf("wireguard tunnel %q", existing.Name)
+				usedEntryUDPPorts[p] = fmt.Sprintf("%s tunnel %q", existing.Transport, existing.Name)
 			}
 		}
 	}
 	for _, existingInb := range entryInbounds {
-		if existingInb.Protocol == domain.ProtocolHysteria2 && existingInb.ListenPort > 0 {
+		if !existingInb.Enabled || existingInb.Protocol != domain.ProtocolHysteria2 {
+			continue
+		}
+		if existingInb.ListenPort > 0 {
 			if _, exists := usedEntryUDPPorts[existingInb.ListenPort]; !exists {
 				usedEntryUDPPorts[existingInb.ListenPort] = fmt.Sprintf("UDP inbound %q", existingInb.Tag)
+			}
+		}
+		if ranges, rErr := extractInboundHysteria2UDPRanges(existingInb); rErr == nil {
+			for _, r := range ranges {
+				start := r.Start
+				if start < 29443 {
+					start = 29443
+				}
+				for p := start; p <= r.End; p++ {
+					if _, exists := usedEntryUDPPorts[p]; !exists {
+						usedEntryUDPPorts[p] = fmt.Sprintf("UDP inbound %q", existingInb.Tag)
+					}
+				}
 			}
 		}
 	}
@@ -1568,13 +1601,20 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		if entryHost == "" {
 			return fmt.Errorf("%w: tunnel.entry_listen_endpoint is required", domain.ErrInvalidInput)
 		}
-		if transport == domain.TunnelTransportWireGuard {
+		switch transport {
+		case domain.TunnelTransportWireGuard:
 			allocPort, ok := firstFreePort(51820, 65535, usedEntryUDPPorts)
 			if !ok {
 				return fmt.Errorf("%w: no free WireGuard UDP listen_port available on entry machine %s", domain.ErrConflict, entryID)
 			}
 			endpoint = net.JoinHostPort(entryHost, strconv.Itoa(allocPort))
-		} else {
+		case domain.TunnelTransportQUICMux:
+			allocPort, ok := firstFreePort(29443, 65535, usedEntryUDPPorts)
+			if !ok {
+				return fmt.Errorf("%w: no free QUIC UDP listen_port available on entry machine %s", domain.ErrConflict, entryID)
+			}
+			endpoint = fmt.Sprintf("quic://%s", net.JoinHostPort(entryHost, strconv.Itoa(allocPort)))
+		default:
 			endpoint = fmt.Sprintf("wss://%s:9443/el-tun-%s", entryHost, tunID[:8])
 		}
 	}
@@ -1625,9 +1665,13 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		EntryListenEndpoint: endpoint,
 		EntryLocalPort:      entryLocalPort,
 		TargetInboundID:     landingInb.ID,
+		CongestionControl:   domain.TunnelCCBBR,
 		SecretEnc:           secretEnc,
 		Status:              "pending",
 		Enabled:             true,
+	}
+	if err := checkTunnelPortConflictsWithObfs(entryInbounds, entryTunnels, plan.reverseTunnel, "", s.cfg.MasterKey, ""); err != nil {
+		return err
 	}
 
 	// 3. Plan Entry forwarding (stream_sni, direct_port, or outbound_route).

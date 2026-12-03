@@ -1652,6 +1652,9 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlock := s.lockChainKeys("machine:" + machineID)
+	defer unlock()
+
 	routeOutboundTag := strings.TrimSpace(req.RouteOutboundTag)
 	routePrio := 100
 	if routeOutboundTag != "" {
@@ -1662,8 +1665,6 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 			}
 			routePrio = *req.RoutePriority
 		}
-		unlock := s.lockChainKeys("machine:" + machineID)
-		defer unlock()
 	}
 
 	tag := strings.TrimSpace(req.Tag)
@@ -1827,12 +1828,11 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	cur, err := s.store.GetInbound(ctx, id)
+	peek, err := s.store.GetInbound(ctx, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	oldMachineID := cur.MachineID
 
 	var req struct {
 		MachineID     *string                 `json:"machine_id"`
@@ -1851,6 +1851,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 
+	var nextMachineID string
 	if req.MachineID != nil {
 		mid := strings.TrimSpace(*req.MachineID)
 		if mid == "" {
@@ -1861,7 +1862,40 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 			writeDomainError(w, err)
 			return
 		}
-		if mid != oldMachineID {
+		nextMachineID = mid
+	}
+
+	lockMachineID := peek.MachineID
+	var (
+		cur    *domain.Inbound
+		unlock func()
+	)
+	for {
+		keys := make([]string, 0, 2)
+		if trimmed := strings.TrimSpace(lockMachineID); trimmed != "" {
+			keys = append(keys, "machine:"+trimmed)
+		}
+		if nextMachineID != "" {
+			keys = append(keys, "machine:"+nextMachineID)
+		}
+		unlock = s.lockChainKeys(keys...)
+		cur, err = s.store.GetInbound(ctx, id)
+		if err != nil {
+			unlock()
+			writeDomainError(w, err)
+			return
+		}
+		if cur.MachineID == lockMachineID {
+			break
+		}
+		unlock()
+		lockMachineID = cur.MachineID
+	}
+	defer unlock()
+
+	oldMachineID := cur.MachineID
+	if nextMachineID != "" {
+		if nextMachineID != oldMachineID {
 			tunnels, err := s.store.ListReverseTunnels(ctx)
 			if err != nil {
 				writeDomainError(w, err)
@@ -1874,7 +1908,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 				}
 			}
 		}
-		cur.MachineID = mid
+		cur.MachineID = nextMachineID
 	}
 	if req.Tag != nil {
 		tag := strings.TrimSpace(*req.Tag)
@@ -1960,6 +1994,25 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 
+	allTunnels, err := s.store.ListReverseTunnels(ctx)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	for _, tun := range allTunnels {
+		if tun.TargetInboundID != cur.ID {
+			continue
+		}
+		if !inboundCoversLoopback(cur.Listen) {
+			writeDomainError(w, fmt.Errorf("%w: inbound %q is referenced by reverse tunnel %q (%s) and must keep a loopback-covering listen address", domain.ErrConflict, cur.Tag, tun.Name, tun.ID))
+			return
+		}
+		if !cur.Enabled && tun.Enabled {
+			writeDomainError(w, fmt.Errorf("%w: inbound %q is referenced by active reverse tunnel %q (%s) and cannot be disabled", domain.ErrConflict, cur.Tag, tun.Name, tun.ID))
+			return
+		}
+	}
+
 	machineTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, cur.MachineID)
 	if err != nil {
 		writeDomainError(w, err)
@@ -1987,11 +2040,33 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 
 func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	cur, err := s.store.GetInbound(ctx, id)
+	peek, err := s.store.GetInbound(ctx, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+
+	lockMachineID := peek.MachineID
+	var (
+		cur    *domain.Inbound
+		unlock func()
+	)
+	for {
+		unlock = s.lockChainKeys("machine:" + strings.TrimSpace(lockMachineID))
+		cur, err = s.store.GetInbound(ctx, id)
+		if err != nil {
+			unlock()
+			writeDomainError(w, err)
+			return
+		}
+		if cur.MachineID == lockMachineID {
+			break
+		}
+		unlock()
+		lockMachineID = cur.MachineID
+	}
+	defer unlock()
+
 	tunnels, err := s.store.ListReverseTunnels(ctx)
 	if err != nil {
 		writeDomainError(w, err)

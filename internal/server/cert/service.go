@@ -837,6 +837,11 @@ func (s *Service) BuildMachineCerts(ctx context.Context, machineID string) (map[
 	if err != nil {
 		return nil, nil, err
 	}
+	return s.BuildMachineCertsForInputs(ctx, machineID, inbounds, nginxCfgs)
+}
+
+// BuildMachineCertsForInputs uses the same sites and inbounds as the frame being compiled.
+func (s *Service) BuildMachineCertsForInputs(ctx context.Context, machineID string, inbounds []domain.Inbound, nginxCfgs []domain.NginxConfig) (map[string]compiler.CertPaths, []protocol.DesiredCert, error) {
 	deps, err := s.store.ListCertDeploymentsByMachine(ctx, machineID)
 	if err != nil {
 		return nil, nil, err

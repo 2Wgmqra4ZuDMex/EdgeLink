@@ -408,7 +408,7 @@ func newPortalHTTPEnvWithDB(t *testing.T, dbPath string) *portalHTTPEnv {
 		cluster.WithHeartbeatIntervalSec(1),
 		cluster.WithMasterKey(masterKey),
 		cluster.WithHookBus(hookBus),
-		cluster.WithCertBundleProvider(certSvc.BuildMachineCerts),
+		cluster.WithCertBundleProvider(certSvc.BuildMachineCertsForInputs),
 		cluster.WithDefaultCertPaths(filepath.Join(certDir, "def.crt"), filepath.Join(certDir, "def.key")),
 	)
 	certSvc.SetNotifier(hub.NotifyMachineStrict)

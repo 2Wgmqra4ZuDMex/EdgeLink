@@ -789,7 +789,7 @@ func TestHub_ConcurrentOrdinarySyncSendsVersionsInOrder(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce, compileOnce sync.Once
 	resume := func() { releaseOnce.Do(func() { close(release) }) }
-	hub := NewHub(st, compiler.NewCompiler(), WithCertBundleProvider(func(ctx context.Context, _ string) (map[string]compiler.CertPaths, []protocol.DesiredCert, error) {
+	hub := NewHub(st, compiler.NewCompiler(), WithCertBundleProvider(func(context.Context, string, []domain.Inbound, []domain.NginxConfig) (map[string]compiler.CertPaths, []protocol.DesiredCert, error) {
 		compileOnce.Do(func() {
 			close(entered)
 			<-release
@@ -934,10 +934,18 @@ func TestHub_ConcurrentNginxSaveKeepsConfigsWithTheirVersion(t *testing.T) {
 
 type failingNginxSnapshotStore struct {
 	*sqlite.Store
-	fail atomic.Bool
+	fail        atomic.Bool
+	failVersion atomic.Bool
 }
 
 var errTestNginxSnapshot = errors.New("fixture snapshot read failed")
+
+func (s *failingNginxSnapshotStore) GetMachine(ctx context.Context, id string) (*domain.Machine, error) {
+	if s.failVersion.Load() {
+		return nil, errors.New("fixture version lookup failed")
+	}
+	return s.Store.GetMachine(ctx, id)
+}
 
 func (s *failingNginxSnapshotStore) GetNginxCompileInputs(ctx context.Context, id string) (*domain.Machine, []domain.Inbound, []domain.NginxConfig, error) {
 	if s.fail.Load() {
@@ -968,6 +976,16 @@ func TestHub_SnapshotReadFailureShowsCompileErrorAndRecoversOnHeartbeat(t *testi
 	}
 	if got := hub.MachineSyncStatus(machine.ID, machine.DesiredVersion); got.State != "compile_failed" {
 		t.Errorf("snapshot error on version %d displayed as %s", machine.DesiredVersion, got.State)
+	}
+	store.failVersion.Store(true)
+	if err := hub.NotifyMachine(ctx, machine.ID); !errors.Is(err, errTestNginxSnapshot) {
+		t.Fatalf("notify returned %v, want snapshot error", err)
+	}
+	store.failVersion.Store(false)
+	for _, desired := range []int64{machine.DesiredVersion, machine.DesiredVersion + 1} {
+		if got := hub.MachineSyncStatus(machine.ID, desired); got.State != "status_unavailable" || got.ReportedVersion != 0 {
+			t.Errorf("double read failure guessed a version or state: %+v", got)
+		}
 	}
 	hub.mu.RLock()
 	conn := hub.conns[machine.ID]
@@ -1436,7 +1454,7 @@ func TestHub_CompileDesiredStateIncludesNginxAndCerts(t *testing.T) {
 	}
 	certSvc := cert.NewService(st, masterKey)
 	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
-	hub := NewHub(st, comp, WithCertBundleProvider(certSvc.BuildMachineCerts))
+	hub := NewHub(st, comp, WithCertBundleProvider(certSvc.BuildMachineCertsForInputs))
 	defer func() { _ = hub.Close() }()
 
 	m1 := &domain.Machine{
@@ -2319,7 +2337,7 @@ func TestHub_QUICMuxReconnectCertBundleAndNetTune(t *testing.T) {
 	}
 
 	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
-	hub := NewHub(st, comp, WithMasterKey(masterKey), WithCertBundleProvider(certSvc.BuildMachineCerts))
+	hub := NewHub(st, comp, WithMasterKey(masterKey), WithCertBundleProvider(certSvc.BuildMachineCertsForInputs))
 	defer func() { _ = hub.Close() }()
 
 	srv := startInMemoryHubServer(t, hub)

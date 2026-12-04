@@ -117,6 +117,40 @@ func applyMigrationV10NginxBlacklistVersions(ctx context.Context, tx *sql.Tx) er
 	return err
 }
 
+func applyMigrationV11NginxConfirmation(ctx context.Context, tx *sql.Tx) error {
+	for _, column := range []struct{ table, name string }{
+		{"nginx_site_activation_versions", "needs_confirmation"},
+		{"nginx_blacklist_apply_failures", "nginx_partial"},
+		{"nginx_blacklist_apply_failures", "nginx_uncertain_version"},
+	} {
+		columns, err := tableColumns(ctx, tx, column.table)
+		if err != nil {
+			return err
+		}
+		if !columns[column.name] {
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s INTEGER NOT NULL DEFAULT 0", column.table, column.name)); err != nil {
+				return err
+			}
+		}
+	}
+	// V10's initial disabled row may have been inferred during migration.
+	// Its version has no provenance, so require explicit confirmation.
+	_, err := tx.ExecContext(ctx, `UPDATE nginx_site_activation_versions AS a SET needs_confirmation = 1
+		WHERE a.enabled = 0 AND a.version = (SELECT MIN(first.version) FROM nginx_site_activation_versions first WHERE first.site_id = a.site_id)`)
+	return err
+}
+
+func (s *Store) HasUnconfirmedNginxActivation(ctx context.Context, machineID string) (bool, error) {
+	var pending bool
+	err := s.readDB.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM nginx_configs n JOIN nginx_site_activation_versions a ON a.site_id = n.id
+		WHERE n.machine_id = ? AND a.needs_confirmation = 1 AND a.version = (
+			SELECT MAX(latest.version) FROM nginx_site_activation_versions latest WHERE latest.site_id = n.id
+		)
+	)`, machineID).Scan(&pending)
+	return pending, err
+}
+
 // The existing site policy remains the source of the addresses compiled for Nginx.
 // This table records provenance, expiration and the version that applies a change.
 type nginxBlacklistPolicy struct {
@@ -317,10 +351,18 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string, live ...f
 		runtime = live[0](cfg.MachineID)
 		view.MachineUp = runtime.Online
 		view.SyncFailure = runtime.CenterFailure
+		view.PartialApply = runtime.PartialVersion > 0
 	}
 	var disabledAtRuntime bool
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT enabled = 0 FROM nginx_site_activation_versions
-		WHERE site_id = ? AND version <= ? ORDER BY version DESC LIMIT 1), 0)`, siteID, runtime.RunningVersion).Scan(&disabledAtRuntime)
+	var boundaryUnknown bool
+	err = tx.QueryRowContext(ctx, `WITH effective AS (
+		SELECT version, enabled, needs_confirmation FROM nginx_site_activation_versions
+		WHERE site_id = ? AND version <= ? ORDER BY version DESC LIMIT 1
+	)
+	SELECT COALESCE((SELECT enabled = 0 FROM effective), 0),
+		COALESCE((SELECT needs_confirmation = 1 AND version > ? FROM effective),
+			EXISTS (SELECT 1 FROM nginx_site_activation_versions WHERE site_id = ? AND needs_confirmation = 1))`,
+		siteID, runtime.RunningVersion, runtime.ConfirmedVersion, siteID).Scan(&disabledAtRuntime, &boundaryUnknown)
 	if err != nil {
 		return view, err
 	}
@@ -347,7 +389,7 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string, live ...f
 			entry.Source = "historical"
 		}
 		entry.AddedAt, entry.ExpiresAt, entry.RemovedAt = nullInt64ToTimePtr(added), nullInt64ToTimePtr(expiry), nullInt64ToTimePtr(removed)
-		versions := domain.NginxBlacklistVersions{Added: addedVersion, Tracked: added.Valid || removed.Valid}
+		versions := domain.NginxBlacklistVersions{Added: addedVersion, Tracked: added.Valid || removed.Valid, SiteBoundaryUnknown: boundaryUnknown}
 		if removed.Valid {
 			versions.Removed = changeVersion
 		}
@@ -375,7 +417,7 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string, live ...f
 			view.ExpirationPending++
 		}
 		if !exists {
-			entry = domain.NginxBlacklistEntry{Address: address, Source: "historical", State: runtime.EntryState(domain.NginxBlacklistVersions{}, desired, disabledAtRuntime)}
+			entry = domain.NginxBlacklistEntry{Address: address, Source: "historical", State: runtime.EntryState(domain.NginxBlacklistVersions{SiteBoundaryUnknown: boundaryUnknown}, desired, disabledAtRuntime)}
 		}
 		if overlap := deny.overlap(prefix, address); overlap != "" {
 			entry.OtherDenies = []string{overlap}
@@ -592,15 +634,15 @@ func reconcileBlacklistMetadata(ctx context.Context, tx *sql.Tx, old, cfg *domai
 // RecordMachineApplyFailure associates an existing apply.result with its desired
 // version so a failure of older configuration cannot be shown for a newer ban.
 func (s *Store) RecordMachineApplyFailure(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack bool) error {
-	return s.recordMachineApplyFailure(ctx, machineID, desired, message, nginxRolledBack, nil)
+	return s.recordMachineApplyFailure(ctx, machineID, desired, message, nginxRolledBack, false, nil)
 }
 
 func (s *Store) LastMachineApplyFailure(ctx context.Context, machineID string) (*domain.NginxSyncFailure, error) {
 	var failure domain.NginxSyncFailure
-	var rolledBack bool
-	err := s.readDB.QueryRowContext(ctx, `SELECT f.desired_version, f.nginx_rolled_back, m.last_error
+	var rolledBack, partial bool
+	err := s.readDB.QueryRowContext(ctx, `SELECT f.desired_version, f.nginx_rolled_back, m.last_error, f.nginx_partial, f.nginx_uncertain_version
 		FROM nginx_blacklist_apply_failures f JOIN machines m ON m.id = f.machine_id
-		WHERE f.machine_id = ? AND m.last_error <> ''`, machineID).Scan(&failure.Version, &rolledBack, &failure.Message)
+		WHERE f.machine_id = ? AND m.last_error <> ''`, machineID).Scan(&failure.Version, &rolledBack, &failure.Message, &partial, &failure.UncertainNginxVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -608,26 +650,36 @@ func (s *Store) LastMachineApplyFailure(ctx context.Context, machineID string) (
 		return nil, err
 	}
 	failure.State = "failed"
-	if rolledBack {
+	if partial {
+		failure.State = "partial"
+	} else if rolledBack {
 		failure.State = "rolled_back"
 	}
 	return &failure, nil
 }
 
-func (s *Store) RecordMachineApplyFailureOnConnection(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack bool, running int64) error {
-	return s.recordMachineApplyFailure(ctx, machineID, desired, message, nginxRolledBack, &running)
+func (s *Store) RecordMachineApplyFailureOnConnection(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack, partial bool, running int64) error {
+	return s.recordMachineApplyFailure(ctx, machineID, desired, message, nginxRolledBack, partial, &running)
 }
 
-func (s *Store) recordMachineApplyFailure(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack bool, running *int64) error {
+func (s *Store) recordMachineApplyFailure(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack, partial bool, running *int64) error {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO nginx_blacklist_apply_failures (machine_id, desired_version, nginx_rolled_back)
-		SELECT id, ?, ? FROM machines WHERE id = ? AND COALESCE(?, applied_version) < ?
-		ON CONFLICT(machine_id) DO UPDATE SET desired_version = excluded.desired_version, nginx_rolled_back = excluded.nginx_rolled_back
-		WHERE excluded.desired_version >= nginx_blacklist_apply_failures.desired_version`, desired, nginxRolledBack, machineID, running, desired); err != nil {
+	var uncertainVersion int64
+	if partial {
+		uncertainVersion = desired
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO nginx_blacklist_apply_failures (machine_id, desired_version, nginx_rolled_back, nginx_partial, nginx_uncertain_version)
+		SELECT id, ?, ?, ?, ? FROM machines WHERE id = ? AND COALESCE(?, applied_version) < ?
+		ON CONFLICT(machine_id) DO UPDATE SET desired_version = excluded.desired_version,
+			nginx_rolled_back = excluded.nginx_rolled_back, nginx_partial = excluded.nginx_partial,
+			nginx_uncertain_version = MAX(excluded.nginx_uncertain_version, CASE WHEN
+				(SELECT last_error FROM machines WHERE id = excluded.machine_id) <> ''
+				THEN nginx_blacklist_apply_failures.nginx_uncertain_version ELSE 0 END)
+		WHERE excluded.desired_version >= nginx_blacklist_apply_failures.desired_version`, desired, nginxRolledBack, partial, uncertainVersion, machineID, running, desired); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE machines SET last_error = ?, updated_at = ? WHERE id = ? AND COALESCE(?, applied_version) < ?

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 )
 
 func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
-	for _, scenario := range []string{"older_success_before_rollback", "lost_retry_result_on_same_connection", "lost_success_before_new_rollback", "handshake_after_rollback"} {
+	for _, scenario := range []string{"older_success_before_rollback", "lost_retry_result_on_same_connection", "lost_success_before_new_rollback", "handshake_after_rollback", "late_heartbeat_after_rollback", "nginx_ok_singbox_failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			st := openTestStore(t)
@@ -56,7 +57,7 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 				}
 			}
 			expectPush(banVersion)
-			nextVersionFails := scenario == "older_success_before_rollback" || scenario == "lost_success_before_new_rollback"
+			nextVersionFails := scenario == "older_success_before_rollback" || scenario == "lost_success_before_new_rollback" || scenario == "late_heartbeat_after_rollback"
 			if nextVersionFails {
 				newVersion, err := st.BumpMachineDesiredVersion(ctx, machine.ID)
 				if err != nil {
@@ -77,9 +78,13 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 			if nextVersionFails {
 				failed, previous = banVersion+1, banVersion
 			}
+			steps := map[string]protocol.ApplyStepResult{"nginx": {Status: "rolled_back", Error: "nginx apply failed (rolled back): test"}}
+			if scenario == "nginx_ok_singbox_failed" {
+				steps = map[string]protocol.ApplyStepResult{"nginx": {Status: "ok"}, "singbox": {Status: "failed"}}
+			}
 			sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, protocol.ApplyResultPayload{
 				Status: "rolled_back", DesiredVersion: failed, AppliedVersion: previous, ErrorMessage: "test rollback",
-				Steps: map[string]protocol.ApplyStepResult{"nginx": {Status: "rolled_back", Error: "nginx apply failed (rolled back): test"}},
+				Steps: steps,
 			})
 			waitForState := func(want string) {
 				t.Helper()
@@ -96,6 +101,29 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 			if scenario == "lost_success_before_new_rollback" {
 				sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: banVersion})
 			}
+			if scenario == "late_heartbeat_after_rollback" {
+				sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: banVersion - 1, UptimeSec: 56})
+				for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					m, _ := st.GetMachine(ctx, machine.ID)
+					if strings.Contains(m.TelemetryJSON, `"uptime_sec":56`) {
+						break
+					}
+				}
+			}
+			if scenario == "nginx_ok_singbox_failed" {
+				for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					m, _ := st.GetMachine(ctx, machine.ID)
+					if m.LastError != "" {
+						break
+					}
+				}
+				waitForState("pending")
+				view, err := st.ListNginxBlacklist(ctx, site.ID, hub.NginxBlacklistRuntime)
+				if err != nil || !view.PartialApply {
+					t.Fatalf("expected partial application hint: %+v, %v", view, err)
+				}
+				return
+			}
 			if nextVersionFails {
 				waitForState("applied")
 				return
@@ -109,7 +137,9 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 					t.Fatalf("reconnect welcome: %v, %v", reply, err)
 				}
 				expectPush(banVersion)
-				waitForState("pending")
+				// Reconnecting at the failed version is ambiguous, and the previous
+				// explicit rollback stays visible until a successful result arrives.
+				waitForState("rolled_back")
 				sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, protocol.ApplyResultPayload{
 					Status: "rolled_back", DesiredVersion: banVersion, AppliedVersion: banVersion - 1,
 					ErrorMessage: "test rollback again",

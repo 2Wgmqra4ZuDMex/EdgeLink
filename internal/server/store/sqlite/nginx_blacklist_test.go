@@ -71,6 +71,61 @@ func TestBlacklistSiteDisableSurvivesMachineVersions(t *testing.T) {
 	}
 }
 
+func TestMigratedDisabledSiteWaitsForEdgeConfirmation(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-disabled.db")
+	db, err := sql.Open(driverName, buildDSN(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateThrough(ctx, db, 9); err != nil {
+		t.Fatal(err)
+	}
+	legacy := &Store{writeDB: db, readDB: db}
+	machine, site := createBlacklistSite(t, legacy)
+	if _, err := db.Exec(`UPDATE machines SET desired_version = 8 WHERE id = ?`, machine.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE nginx_configs SET enabled = 0 WHERE id = ?`, site.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO nginx_blacklist_entries (site_id, address, added_at, desired_version) VALUES (?, ?, 1, 4)`, site.ID, "192.0.2.51"); err != nil {
+		t.Fatal(err)
+	}
+	// Upgrade through V10, then let the current migration handle its inferred boundary.
+	if err := migrateThrough(ctx, db, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, running := range []int64{7, 8} {
+		view, err := legacy.ListNginxBlacklist(ctx, site.ID, func(string) domain.NginxBlacklistRuntime {
+			return domain.NginxBlacklistRuntime{Online: true, RunningVersion: running}
+		})
+		if err != nil || len(view.Entries) != 2 {
+			t.Fatalf("list migrated blacklist: %+v, %v", view, err)
+		}
+		for _, entry := range view.Entries {
+			if entry.State != "pending" {
+				t.Errorf("version %d, %s entry state %q, want pending", running, entry.Source, entry.State)
+			}
+		}
+	}
+	confirmed, err := legacy.ListNginxBlacklist(ctx, site.ID, func(string) domain.NginxBlacklistRuntime {
+		return domain.NginxBlacklistRuntime{Online: true, RunningVersion: 8, ConfirmedVersion: 8}
+	})
+	if err != nil || len(confirmed.Entries) != 2 {
+		t.Fatalf("list confirmed blacklist: %+v, %v", confirmed, err)
+	}
+	for _, entry := range confirmed.Entries {
+		if entry.State != "site_disabled" {
+			t.Errorf("confirmed disabled site displayed %q", entry.State)
+		}
+	}
+}
+
 func TestMigrationV9PreservesV8NginxBytes(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "v8.db")

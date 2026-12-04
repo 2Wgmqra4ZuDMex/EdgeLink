@@ -23,6 +23,7 @@ type NginxBlacklistView struct {
 	AllowOnly         bool                  `json:"allow_only"`
 	MachineUp         bool                  `json:"machine_online"`
 	SyncFailure       *NginxSyncFailure     `json:"sync_failure,omitempty"`
+	PartialApply      bool                  `json:"partial_apply,omitempty"`
 }
 
 type NginxBlacklistChange struct {

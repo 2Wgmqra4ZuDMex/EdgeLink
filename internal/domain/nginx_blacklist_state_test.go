@@ -29,7 +29,9 @@ func TestNginxBlacklistStateMatrix(t *testing.T) {
 		{name: "disabled_historical_site_after_unapplied_machine_edit", runtime: NginxBlacklistRuntime{Online: true, RunningVersion: 8}, desired: 9, disabled: true, want: "site_disabled"},
 		{name: "compile_failure_precedes_edge_failure", runtime: NginxBlacklistRuntime{Online: true, RunningVersion: 7, CenterFailure: compile, EdgeFailure: rollback}, change: 8, desired: 9, want: "compile_failed"},
 		{name: "delivery_failure_precedes_edge_failure", runtime: NginxBlacklistRuntime{Online: true, RunningVersion: 7, CenterFailure: delivery, EdgeFailure: rollback}, change: 8, desired: 9, want: "delivery_failed"},
-		{name: "online_without_reported_version", runtime: NginxBlacklistRuntime{Online: true, EdgeFailure: rollback}, change: 7, desired: 9, want: "pending"},
+		{name: "first_apply_rollback_without_running_version", runtime: NginxBlacklistRuntime{Online: true, EdgeFailure: rollback}, change: 7, desired: 9, want: "rolled_back"},
+		{name: "first_compile_failure_without_running_version", runtime: NginxBlacklistRuntime{Online: true, CenterFailure: compile}, change: 7, desired: 9, want: "compile_failed"},
+		{name: "first_delivery_failure_without_running_version", runtime: NginxBlacklistRuntime{Online: true, CenterFailure: delivery}, change: 7, desired: 9, want: "delivery_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			versions := NginxBlacklistVersions{Added: tc.change, Tracked: tc.change > 0}

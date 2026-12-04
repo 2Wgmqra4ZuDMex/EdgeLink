@@ -283,6 +283,11 @@ func migrateThrough(ctx context.Context, db *sql.DB, lastVersion int) error {
 			name:    "nginx_blacklist_version_boundaries_v10",
 			apply:   applyMigrationV10NginxBlacklistVersions,
 		},
+		{
+			version: 11,
+			name:    "nginx_blacklist_confirmation_v11",
+			apply:   applyMigrationV11NginxConfirmation,
+		},
 	}
 
 	for _, m := range migrations {

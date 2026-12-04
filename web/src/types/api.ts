@@ -1157,6 +1157,7 @@ export interface NginxBlacklistView {
   entries: NginxBlacklistEntry[];
   allow_only: boolean;
   machine_online: boolean;
+  partial_apply?: boolean;
   sync_failure?: { version: number; state: "compile_failed" | "delivery_failed"; message?: string; config_id?: string };
 }
 

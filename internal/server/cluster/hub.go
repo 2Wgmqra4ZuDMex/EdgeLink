@@ -494,7 +494,12 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 		failure, err := failures.LastMachineApplyFailure(readCtx, machine.ID)
 		cancel()
 		if err == nil {
-			ac.nginxRuntime.EdgeFailure = failure
+			if failure != nil {
+				ac.nginxRuntime.PartialVersion = failure.UncertainNginxVersion
+				if failure.State != "partial" {
+					ac.nginxRuntime.EdgeFailure = failure
+				}
+			}
 		}
 	}
 	running := ac.observeRunningVersion(hello.AppliedVersion, machine.DesiredVersion, false)
@@ -513,11 +518,26 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 		machine = latest
 	}
 
-	h.recoverAppliedVersion(machine.ID, machine.DesiredVersion, running)
-	needFullSync := running < machine.DesiredVersion
+	partialApply := ac.hasPartialNginxApply()
+	if !partialApply {
+		h.recoverAppliedVersion(machine.ID, machine.DesiredVersion, running)
+	}
+	needFullSync := running < machine.DesiredVersion || partialApply
 	if hello.AppliedVersion == machine.DesiredVersion && machine.LastError != "" {
 		// Ask for an explicit result when a previous failure makes the passive report ambiguous.
 		needFullSync = true
+	}
+	if !needFullSync {
+		if store, ok := h.store.(interface {
+			HasUnconfirmedNginxActivation(context.Context, string) (bool, error)
+		}); ok {
+			readCtx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
+			needsConfirmation, err := store.HasUnconfirmedNginxActivation(readCtx, machine.ID)
+			cancel()
+			if err == nil {
+				needFullSync = needsConfirmation
+			}
+		}
 	}
 	if !needFullSync {
 		opCtx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
@@ -865,16 +885,20 @@ func (h *Hub) NginxBlacklistRuntime(machineID string) domain.NginxBlacklistRunti
 	return domain.NginxBlacklistRuntime{}
 }
 
-// All reports use the same running-version fact. A positive version bounded by
-// the desired version replaces the previous value, including after rollback.
-// A handshake or heartbeat that repeats an unresolved failure needs an explicit
-// result. A reported zero means no usable running version was supplied.
+// Heartbeats and apply results can arrive out of sampling order because the
+// edge sends them from different goroutines. A heartbeat cannot undo a newer
+// explicit result on this connection. A new connection starts without that
+// floor and may report an older configuration after a cold start.
 func (ac *agentConn) observeRunningVersion(version, desired int64, explicit bool) int64 {
 	ac.runtimeMu.Lock()
 	defer ac.runtimeMu.Unlock()
 	runtime := &ac.nginxRuntime
-	if version >= 0 && version <= desired && (explicit || runtime.EdgeFailure == nil || version != runtime.EdgeFailure.Version) {
+	if version >= 0 && version <= desired && (explicit || (version >= runtime.ConfirmedVersion &&
+		(runtime.EdgeFailure == nil || version != runtime.EdgeFailure.Version))) {
 		runtime.RunningVersion = version
+		if explicit {
+			runtime.ConfirmedVersion = version
+		}
 		if runtime.EdgeFailure != nil && runtime.EdgeFailure.Version <= version {
 			runtime.EdgeFailure = nil
 		}
@@ -882,12 +906,34 @@ func (ac *agentConn) observeRunningVersion(version, desired int64, explicit bool
 	return runtime.RunningVersion
 }
 
-func (ac *agentConn) recordRuntimeApplyFailure(version int64, message string, rolledBack bool) (int64, bool) {
+func (ac *agentConn) hasPartialNginxApply() bool {
+	ac.runtimeMu.Lock()
+	defer ac.runtimeMu.Unlock()
+	return ac.nginxRuntime.PartialVersion > 0
+}
+
+func (ac *agentConn) confirmCompleteApply(version int64) {
+	ac.runtimeMu.Lock()
+	defer ac.runtimeMu.Unlock()
+	if version >= ac.nginxRuntime.PartialVersion {
+		ac.nginxRuntime.PartialVersion = 0
+	}
+}
+
+func (ac *agentConn) recordRuntimeApplyFailure(version int64, message string, rolledBack, partial bool) (int64, bool) {
 	ac.runtimeMu.Lock()
 	defer ac.runtimeMu.Unlock()
 	runtime := &ac.nginxRuntime
-	if version <= runtime.RunningVersion || (runtime.EdgeFailure != nil && version < runtime.EdgeFailure.Version) {
+	if version <= runtime.ConfirmedVersion || (runtime.EdgeFailure != nil && version < runtime.EdgeFailure.Version) {
 		return runtime.RunningVersion, false
+	}
+	if runtime.RunningVersion >= version {
+		runtime.RunningVersion = runtime.ConfirmedVersion
+	}
+	if partial {
+		runtime.PartialVersion = max(runtime.PartialVersion, version)
+		runtime.EdgeFailure = nil
+		return runtime.RunningVersion, true
 	}
 	state := "failed"
 	if rolledBack {
@@ -924,7 +970,11 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOnline, string(telBytes), now, lastErr)
 		}
 		appliedForResync := ac.observeRunningVersion(payload.AppliedVersion, desiredVer, false)
-		h.recoverAppliedVersion(machineID, desiredVer, appliedForResync)
+		if ac.hasPartialNginxApply() {
+			appliedForResync = 0
+		} else {
+			h.recoverAppliedVersion(machineID, desiredVer, appliedForResync)
+		}
 		if len(payload.Tunnels) > 0 {
 			h.persistTunnelTelemetry(ctx, machineID, payload.Tunnels, now)
 		}
@@ -959,6 +1009,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 				return
 			}
 			ac.observeRunningVersion(appliedVer, cur.DesiredVersion, true)
+			ac.confirmCompleteApply(appliedVer)
 			if store, ok := h.store.(appliedVersionConfirmer); ok {
 				err = store.ConfirmMachineAppliedVersion(ctx, machineID, appliedVer, false)
 			} else {
@@ -976,18 +1027,22 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 				if payload.DesiredVersion > 0 {
 					nginx := payload.Steps["nginx"]
 					rolledBack := nginx.Status == "rolled_back" && strings.HasPrefix(nginx.Error, "nginx apply failed (rolled back):")
+					// A successful Nginx step describes the attempted apply. The old
+					// whole-machine version does not certify the final Nginx revision
+					// after a downstream failure. Batch two needs per-step revisions.
+					partial := nginx.Status == "ok" || nginx.Status == "reloaded" || nginx.Status == "skipped"
 					if payload.AppliedVersion > 0 && payload.AppliedVersion < payload.DesiredVersion {
 						ac.observeRunningVersion(payload.AppliedVersion, cur.DesiredVersion, true)
 					}
-					running, accepted := ac.recordRuntimeApplyFailure(payload.DesiredVersion, payload.ErrorMessage, rolledBack)
+					running, accepted := ac.recordRuntimeApplyFailure(payload.DesiredVersion, payload.ErrorMessage, rolledBack, partial)
 					if !accepted {
 						return
 					}
 					ac.recordPush(payload.DesiredVersion, time.Now().UTC())
 					if recorder, ok := h.store.(interface {
-						RecordMachineApplyFailureOnConnection(context.Context, string, int64, string, bool, int64) error
+						RecordMachineApplyFailureOnConnection(context.Context, string, int64, string, bool, bool, int64) error
 					}); ok {
-						if err := recorder.RecordMachineApplyFailureOnConnection(ctx, machineID, payload.DesiredVersion, payload.ErrorMessage, rolledBack, running); err != nil {
+						if err := recorder.RecordMachineApplyFailureOnConnection(ctx, machineID, payload.DesiredVersion, payload.ErrorMessage, rolledBack, partial, running); err != nil {
 							h.logger.Printf("hub: record apply failure for %s: %v", machineID, err)
 						}
 						return

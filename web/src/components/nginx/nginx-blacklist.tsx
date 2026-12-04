@@ -174,16 +174,16 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
   );
 }
 
-function entryState(entry: NginxBlacklistEntry, online: boolean): string {
+function entryState(entry: NginxBlacklistEntry): string {
   switch (entry.state) {
     case "applied": return entry.removed_at ? "解除已应用" : "已应用";
-    case "pending": return online ? "已保存，等待应用" : "已保存，等待应用 · 边缘服务器离线";
+    case "pending": return "等待边缘确认";
     case "failed": return "应用失败";
     case "rolled_back": return "应用失败，Nginx 已回滚";
     case "compile_failed": return "中心编译失败";
     case "delivery_failed": return "中心下发失败";
     case "site_disabled": return "站点已停用";
-    case "unknown": return "应用状态未知";
+    case "unknown": return "等待边缘确认";
   }
 }
 
@@ -241,7 +241,8 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
           <Button size="sm" disabled={!selected} onClick={() => onAction({ address: "", siteId: selected })}>加入黑名单…</Button>
         </div>
         {error && <Alert variant="destructive"><AlertDescription>{error} <Button variant="link" onClick={() => setRefresh((value) => value + 1)}>重试</Button></AlertDescription></Alert>}
-        {view && !view.machine_online && <Alert><AlertDescription>边缘服务器离线，当前生效状态将在重新连接后确认。</AlertDescription></Alert>}
+        {view && !view.machine_online && <Alert><AlertDescription>边缘服务器离线，等待边缘确认。</AlertDescription></Alert>}
+        {view?.partial_apply && <Alert><AlertDescription>代理程序更新失败，Nginx 部分可能已生效。</AlertDescription></Alert>}
         {failure && (
           <Alert variant="destructive">
             <AlertDescription>
@@ -273,7 +274,8 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
                   <TableCell>{entry.added_at ? formatDateTime(entry.added_at) : "—"}</TableCell>
                   <TableCell className="min-w-24 max-w-56 whitespace-normal break-words">{entry.note || "—"}</TableCell>
                   <TableCell>{entry.expires_at ? formatDateTime(entry.expires_at) : entry.source === "manual" ? "长期保留" : "—"}</TableCell>
-                  <TableCell><Badge variant={entry.state.endsWith("failed") || entry.state === "rolled_back" ? "destructive" : "secondary"}>{entryState(entry, view.machine_online)}</Badge>
+                  <TableCell><Badge variant={entry.state.endsWith("failed") || entry.state === "rolled_back" ? "destructive" : "secondary"}>{entryState(entry)}</Badge>
+                    {(entry.state === "pending" || entry.state === "unknown") && <div className="text-xs text-muted-foreground">规则可能已经生效，中心暂时无法确认。</div>}
                     {entry.removed_at && entry.state !== "applied" && <div className="text-xs text-muted-foreground">解除申请</div>}
                   </TableCell>
                   <TableCell>{!entry.removed_at && <Button variant="outline" size="xs" onClick={() => onAction({

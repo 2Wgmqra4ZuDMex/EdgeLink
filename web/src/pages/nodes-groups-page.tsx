@@ -43,13 +43,15 @@ import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { ProtocolBadge } from "@/components/shared/status-badge";
 import { api } from "@/lib/api-client";
 import { formatBytes } from "@/lib/format";
-import type { Inbound, Machine, Node, UserGroup } from "@/types/api";
+import type { Inbound, Machine, Node, Outbound, ReverseTunnel, UserGroup } from "@/types/api";
 
 export function NodesGroupsPage() {
   const [nodes, setNodes] = useState<Node[]>([]);
   const [groups, setGroups] = useState<UserGroup[]>([]);
   const [inbounds, setInbounds] = useState<Inbound[]>([]);
   const [machines, setMachines] = useState<Machine[]>([]);
+  const [outbounds, setOutbounds] = useState<Outbound[]>([]);
+  const [reverseTunnels, setReverseTunnels] = useState<ReverseTunnel[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [nodeFormOpen, setNodeFormOpen] = useState(false);
@@ -66,16 +68,20 @@ export function NodesGroupsPage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [nodeList, groupList, inboundList, machineList] = await Promise.all([
+      const [nodeList, groupList, inboundList, machineList, outboundList, tunnelList] = await Promise.all([
         api.nodes.list(),
         api.groups.list(),
         api.inbounds.list(),
         api.machines.list(),
+        api.outbounds.list(),
+        api.reverseTunnels.list(),
       ]);
       setNodes(nodeList);
       setGroups(groupList);
       setInbounds(inboundList);
       setMachines(machineList);
+      setOutbounds(outboundList);
+      setReverseTunnels(tunnelList);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载节点与用户组数据失败");
     } finally {
@@ -425,6 +431,8 @@ export function NodesGroupsPage() {
         node={editingNode}
         inbounds={inbounds}
         machines={machines}
+        outbounds={outbounds}
+        reverseTunnels={reverseTunnels}
         onSaved={() => void loadAll()}
       />
 

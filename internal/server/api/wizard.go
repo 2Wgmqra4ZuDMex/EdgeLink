@@ -2268,20 +2268,11 @@ func (s *Server) compileDryRunSnapshot(
 	}
 
 	now := time.Now().UTC()
-	inboundInputs := make([]compiler.InboundInput, 0, len(inbounds))
-	for _, in := range inbounds {
-		inCopy := dryRunACMECertFallback(in, certPaths)
-		var users []domain.User
-		if inCopy.Enabled && inCopy.ID != "" {
-			users, err = s.store.ListActiveUsersForInbound(ctx, inCopy.ID, now)
-			if err != nil && !errors.Is(err, domain.ErrNotFound) {
-				return nil, nil, err
-			}
-		}
-		inboundInputs = append(inboundInputs, compiler.InboundInput{
-			Inbound: inCopy,
-			Users:   users,
-		})
+	inboundInputs, err := compiler.LoadInboundInputs(ctx, s.store, inbounds, nginxCfgs, now, func(in domain.Inbound) domain.Inbound {
+		return dryRunACMECertFallback(in, certPaths)
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 
 	compiled, err := s.dryRunCompiler().Compile(ctx, compiler.CompileInput{
@@ -2736,6 +2727,9 @@ func checkPlannedInboundConflicts(existing []domain.Inbound, candidate domain.In
 		if in.Listen == candidate.Listen && in.ListenPort == candidate.ListenPort {
 			return fmt.Errorf("%w: inbound %s:%d already bound on machine %s", domain.ErrConflict, candidate.Listen, candidate.ListenPort, candidate.MachineID)
 		}
+	}
+	if candidate.Enabled && candidate.Protocol == domain.ProtocolHysteria2 {
+		return checkHY2InboundPortOverlap(existing, candidate)
 	}
 	return nil
 }

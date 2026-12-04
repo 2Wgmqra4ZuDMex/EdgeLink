@@ -619,6 +619,8 @@ export function InboundsPage() {
         node={editingNode}
         inbounds={inbounds}
         machines={machines}
+        outbounds={outbounds}
+        reverseTunnels={reverseTunnels}
         defaultInboundId={defaultNodeInboundId}
         onSaved={() => void loadData()}
       />

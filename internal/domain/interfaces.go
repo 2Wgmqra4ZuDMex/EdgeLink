@@ -75,6 +75,7 @@ type Store interface {
 	CreateNode(ctx context.Context, n *Node) error
 	GetNode(ctx context.Context, id string) (*Node, error)
 	ListNodes(ctx context.Context) ([]Node, error)
+	ListOutboundNodesForInbound(ctx context.Context, inboundID string) ([]Node, error)
 	UpdateNode(ctx context.Context, n *Node) error
 	DeleteNode(ctx context.Context, id string) error
 

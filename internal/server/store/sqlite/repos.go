@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -716,8 +717,10 @@ func (s *Store) CreateInbound(ctx context.Context, in *domain.Inbound) error {
 		INSERT INTO inbounds (
 			id, machine_id, tag, protocol, listen, listen_port, tls_mode, certificate_id,
 			transport_json, settings_json, enabled, version, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.writeDB.ExecContext(
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE ` + inboundMasqueradeSiteExistsSQL
+	siteID := in.HY2MasqueradeSiteID()
+	res, err := s.writeDB.ExecContext(
 		ctx, q,
 		in.ID,
 		in.MachineID,
@@ -733,9 +736,23 @@ func (s *Store) CreateInbound(ctx context.Context, in *domain.Inbound) error {
 		in.Version,
 		toUnixNano(in.CreatedAt),
 		toUnixNano(in.UpdatedAt),
+		siteID,
+		siteID,
+		in.MachineID,
 	)
-	return translateErr(err, false)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	if err := checkRowsAffected(res); errors.Is(err, domain.ErrNotFound) {
+		return fmt.Errorf("%w: 伪装站在保存期间已变更", domain.ErrConflict)
+	} else {
+		return err
+	}
 }
+
+const inboundMasqueradeSiteExistsSQL = `(? = '' OR EXISTS (
+		SELECT 1 FROM nginx_configs WHERE id = ? AND machine_id = ? AND enabled = 1
+	))`
 
 func (s *Store) GetInbound(ctx context.Context, id string) (*domain.Inbound, error) {
 	if id == "" {
@@ -816,7 +833,12 @@ func (s *Store) UpdateInbound(ctx context.Context, in *domain.Inbound) error {
 			machine_id = ?, tag = ?, protocol = ?, listen = ?, listen_port = ?,
 			tls_mode = ?, certificate_id = ?, transport_json = ?, settings_json = ?,
 			enabled = ?, version = ?, updated_at = ?
-		WHERE id = ?`
+		WHERE id = ? AND (
+			(machine_id = ? AND ? = 'hysteria2') OR NOT EXISTS (
+				SELECT 1 FROM nodes WHERE inbound_id = inbounds.id AND outbound_tag <> ''
+			)
+		) AND ` + inboundMasqueradeSiteExistsSQL
+	siteID := in.HY2MasqueradeSiteID()
 	res, err := s.writeDB.ExecContext(
 		ctx, q,
 		in.MachineID,
@@ -832,11 +854,23 @@ func (s *Store) UpdateInbound(ctx context.Context, in *domain.Inbound) error {
 		in.Version,
 		toUnixNano(in.UpdatedAt),
 		in.ID,
+		in.MachineID,
+		in.Protocol,
+		siteID,
+		siteID,
+		in.MachineID,
 	)
 	if err != nil {
 		return translateErr(err, false)
 	}
-	return checkRowsAffected(res)
+	if err := checkRowsAffected(res); errors.Is(err, domain.ErrNotFound) {
+		if _, err := s.GetInbound(ctx, in.ID); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: 无法保存入站，伪装站已变更或当前节点的出口不支持所选协议或机器", domain.ErrConflict)
+	} else {
+		return err
+	}
 }
 
 func (s *Store) DeleteInbound(ctx context.Context, id string) error {
@@ -1513,7 +1547,7 @@ func (s *Store) DeleteReverseTunnel(ctx context.Context, id string) error {
 
 const nodeSelectCols = `
 	id, name, inbound_id, entry_machine_id, server_addr, server_port, sni, host_header,
-	tls_enabled, rate, sort_order, tags, extra_params_json, visible, created_at, updated_at`
+	tls_enabled, rate, sort_order, tags, extra_params_json, visible, created_at, updated_at, outbound_tag`
 
 func scanNode(sc scanner) (*domain.Node, error) {
 	var (
@@ -1542,6 +1576,7 @@ func scanNode(sc scanner) (*domain.Node, error) {
 		&visible,
 		&createdNs,
 		&updatedNs,
+		&n.OutboundTag,
 	)
 	if err != nil {
 		return nil, err
@@ -1585,9 +1620,17 @@ func (s *Store) CreateNode(ctx context.Context, n *domain.Node) error {
 	const q = `
 		INSERT INTO nodes (
 			id, name, inbound_id, entry_machine_id, server_addr, server_port, sni, host_header,
-			tls_enabled, rate, sort_order, tags, extra_params_json, visible, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err = s.writeDB.ExecContext(
+			tls_enabled, rate, sort_order, tags, extra_params_json, visible, created_at, updated_at, outbound_tag
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	defer tx.Rollback()
+	if err := validateNodeOutboundTx(ctx, tx, n, ""); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(
 		ctx, q,
 		n.ID,
 		n.Name,
@@ -1605,8 +1648,12 @@ func (s *Store) CreateNode(ctx context.Context, n *domain.Node) error {
 		boolToInt(n.Visible),
 		toUnixNano(n.CreatedAt),
 		toUnixNano(n.UpdatedAt),
+		n.OutboundTag,
 	)
-	return translateErr(err, false)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	return translateErr(tx.Commit(), false)
 }
 
 func (s *Store) GetNode(ctx context.Context, id string) (*domain.Node, error) {
@@ -1634,6 +1681,16 @@ func (s *Store) ListNodes(ctx context.Context) ([]domain.Node, error) {
 	}
 	defer rows.Close()
 
+	return collectNodes(rows)
+}
+
+func (s *Store) ListOutboundNodesForInbound(ctx context.Context, inboundID string) ([]domain.Node, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT `+nodeSelectCols+`
+		FROM nodes WHERE inbound_id = ? AND outbound_tag <> '' ORDER BY id`, inboundID)
+	if err != nil {
+		return nil, translateErr(err, false)
+	}
+	defer rows.Close()
 	return collectNodes(rows)
 }
 
@@ -1670,9 +1727,24 @@ func (s *Store) UpdateNode(ctx context.Context, n *domain.Node) error {
 		UPDATE nodes SET
 			name = ?, inbound_id = ?, entry_machine_id = ?, server_addr = ?, server_port = ?,
 			sni = ?, host_header = ?, tls_enabled = ?, rate = ?, sort_order = ?, tags = ?,
-			extra_params_json = ?, visible = ?, updated_at = ?
+			extra_params_json = ?, visible = ?, updated_at = ?, outbound_tag = ?
 		WHERE id = ?`
-	res, err := s.writeDB.ExecContext(
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	defer tx.Rollback()
+	var previousInboundID, previousTag string
+	if err := tx.QueryRowContext(ctx, `SELECT inbound_id, outbound_tag FROM nodes WHERE id = ?`, n.ID).Scan(&previousInboundID, &previousTag); err != nil {
+		return translateErr(err, false)
+	}
+	if previousInboundID != n.InboundID {
+		previousTag = ""
+	}
+	if err := validateNodeOutboundTx(ctx, tx, n, previousTag); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(
 		ctx, q,
 		n.Name,
 		n.InboundID,
@@ -1688,12 +1760,48 @@ func (s *Store) UpdateNode(ctx context.Context, n *domain.Node) error {
 		n.ExtraParamsJSON,
 		boolToInt(n.Visible),
 		toUnixNano(n.UpdatedAt),
+		n.OutboundTag,
 		n.ID,
 	)
 	if err != nil {
 		return translateErr(err, false)
 	}
-	return checkRowsAffected(res)
+	if err := checkRowsAffected(res); err != nil {
+		return err
+	}
+	return translateErr(tx.Commit(), false)
+}
+
+func validateNodeOutboundTx(ctx context.Context, tx *sql.Tx, n *domain.Node, previousTag string) error {
+	var machineID string
+	var protocol domain.InboundProtocol
+	if err := tx.QueryRowContext(ctx, `SELECT machine_id, protocol FROM inbounds WHERE id = ?`, n.InboundID).Scan(&machineID, &protocol); err != nil {
+		return translateErr(err, false)
+	}
+	n.OutboundTag = strings.TrimSpace(n.OutboundTag)
+	withOutbound := n.OutboundTag != ""
+	if withOutbound && (protocol != domain.ProtocolHysteria2 || strings.Contains(n.ID, "::")) {
+		return fmt.Errorf("%w: only HY2 nodes with valid IDs can select an outbound", domain.ErrInvalidInput)
+	}
+	var conflict bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes
+		WHERE inbound_id = ? AND id <> ? AND (outbound_tag <> '') <> ?)`, n.InboundID, n.ID, withOutbound).Scan(&conflict); err != nil {
+		return translateErr(err, false)
+	}
+	if conflict {
+		return fmt.Errorf("%w: 同一 HY2 入站下的节点必须全部选择出口，或全部留空", domain.ErrInvalidInput)
+	}
+	if !withOutbound || n.OutboundTag == "direct" || n.OutboundTag == previousTag {
+		return nil
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outbounds WHERE machine_id = ? AND tag = ?)`, machineID, n.OutboundTag).Scan(&exists); err != nil {
+		return translateErr(err, false)
+	}
+	if !exists {
+		return fmt.Errorf("%w: 出口必须属于该入站所在的机器", domain.ErrInvalidInput)
+	}
+	return nil
 }
 
 func (s *Store) DeleteNode(ctx context.Context, id string) error {
@@ -1918,7 +2026,7 @@ func (s *Store) ListNodesForGroup(ctx context.Context, groupID string) ([]domain
 	const q = `
 		SELECT n.id, n.name, n.inbound_id, n.entry_machine_id, n.server_addr, n.server_port,
 		       n.sni, n.host_header, n.tls_enabled, n.rate, n.sort_order, n.tags,
-		       n.extra_params_json, n.visible, n.created_at, n.updated_at
+		       n.extra_params_json, n.visible, n.created_at, n.updated_at, n.outbound_tag
 		FROM nodes n
 		INNER JOIN group_nodes gn ON gn.node_id = n.id
 		WHERE gn.group_id = ?
@@ -1936,7 +2044,7 @@ func (s *Store) ListNodesForUser(ctx context.Context, userID string) ([]domain.N
 	const q = `
 		SELECT n.id, n.name, n.inbound_id, n.entry_machine_id, n.server_addr, n.server_port,
 		       n.sni, n.host_header, n.tls_enabled, n.rate, n.sort_order, n.tags,
-		       n.extra_params_json, n.visible, n.created_at, n.updated_at
+		       n.extra_params_json, n.visible, n.created_at, n.updated_at, n.outbound_tag
 		FROM nodes n
 		INNER JOIN group_nodes gn ON gn.node_id = n.id
 		INNER JOIN users u ON u.group_id = gn.group_id
@@ -2665,6 +2773,24 @@ func resolveNodeAndRateTx(ctx context.Context, tx *sql.Tx, machineID, inboundTag
 		nodeID sql.NullString
 		rate   float64
 	)
+	if tag, id, ok := splitLineScope(inboundTag); ok {
+		const lineQuery = `SELECT n.id, n.rate FROM nodes n
+			JOIN inbounds i ON i.id = n.inbound_id
+			JOIN group_nodes gn ON gn.node_id = n.id
+			WHERE i.machine_id = ? AND i.tag = ? AND n.id = ? AND gn.group_id = ?`
+		err := tx.QueryRowContext(ctx, lineQuery, machineID, tag, id, groupID).Scan(&nodeID, &rate)
+		if err == nil {
+			if rate < 0 {
+				rate = 1
+			}
+			return nodeID, rate, nil
+		}
+		if err != sql.ErrNoRows {
+			return sql.NullString{}, 0, translateErr(err, false)
+		}
+		// Legacy tags can contain ::. Keep looking for the literal tag, never
+		// fall back to the other logical nodes of the shared inbound.
+	}
 	const qGroup = `
 		SELECT n.id, n.rate
 		FROM inbounds i
@@ -2702,6 +2828,13 @@ func resolveNodeAndRateTx(ctx context.Context, tx *sql.Tx, machineID, inboundTag
 		return sql.NullString{}, 0, translateErr(err, false)
 	}
 	return sql.NullString{}, 1.0, nil
+}
+
+func splitLineScope(scope string) (tag, id string, ok bool) {
+	if i := strings.LastIndex(scope, "::"); i > 0 && i+2 < len(scope) {
+		return scope[:i], scope[i+2:], true
+	}
+	return "", "", false
 }
 
 func scaleTrafficBytes(raw int64, rate float64) int64 {

@@ -2365,20 +2365,21 @@ func (s *Server) dryRunCompileMachine(ctx context.Context, machineID string, ov 
 	}
 
 	now := time.Now().UTC()
-	inboundInputs := make([]compiler.InboundInput, 0, len(inbounds))
+	var nginxConfigs []domain.NginxConfig
 	for _, in := range inbounds {
-		inCopy := dryRunACMECertFallback(in, certPaths)
-		var users []domain.User
-		if inCopy.Enabled {
-			users, err = s.store.ListActiveUsersForInbound(ctx, inCopy.ID, now)
+		if in.Enabled && in.HY2MasqueradeSiteID() != "" {
+			nginxConfigs, err = s.store.ListNginxConfigsByMachine(ctx, machineID)
 			if err != nil {
 				return err
 			}
+			break
 		}
-		inboundInputs = append(inboundInputs, compiler.InboundInput{
-			Inbound: inCopy,
-			Users:   users,
-		})
+	}
+	inboundInputs, err := compiler.LoadInboundInputs(ctx, s.store, inbounds, nginxConfigs, now, func(in domain.Inbound) domain.Inbound {
+		return dryRunACMECertFallback(in, certPaths)
+	})
+	if err != nil {
+		return err
 	}
 
 	_, err = s.dryRunCompiler().Compile(ctx, compiler.CompileInput{

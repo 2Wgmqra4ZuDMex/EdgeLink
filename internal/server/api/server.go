@@ -517,6 +517,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request, toke
 	formatRaw := firstNonEmpty(q.Get("format"), q.Get("target"), q.Get("flag"))
 	res, err := sub.Render(sub.RenderRequest{
 		User:                *user,
+		MasterKey:           s.cfg.MasterKey,
 		Token:               secondaryTok,
 		Entries:             entries,
 		Format:              sub.Format(formatRaw),
@@ -1753,6 +1754,10 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		SettingsJSON:  settingsJSON,
 		Enabled:       enabled,
 	}
+	if err := s.validateHY2Inbound(ctx, *in); err != nil {
+		writeDomainError(w, err)
+		return
+	}
 
 	machineTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, machineID)
 	if err != nil {
@@ -2023,6 +2028,10 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 	}
 
 	if err := s.checkInboundUniqueness(ctx, cur.MachineID, cur.ID, cur.Tag, cur.Listen, cur.ListenPort); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.validateHY2Inbound(ctx, *cur); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -2398,6 +2407,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name            string   `json:"name"`
 		InboundID       string   `json:"inbound_id"`
+		OutboundTag     string   `json:"outbound_tag"`
 		EntryMachineID  *string  `json:"entry_machine_id"`
 		ServerAddr      string   `json:"server_addr"`
 		ServerPort      int      `json:"server_port"`
@@ -2467,6 +2477,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	n := &domain.Node{
 		Name:            name,
 		InboundID:       inb.ID,
+		OutboundTag:     req.OutboundTag,
 		EntryMachineID:  entryMachineID,
 		ServerAddr:      serverAddr,
 		ServerPort:      req.ServerPort,
@@ -2500,6 +2511,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, id str
 	var req struct {
 		Name            *string   `json:"name"`
 		InboundID       *string   `json:"inbound_id"`
+		OutboundTag     *string   `json:"outbound_tag"`
 		EntryMachineID  *string   `json:"entry_machine_id"`
 		ServerAddr      *string   `json:"server_addr"`
 		ServerPort      *int      `json:"server_port"`
@@ -2547,6 +2559,9 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, id str
 			}
 			cur.EntryMachineID = &emid
 		}
+	}
+	if req.OutboundTag != nil {
+		cur.OutboundTag = *req.OutboundTag
 	}
 	if req.ServerAddr != nil {
 		addr := strings.TrimSpace(*req.ServerAddr)

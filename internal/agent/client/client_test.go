@@ -1518,6 +1518,177 @@ func TestClient_NginxApplyRollbackCertReloadAndControl(t *testing.T) {
 	<-runDone
 }
 
+func TestClient_NginxReconcilesAfterSingboxFailure(t *testing.T) {
+	baseline := &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{
+		Name: "site.conf", Content: "server { listen 80; }",
+	}}}
+	blocked := &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{
+		Name: "site.conf", Content: "server { listen 80; deny 192.0.2.1; }",
+	}}}
+	for _, tc := range []struct {
+		name     string
+		baseline *protocol.DesiredNginx
+		changed  *protocol.DesiredNginx
+	}{
+		{"RemoveBlacklistRule", baseline, blocked},
+		{"DisableLastSite", nil, baseline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := &mockDriver{}
+			var activeNginxSHA string
+			ng := &mockNginxManager{alive: true, applyFn: func(_ context.Context, desired *protocol.DesiredNginx, _ bool) (nginx.ApplyOutcome, error) {
+				sha := nginx.HashDesiredNginx(desired)
+				changed := sha != activeNginxSHA
+				activeNginxSHA = sha
+				return nginx.ApplyOutcome{Changed: changed, Reloaded: changed, Skipped: !changed, SHA256: sha}, nil
+			}}
+			fw := &mockFirewallMgr{}
+			var reconciledTunnels [][]protocol.DesiredTunnel
+			tunnels := &mockTunnelManager{reconcileFn: func(_ context.Context, desired []protocol.DesiredTunnel) error {
+				reconciledTunnels = append(reconciledTunnels, desired)
+				return nil
+			}}
+			cl, err := NewClient(Config{
+				ServerURL:    "http://127.0.0.1:1",
+				MachineToken: "test-machine",
+				DataDir:      t.TempDir(),
+				Nginx:        ng,
+				Firewall:     fw,
+				Tunnel:       tunnels,
+			}, drv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl.setActiveConn(nil, make(chan []byte, 1))
+			baselineCore := &protocol.DesiredSingbox{ConfigJSON: json.RawMessage(`{"inbounds":[]}`)}
+			baselineTunnels := []protocol.DesiredTunnel{{ID: "original"}}
+			baselineHops := []protocol.DesiredPortHop{{TargetPort: 8443}}
+			baselineFrame := protocol.SyncDesiredStatePayload{
+				DesiredVersion: 1, Nginx: tc.baseline, Singbox: baselineCore, Tunnels: baselineTunnels, PortHops: baselineHops,
+			}
+			if res := applyNginxTestFrame(t, cl, baselineFrame); res.Status != "applied" || res.AppliedVersion != 1 {
+				t.Fatalf("baseline apply result: %+v", res)
+			}
+
+			failedCore := &protocol.DesiredSingbox{ConfigJSON: json.RawMessage(`{"inbounds":[{"tag":"changed"}]}`)}
+			changedTunnels := []protocol.DesiredTunnel{{ID: "changed"}}
+			changedHops := []protocol.DesiredPortHop{{TargetPort: 9443}}
+			drv.applyErr = errors.New("sing-box apply failed")
+			res := applyNginxTestFrame(t, cl, protocol.SyncDesiredStatePayload{
+				DesiredVersion: 2, Nginx: tc.changed, Singbox: failedCore, Tunnels: changedTunnels, PortHops: changedHops,
+			})
+			if res.Status != "rolled_back" || res.AppliedVersion != 1 || res.ErrorMessage != drv.applyErr.Error() ||
+				res.Steps["nginx"].Status != "ok" || res.Steps["singbox"].Status != "failed" ||
+				res.Steps["tunnels"].Status != "ok" || res.Steps["firewall"].Status != "ok" {
+				t.Fatalf("failed frame apply result: %+v", res)
+			}
+			if ng.lastDesired != tc.changed {
+				t.Fatal("Nginx did not switch before sing-box failed")
+			}
+			if !reflect.DeepEqual(reconciledTunnels, [][]protocol.DesiredTunnel{baselineTunnels, changedTunnels, baselineTunnels}) ||
+				!reflect.DeepEqual(fw.calls, [][]protocol.DesiredPortHop{baselineHops, changedHops, baselineHops}) {
+				t.Fatalf("tunnel or port hop rollback differs: tunnels=%+v hops=%+v", reconciledTunnels, fw.calls)
+			}
+			raw, err := os.ReadFile(cl.statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state LocalState
+			if err := json.Unmarshal(raw, &state); err != nil {
+				t.Fatal(err)
+			}
+			if state.AppliedVersion != 1 || !bytes.Equal(state.SingboxConfig, baselineCore.ConfigJSON) ||
+				!reflect.DeepEqual(state.Tunnels, baselineTunnels) || !reflect.DeepEqual(state.PortHops, baselineHops) {
+				t.Fatalf("failed frame changed persisted Applied State: %+v", state)
+			}
+			if want := nginx.HashDesiredNginx(tc.changed); state.NginxSHA256 != want {
+				t.Errorf("failed frame persisted Nginx SHA %q, want active SHA %q", state.NginxSHA256, want)
+			}
+
+			drv.applyErr = nil
+			baselineFrame.DesiredVersion = 3
+			applyCalls := ng.applyCalls
+			res = applyNginxTestFrame(t, cl, baselineFrame)
+			if res.Status != "applied" || res.AppliedVersion != 3 || res.Steps["nginx"].Status != "ok" ||
+				ng.applyCalls != applyCalls+1 || ng.lastDesired != tc.baseline {
+				t.Fatalf("return to baseline must apply Nginx: result=%+v calls before=%d after=%d", res, applyCalls, ng.applyCalls)
+			}
+			baselineFrame.DesiredVersion = 4
+			res = applyNginxTestFrame(t, cl, baselineFrame)
+			if res.Status != "applied" || res.AppliedVersion != 4 || res.Steps["nginx"].Status != "skipped" ||
+				ng.applyCalls != applyCalls+1 {
+				t.Fatalf("unchanged frame must skip Nginx: result=%+v calls=%d", res, ng.applyCalls)
+			}
+			if res.Steps["singbox"].Status != "skipped" || drv.applyCalls != 2 || drv.reloadCalls != 0 || drv.stopCalls != 0 {
+				t.Fatalf("unexpected sing-box activity: step=%+v applies=%d reloads=%d stops=%d",
+					res.Steps["singbox"], drv.applyCalls, drv.reloadCalls, drv.stopCalls)
+			}
+		})
+	}
+}
+
+func TestClient_NginxReconcilesWithUnverifiedStartupState(t *testing.T) {
+	site := &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{
+		Name: "site.conf", Content: "server { listen 80; }",
+	}}}
+	for _, tc := range []struct {
+		name    string
+		desired *protocol.DesiredNginx
+		legacy  bool
+	}{
+		{"LegacySiteSHA", site, true},
+		{"LegacyEmptySHA", nil, true},
+		{"MissingState", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ng := &mockNginxManager{alive: true}
+			cl, err := NewClient(Config{
+				ServerURL: "http://127.0.0.1:1", MachineToken: "test-machine", DataDir: t.TempDir(), Nginx: ng,
+			}, &mockDriver{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.legacy {
+				raw, err := json.Marshal(LocalState{AppliedVersion: 1, NginxSHA256: nginx.HashDesiredNginx(tc.desired)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cl.statePath, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := cl.loadState(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cl.setActiveConn(nil, make(chan []byte, 1))
+			res := applyNginxTestFrame(t, cl, protocol.SyncDesiredStatePayload{DesiredVersion: 2, Nginx: tc.desired})
+			if res.Status != "applied" || ng.applyCalls != 1 {
+				t.Fatalf("first frame must reconcile Nginx: result=%+v calls=%d", res, ng.applyCalls)
+			}
+		})
+	}
+}
+
+func applyNginxTestFrame(t *testing.T, cl *Client, frame protocol.SyncDesiredStatePayload) protocol.ApplyResultPayload {
+	t.Helper()
+	cl.handleDesiredState(t.Context(), frame)
+	select {
+	case raw := <-cl.sendCh:
+		env, err := protocol.DecodeEnvelope(raw)
+		if err != nil || env.Type != protocol.TypeApplyResult {
+			t.Fatalf("want apply.result, got %s (err=%v)", raw, err)
+		}
+		res, err := protocol.DecodePayload[protocol.ApplyResultPayload](env)
+		if err != nil || res.DesiredVersion != frame.DesiredVersion {
+			t.Fatalf("unexpected apply.result: %+v (err=%v)", res, err)
+		}
+		return res
+	default:
+		t.Fatal("no apply.result")
+		return protocol.ApplyResultPayload{}
+	}
+}
+
 func TestClient_NginxOnlyMachineAndClearSHA(t *testing.T) {
 	hub := newMockHub(t)
 	dir := t.TempDir()

@@ -124,9 +124,10 @@ type Client struct {
 	dialer        *websocket.Dialer
 	telemetryFunc func(context.Context) protocol.HeartbeatTelemetryPayload
 
-	stateMu  sync.Mutex
-	state    LocalState
-	inFlight map[string]struct{}
+	stateMu       sync.Mutex
+	state         LocalState
+	nginxSHAKnown bool // Only trusted after reconciling Nginx in this run.
+	inFlight      map[string]struct{}
 
 	connMu     sync.Mutex
 	activeConn *websocket.Conn
@@ -878,15 +879,14 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
-	var nextNginxSHA string
 	if c.nginx != nil {
 		desiredNginxSHA := nginx.HashDesiredNginx(payload.Nginx)
 		c.stateMu.Lock()
 		curNginxSHA := c.state.NginxSHA256
+		nginxSHAKnown := c.nginxSHAKnown
 		c.stateMu.Unlock()
-		nextNginxSHA = curNginxSHA
 
-		nginxUnchanged := desiredNginxSHA == curNginxSHA && !certsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
+		nginxUnchanged := nginxSHAKnown && desiredNginxSHA == curNginxSHA && !certsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
 		if nginxUnchanged {
 			steps["nginx"] = protocol.ApplyStepResult{
 				Status:     "skipped",
@@ -894,9 +894,13 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			}
 		} else {
 			nginxStart := time.Now()
-			outcome, err := c.nginx.Apply(ctx, payload.Nginx, certsChanged)
+			outcome, err := c.nginx.Apply(ctx, payload.Nginx, certsChanged || !nginxSHAKnown)
 			dur := time.Since(nginxStart).Milliseconds()
 			if err != nil {
+				var rollbackErr *nginx.RollbackError
+				if errors.As(err, &rollbackErr) && rollbackErr.RollbackErr != nil {
+					c.rememberNginxSHA("", false)
+				}
 				stepStatus := "failed"
 				if outcome.RolledBack {
 					stepStatus = "rolled_back"
@@ -915,10 +919,12 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 				})
 				return
 			}
-			nextNginxSHA = outcome.SHA256
+			nextNginxSHA := outcome.SHA256
 			if nextNginxSHA == "" && outcome.Skipped && desiredNginxSHA != "" {
 				nextNginxSHA = desiredNginxSHA
 			}
+			// Later steps do not roll back Nginx, so record it before applying them.
+			c.rememberNginxSHA(nextNginxSHA, true)
 			stepStatus := "ok"
 			if outcome.Skipped {
 				stepStatus = "skipped"
@@ -1092,9 +1098,6 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	if payload.Singbox == nil {
 		c.stateMu.Lock()
 		c.state.AppliedVersion = payload.DesiredVersion
-		if c.nginx != nil {
-			c.state.NginxSHA256 = nextNginxSHA
-		}
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
 		}
@@ -1163,9 +1166,6 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 
 		c.stateMu.Lock()
 		c.state.AppliedVersion = payload.DesiredVersion
-		if c.nginx != nil {
-			c.state.NginxSHA256 = nextNginxSHA
-		}
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
 		}
@@ -1195,7 +1195,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	err := c.driver.ApplyConfig(ctx, payload.Singbox.ConfigJSON, desiredSHA)
 	dur := time.Since(applyStart).Milliseconds()
 	if err != nil {
-		// Rollback: revert pre-singbox subsystems and keep previous AppliedVersion, SingboxSHA256, SingboxConfig, and state.json intact.
+		// Roll back tunnels and port hops and keep the previous sing-box config and applied version.
 		rollbackPreSingbox()
 		steps["singbox"] = protocol.ApplyStepResult{
 			Status:     "failed",
@@ -1215,9 +1215,6 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	c.stateMu.Lock()
 	c.state.AppliedVersion = payload.DesiredVersion
 	c.state.SingboxSHA256 = desiredSHA
-	if c.nginx != nil {
-		c.state.NginxSHA256 = nextNginxSHA
-	}
 	if c.dnsMgr != nil {
 		c.state.DNSSHA256 = nextDNSSHA
 	}
@@ -1481,6 +1478,19 @@ func (c *Client) getAppliedVersion() int64 {
 	return c.state.AppliedVersion
 }
 
+func (c *Client) rememberNginxSHA(sha string, known bool) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	c.nginxSHAKnown = known
+	if c.state.NginxSHA256 == sha {
+		return
+	}
+	c.state.NginxSHA256 = sha
+	if err := c.persistStateLocked(); err != nil {
+		c.logf("client: persist Nginx digest: %v", err)
+	}
+}
+
 func (c *Client) loadState() error {
 	data, err := os.ReadFile(c.statePath)
 	if err != nil {
@@ -1504,6 +1514,8 @@ func (c *Client) loadState() error {
 	}
 	c.stateMu.Lock()
 	c.state = loaded
+	// Older agents could persist a digest that no longer matched the running Nginx config.
+	c.nginxSHAKnown = false
 	c.stateMu.Unlock()
 	return nil
 }

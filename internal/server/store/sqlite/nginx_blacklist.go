@@ -250,7 +250,7 @@ func checkBlacklistReplacement(ctx context.Context, tx *sql.Tx, old, next *domai
 }
 
 func readBlacklistSite(ctx context.Context, tx *sql.Tx, siteID string) (*domain.NginxConfig, error) {
-	cfg, err := scanNginxConfig(tx.QueryRowContext(ctx, `SELECT `+nginxConfigSelectCols+` FROM nginx_configs WHERE id = ?`, siteID))
+	cfg, err := readNginxSite(ctx, tx, siteID)
 	if err != nil {
 		return nil, translateErr(err, false)
 	}
@@ -267,11 +267,19 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 		return view, err
 	}
 	defer tx.Rollback()
-	cfg, err := readBlacklistSite(ctx, tx, siteID)
+	cfg, err := readNginxSite(ctx, tx, siteID)
 	if err != nil {
 		return view, err
 	}
 	view.MachineID, view.SiteVersion = cfg.MachineID, cfg.Version
+	view.ManualSupported = cfg.SupportsNginxBlacklist()
+	view.AutoSupported = cfg.SupportsNginxAutoBlacklist()
+	view.AutoLogEnabled = cfg.NginxAutoBlacklistLogEnabled()
+	view.AutoEnabled = cfg.AutoBlacklist.Enabled
+	view.AutoAllowlist = append([]string{}, cfg.AutoBlacklist.Allowlist...)
+	if !view.ManualSupported {
+		return view, nil
+	}
 	policy, err := readNginxBlacklistPolicy(cfg)
 	if err != nil {
 		return view, err
@@ -320,6 +328,17 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 		entry.OutsideAllowlist = view.AllowOnly && allow.covering(prefix, "") == ""
 		view.Entries = append(view.Entries, entry)
 	}
+	for _, entry := range cfg.AutoBlacklist.Entries {
+		if entry.ExpiresAt != nil && !entry.ExpiresAt.After(now) {
+			view.ExpirationPending++
+		}
+		_, prefix := blacklistAddress(entry.Address)
+		if overlap := deny.overlap(prefix, ""); overlap != "" {
+			entry.OtherDenies = []string{overlap}
+		}
+		entry.OutsideAllowlist = view.AllowOnly && allow.covering(prefix, "") == ""
+		view.Entries = append(view.Entries, entry)
+	}
 	return view, nil
 }
 
@@ -360,6 +379,25 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 		(change.SiteVersion != nil && cfg.Version != *change.SiteVersion) {
 		return "", fmt.Errorf("%w: 站点或黑名单已变化，请刷新后重新确认", domain.ErrConflict)
 	}
+	if change.Auto {
+		if !change.Remove {
+			return "", domain.ErrInvalidInput
+		}
+		auto := &cfg.AutoBlacklist
+		before := len(auto.Entries)
+		auto.Entries = slices.DeleteFunc(auto.Entries, func(entry domain.NginxBlacklistEntry) bool { return entry.Address == address })
+		if before == len(auto.Entries) {
+			return "", nil
+		}
+		if change.AutoAllow && !slices.Contains(auto.Allowlist, address) {
+			if len(auto.Allowlist) >= maxNginxBlacklistEntries {
+				return "", fmt.Errorf("%w: 自动拉黑白名单最多 200 条", domain.ErrInvalidInput)
+			}
+			auto.Allowlist = append(auto.Allowlist, address)
+			slices.Sort(auto.Allowlist)
+		}
+		return cfg.MachineID, writeAutoBlacklist(ctx, tx, cfg, now)
+	}
 	policy, err := readNginxBlacklistPolicy(cfg)
 	if err != nil {
 		return "", err
@@ -378,7 +416,12 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 		if exists {
 			return "", fmt.Errorf("%w: address is already on the blacklist", domain.ErrConflict)
 		}
-		if len(blacklistAddresses(policy.deny)) >= maxNginxBlacklistEntries {
+		_, prefix := blacklistAddress(address)
+		cfg.AutoBlacklist.Entries = slices.DeleteFunc(cfg.AutoBlacklist.Entries, func(entry domain.NginxBlacklistEntry) bool {
+			addr, err := netip.ParseAddr(entry.Address)
+			return err == nil && prefix.Contains(addr)
+		})
+		if len(blacklistAddresses(policy.deny))+len(cfg.AutoBlacklist.Entries) >= maxNginxBlacklistEntries {
 			return "", nginxBlacklistLimitError()
 		}
 		policy.deny = append(policy.deny, address)
@@ -387,7 +430,11 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 	if err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE nginx_configs SET template_vars_json = ?, version = version + 1, updated_at = ? WHERE id = ?`, vars, toUnixNano(now), siteID); err != nil {
+	autoRaw, err := json.Marshal(cfg.AutoBlacklist)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE nginx_configs SET template_vars_json = ?, auto_blacklist_json = ?, version = version + 1, updated_at = ? WHERE id = ?`, vars, string(autoRaw), toUnixNano(now), siteID); err != nil {
 		return "", err
 	}
 	if change.Remove {

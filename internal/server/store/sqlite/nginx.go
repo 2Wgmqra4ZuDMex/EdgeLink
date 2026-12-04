@@ -13,7 +13,8 @@ import (
 	"edgelink/internal/domain"
 )
 
-const nginxConfigSelectCols = `id, machine_id, kind, name, domains, listen_ports, certificate_id, template_id, template_vars_json, raw_content, enabled, version, created_at, updated_at`
+const nginxConfigBaseCols = `id, machine_id, kind, name, domains, listen_ports, certificate_id, template_id, template_vars_json, raw_content, enabled, version, created_at, updated_at`
+const nginxConfigSelectCols = nginxConfigBaseCols + `, auto_blacklist_json`
 
 func marshalIntSlice(items []int) (string, error) {
 	if items == nil {
@@ -60,6 +61,7 @@ func scanNginxConfig(sc scanner) (*domain.NginxConfig, error) {
 		enabledInt int
 		createdNs  int64
 		updatedNs  int64
+		autoRaw    string
 	)
 	if err := sc.Scan(
 		&c.ID,
@@ -76,6 +78,7 @@ func scanNginxConfig(sc scanner) (*domain.NginxConfig, error) {
 		&c.Version,
 		&createdNs,
 		&updatedNs,
+		&autoRaw,
 	); err != nil {
 		return nil, err
 	}
@@ -93,6 +96,9 @@ func scanNginxConfig(sc scanner) (*domain.NginxConfig, error) {
 	c.Enabled = intToBool(enabledInt)
 	c.CreatedAt = int64ToTime(createdNs)
 	c.UpdatedAt = int64ToTime(updatedNs)
+	if err := json.Unmarshal([]byte(autoRaw), &c.AutoBlacklist); err != nil {
+		return nil, fmt.Errorf("sqlite: decode automatic nginx blacklist: %w", err)
+	}
 	return &c, nil
 }
 
@@ -197,7 +203,7 @@ func (s *Store) createNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 
 	_, err = db.ExecContext(
 		ctx,
-		`INSERT INTO nginx_configs (`+nginxConfigSelectCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO nginx_configs (`+nginxConfigBaseCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		cfg.ID,
 		cfg.MachineID,
 		cfg.Kind,
@@ -338,10 +344,21 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 			return err
 		}
 	}
+	cfg.AutoBlacklist = old.AutoBlacklist
+	if cfg.MachineID != old.MachineID || !cfg.SupportsNginxAutoBlacklist() {
+		cfg.AutoBlacklist.Enabled = false
+		cfg.AutoBlacklist.Entries = nil
+	} else if !cfg.Enabled {
+		cfg.AutoBlacklist.Entries = nil
+	}
+	autoRaw, err := json.Marshal(cfg.AutoBlacklist)
+	if err != nil {
+		return err
+	}
 	err = tx.QueryRowContext(
 		ctx,
 		`UPDATE nginx_configs
-		 SET machine_id = ?, kind = ?, name = ?, domains = ?, listen_ports = ?, certificate_id = ?, template_id = ?, template_vars_json = ?, raw_content = ?, enabled = ?, version = version + 1, updated_at = ?
+		 SET machine_id = ?, kind = ?, name = ?, domains = ?, listen_ports = ?, certificate_id = ?, template_id = ?, template_vars_json = ?, raw_content = ?, enabled = ?, auto_blacklist_json = ?, version = version + 1, updated_at = ?
 		 WHERE id = ?
 		 RETURNING version`,
 		cfg.MachineID,
@@ -354,6 +371,7 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 		cfg.TemplateVarsJSON,
 		cfg.RawContent,
 		boolToInt(cfg.Enabled),
+		string(autoRaw),
 		toUnixNano(cfg.UpdatedAt),
 		cfg.ID,
 	).Scan(&cfg.Version)

@@ -62,7 +62,8 @@ type LocalState struct {
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
 
 	// Certificate batch from an Nginx reload ahead of the applied version.
-	NginxCertsSHA256 string `json:"nginx_certs_sha256,omitempty"`
+	NginxCertsSHA256 string                                   `json:"nginx_certs_sha256,omitempty"`
+	NginxAutoLogs    map[string]nginx.AutoBlacklistLogBinding `json:"nginx_auto_logs,omitempty"`
 }
 
 // OpsExecutor handles ephemeral Web PTY and reverse SSH operations sessions.
@@ -472,15 +473,16 @@ func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
 	ngVer := c.queryNginxVersion(sessCtx)
 	ubVer := c.queryUnboundVersion(sessCtx)
 	hello := protocol.AuthHelloPayload{
-		MachineToken:   c.cfg.MachineToken,
-		AgentVersion:   c.cfg.AgentVersion,
-		Hostname:       c.cfg.Hostname,
-		OS:             runtime.GOOS,
-		Arch:           runtime.GOARCH,
-		NginxVersion:   ngVer,
-		SingboxVersion: sbVer,
-		UnboundVersion: ubVer,
-		AppliedVersion: c.getAppliedVersion(),
+		MachineToken:       c.cfg.MachineToken,
+		AgentVersion:       c.cfg.AgentVersion,
+		NginxAutoBlacklist: c.nginx != nil,
+		Hostname:           c.cfg.Hostname,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		NginxVersion:       ngVer,
+		SingboxVersion:     sbVer,
+		UnboundVersion:     ubVer,
+		AppliedVersion:     c.getAppliedVersion(),
 	}
 	helloEnv, err := protocol.NewEnvelope(protocol.TypeAuthHello, c.getMachineID(), hello)
 	if err != nil {
@@ -895,6 +897,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		nginxCertsChanged := certsSHA != "" && certsSHA != curNginxCertsSHA
 
 		nginxUnchanged := desiredNginxSHA == curNginxSHA && !nginxCertsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
+		logBindingsReady := nginxUnchanged
 		if nginxUnchanged {
 			steps["nginx"] = protocol.ApplyStepResult{
 				Status:     "skipped",
@@ -908,6 +911,10 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 				stepStatus := "failed"
 				if outcome.RolledBack {
 					stepStatus = "rolled_back"
+				}
+				var rollback *nginx.RollbackError
+				if !outcome.RolledBack || (errors.As(err, &rollback) && rollback.RollbackErr != nil) {
+					c.bindNginxAutoLogs(nil)
 				}
 				steps["nginx"] = protocol.ApplyStepResult{
 					Status:     stepStatus,
@@ -949,6 +956,12 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 				Status:     stepStatus,
 				DurationMS: dur,
 			}
+			logBindingsReady = outcome.Skipped || outcome.Reloaded
+		}
+		if logBindingsReady {
+			c.bindNginxAutoLogs(payload.Nginx)
+		} else {
+			c.bindNginxAutoLogs(nil)
 		}
 	}
 
@@ -1340,6 +1353,9 @@ func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlAc
 		summaryCtx := c.opsParentContext(ctx)
 		go c.handleNginxLogSummaryAction(summaryCtx, act)
 		return
+	case protocol.NginxAutoBlacklistLogAction:
+		go c.handleNginxAutoBlacklistLog(ctx, act)
+		return
 	default:
 		ack.Success = false
 		ack.Message = fmt.Sprintf("unsupported control action %q", act.Action)
@@ -1543,7 +1559,8 @@ type localStateEnvelope struct {
 	Tunnels        []protocol.DesiredTunnel        `json:"tunnels,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
 
-	NginxCertsSHA256 string `json:"nginx_certs_sha256,omitempty"`
+	NginxCertsSHA256 string                                   `json:"nginx_certs_sha256,omitempty"`
+	NginxAutoLogs    map[string]nginx.AutoBlacklistLogBinding `json:"nginx_auto_logs,omitempty"`
 }
 
 func (c *Client) persistStateLocked() error {
@@ -1560,6 +1577,7 @@ func (c *Client) persistStateLocked() error {
 		PendingTraffic: c.state.PendingTraffic,
 
 		NginxCertsSHA256: c.state.NginxCertsSHA256,
+		NginxAutoLogs:    c.state.NginxAutoLogs,
 	}
 	data, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {

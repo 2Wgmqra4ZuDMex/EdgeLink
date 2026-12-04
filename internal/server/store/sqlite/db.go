@@ -288,6 +288,17 @@ func migrateThrough(ctx context.Context, db *sql.DB, lastVersion int) error {
 			name:    "nginx_blacklist_confirmation_v11",
 			apply:   retainRetiredBlacklistMigration,
 		},
+		{
+			version: 12,
+			name:    "nginx_auto_blacklist_v12",
+			apply: func(ctx context.Context, tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, nginxConfigSchemaSQL); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `ALTER TABLE nginx_configs ADD COLUMN auto_blacklist_json TEXT NOT NULL DEFAULT '{}'`)
+				return err
+			},
+		},
 	}
 
 	for _, m := range migrations {
@@ -817,6 +828,27 @@ func unmarshalStringSlice(raw string) ([]string, error) {
 	return out, nil
 }
 
+const nginxConfigSchemaSQL = `
+-- 6. nginx_configs
+CREATE TABLE IF NOT EXISTS nginx_configs (
+	id                 TEXT PRIMARY KEY,
+	machine_id         TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+	kind               TEXT NOT NULL,
+	name               TEXT NOT NULL,
+	domains            TEXT NOT NULL DEFAULT '[]',
+	listen_ports       TEXT NOT NULL DEFAULT '[]',
+	certificate_id     TEXT NULL REFERENCES certificates(id) ON DELETE SET NULL,
+	template_id        TEXT NOT NULL DEFAULT '',
+	template_vars_json TEXT NOT NULL DEFAULT '{}',
+	raw_content        TEXT NOT NULL DEFAULT '',
+	enabled            INTEGER NOT NULL DEFAULT 1,
+	version            INTEGER NOT NULL DEFAULT 1,
+	created_at         INTEGER NOT NULL,
+	updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_nginx_configs_machine ON nginx_configs(machine_id);
+`
+
 const initialSchemaSQL = `
 -- 1. admin_config
 CREATE TABLE IF NOT EXISTS admin_config (
@@ -912,24 +944,7 @@ CREATE TABLE IF NOT EXISTS cert_deployments (
 CREATE INDEX IF NOT EXISTS idx_cert_deployments_cert ON cert_deployments(certificate_id);
 CREATE INDEX IF NOT EXISTS idx_cert_deployments_machine ON cert_deployments(target_machine_id);
 
--- 6. nginx_configs
-CREATE TABLE IF NOT EXISTS nginx_configs (
-	id                 TEXT PRIMARY KEY,
-	machine_id         TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
-	kind               TEXT NOT NULL,
-	name               TEXT NOT NULL,
-	domains            TEXT NOT NULL DEFAULT '[]',
-	listen_ports       TEXT NOT NULL DEFAULT '[]',
-	certificate_id     TEXT NULL REFERENCES certificates(id) ON DELETE SET NULL,
-	template_id        TEXT NOT NULL DEFAULT '',
-	template_vars_json TEXT NOT NULL DEFAULT '{}',
-	raw_content        TEXT NOT NULL DEFAULT '',
-	enabled            INTEGER NOT NULL DEFAULT 1,
-	version            INTEGER NOT NULL DEFAULT 1,
-	created_at         INTEGER NOT NULL,
-	updated_at         INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_nginx_configs_machine ON nginx_configs(machine_id);
+` + nginxConfigSchemaSQL + `
 
 -- 7. inbounds
 CREATE TABLE IF NOT EXISTS inbounds (

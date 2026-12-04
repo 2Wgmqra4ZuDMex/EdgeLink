@@ -157,6 +157,9 @@ type Store interface {
 	ListNginxBlacklist(ctx context.Context, siteID string) (NginxBlacklistView, error)
 	ChangeNginxBlacklist(ctx context.Context, siteID string, change NginxBlacklistChange) (string, error)
 	ExpireNginxBlacklist(ctx context.Context, now time.Time) ([]string, error)
+	SetNginxAutoBlacklist(ctx context.Context, siteID, machineID string, siteVersion int64, enabled *bool, allowlist *[]string) (bool, error)
+	ListNginxAutoBlacklistSites(ctx context.Context) ([]NginxConfig, error)
+	SweepNginxAutoBlacklist(ctx context.Context, machineID string, now time.Time, candidates []NginxAutoBlacklistCandidates) (bool, error)
 
 	// Alerting
 	CreateAlertChannel(ctx context.Context, ch *AlertChannel) error

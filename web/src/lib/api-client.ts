@@ -701,9 +701,13 @@ export const api = {
       request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, {
         method: "POST", body: JSON.stringify(payload),
       }),
-    removeBlacklistEntry: (id: string, payload: { address: string; machine_id: string; site_version: number }) =>
+    removeBlacklistEntry: (id: string, payload: { address: string; machine_id: string; site_version: number; automatic?: boolean; auto_allow?: boolean }) =>
       request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, {
         method: "DELETE", body: JSON.stringify(payload),
+      }),
+    setAutoBlacklist: (id: string, payload: { machine_id: string; site_version: number; auto_enabled?: boolean; auto_allowlist?: string[] }) =>
+      request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, {
+        method: "PATCH", body: JSON.stringify(payload),
       }),
     list: (params?: { machine_id?: string; kind?: NginxKind }) => {
       const search = new URLSearchParams();

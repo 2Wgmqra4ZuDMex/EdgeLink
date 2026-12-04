@@ -58,15 +58,16 @@ type Envelope struct {
 
 // AuthHelloPayload is sent by an edge node upon opening the WebSocket connection.
 type AuthHelloPayload struct {
-	MachineToken   string `json:"machine_token"`
-	AgentVersion   string `json:"agent_version"`
-	Hostname       string `json:"hostname"`
-	OS             string `json:"os"`
-	Arch           string `json:"arch"`
-	NginxVersion   string `json:"nginx_version,omitempty"`
-	SingboxVersion string `json:"singbox_version,omitempty"`
-	UnboundVersion string `json:"unbound_version,omitempty"`
-	AppliedVersion int64  `json:"applied_version"`
+	MachineToken       string `json:"machine_token"`
+	AgentVersion       string `json:"agent_version"`
+	Hostname           string `json:"hostname"`
+	OS                 string `json:"os"`
+	Arch               string `json:"arch"`
+	NginxVersion       string `json:"nginx_version,omitempty"`
+	SingboxVersion     string `json:"singbox_version,omitempty"`
+	UnboundVersion     string `json:"unbound_version,omitempty"`
+	AppliedVersion     int64  `json:"applied_version"`
+	NginxAutoBlacklist bool   `json:"nginx_auto_blacklist,omitempty"`
 }
 
 // AuthWelcomePayload is returned by the center node after authenticating AuthHello.
@@ -123,10 +124,24 @@ type DesiredNginxFile struct {
 
 // DesiredNginx groups Nginx site, stream, and snippet files with reload policy.
 type DesiredNginx struct {
-	Sites        []DesiredNginxFile `json:"sites,omitempty"`
-	Streams      []DesiredNginxFile `json:"streams,omitempty"`
-	Snippets     []DesiredNginxFile `json:"snippets,omitempty"`
-	ReloadPolicy string             `json:"reload_policy,omitempty"`
+	Sites             []DesiredNginxFile               `json:"sites,omitempty"`
+	Streams           []DesiredNginxFile               `json:"streams,omitempty"`
+	Snippets          []DesiredNginxFile               `json:"snippets,omitempty"`
+	ReloadPolicy      string                           `json:"reload_policy,omitempty"`
+	AutoBlacklistLogs map[string]NginxAutoBlacklistLog `json:"auto_blacklist_logs,omitempty"`
+}
+
+type NginxAutoBlacklistLog struct {
+	File string `json:"file"`
+	Key  string `json:"key"`
+}
+
+const NginxAutoBlacklistLogAction = "nginx_auto_blacklist_log"
+
+// NginxAutoBlacklistLogCount reports only matched 444 responses, by path class.
+type NginxAutoBlacklistLogCount struct {
+	IP      string         `json:"ip"`
+	Classes map[string]int `json:"classes"`
 }
 
 // DesiredDNS describes local recursive DNS configuration for an edge node.
@@ -139,17 +154,17 @@ type DesiredDNS struct {
 
 // DesiredTunnel describes a point-to-point reverse tunnel specification for an edge node.
 type DesiredTunnel struct {
-	ID             string   `json:"id"`
-	Role           string   `json:"role"`
-	Transport      string   `json:"transport"`
-	Endpoint       string   `json:"endpoint"`
-	BindAddr       string   `json:"bind_addr,omitempty"`
-	LocalPort      int      `json:"local_port"`
-	TargetAddr     string   `json:"target_addr"`
-	Secret         string   `json:"secret"`
-	Protocols      []string `json:"protocols,omitempty"`
-	TLSServerName  string   `json:"tls_server_name,omitempty"`
-	TLSFingerprint string   `json:"tls_fingerprint,omitempty"`
+	ID                string   `json:"id"`
+	Role              string   `json:"role"`
+	Transport         string   `json:"transport"`
+	Endpoint          string   `json:"endpoint"`
+	BindAddr          string   `json:"bind_addr,omitempty"`
+	LocalPort         int      `json:"local_port"`
+	TargetAddr        string   `json:"target_addr"`
+	Secret            string   `json:"secret"`
+	Protocols         []string `json:"protocols,omitempty"`
+	TLSServerName     string   `json:"tls_server_name,omitempty"`
+	TLSFingerprint    string   `json:"tls_fingerprint,omitempty"`
 	CertPath          string   `json:"cert_path,omitempty"`
 	KeyPath           string   `json:"key_path,omitempty"`
 	TLSInsecure       *bool    `json:"tls_insecure,omitempty"`

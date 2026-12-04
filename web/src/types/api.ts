@@ -1139,7 +1139,7 @@ export interface AccessLogSummary {
 
 export interface NginxBlacklistEntry {
   address: string;
-  source: "manual" | "historical";
+  source: "manual" | "historical" | "automatic";
   actor?: string;
   note?: string;
   added_at?: string;
@@ -1154,6 +1154,11 @@ export interface NginxBlacklistView {
   expiration_pending: number;
   entries: NginxBlacklistEntry[];
   allow_only: boolean;
+  manual_supported: boolean;
+  auto_enabled: boolean;
+  auto_log_enabled: boolean;
+  auto_status: "ready" | "offline" | "unsupported" | "upgrade_required";
+  auto_allowlist: string[];
   dispatched?: boolean;
   machine_sync: {
     state: "reported" | "heartbeat_reported" | "pending" | "offline" | "failed" | "rolled_back" | "rollback_failed" | "compile_failed" | "delivery_failed";

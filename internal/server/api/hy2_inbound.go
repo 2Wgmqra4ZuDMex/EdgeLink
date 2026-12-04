@@ -6,10 +6,78 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"edgelink/internal/domain"
 	"edgelink/internal/server/compiler"
 )
+
+// checkHY2StatsTagConflicts keeps legacy inbound tags distinct from line scopes.
+// On a node save, pendingNodeID is the line that has not yet been stored.
+func (s *Server) checkHY2StatsTagConflicts(ctx context.Context, existing []domain.Inbound, candidate domain.Inbound, pendingNodeID string) error {
+	check := func(source domain.Inbound, legacyTag, newLineID string) error {
+		if source.Protocol != domain.ProtocolHysteria2 {
+			return nil
+		}
+		lineID, ok := strings.CutPrefix(legacyTag, strings.TrimSpace(source.Tag)+"::")
+		if !ok || lineID == "" || strings.Contains(lineID, "::") {
+			return nil
+		}
+		if lineID != newLineID {
+			if source.ID == "" {
+				return nil
+			}
+			lines, err := s.store.ListOutboundNodesForInbound(ctx, source.ID)
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(lines, func(line domain.Node) bool { return line.ID == lineID }) {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: 入站标签 %q 与 HY2 入站 %q 的线路统计名称冲突", domain.ErrConflict, legacyTag, source.Tag)
+	}
+
+	for _, other := range existing {
+		if other.MachineID != candidate.MachineID || (candidate.ID != "" && other.ID == candidate.ID) {
+			continue
+		}
+		if err := check(candidate, strings.TrimSpace(other.Tag), pendingNodeID); err != nil {
+			return err
+		}
+		if pendingNodeID == "" {
+			if err := check(other, strings.TrimSpace(candidate.Tag), ""); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// lockHY2NodeStatsTag checks the line under the same machine lock as inbound saves.
+func (s *Server) lockHY2NodeStatsTag(ctx context.Context, in *domain.Inbound, node *domain.Node) (func(), error) {
+	if in == nil || strings.TrimSpace(node.OutboundTag) == "" {
+		return func() {}, nil
+	}
+	unlock := s.lockChainKeys("machine:" + in.MachineID)
+	latest, err := s.store.GetInbound(ctx, in.ID)
+	if err == nil && latest.MachineID != in.MachineID {
+		err = fmt.Errorf("%w: 入站所属机器已变更，请重试", domain.ErrConflict)
+	}
+	if err == nil && latest.Protocol == domain.ProtocolHysteria2 {
+		var existing []domain.Inbound
+		existing, err = s.store.ListInboundsByMachine(ctx, latest.MachineID)
+		if err == nil {
+			err = s.checkHY2StatsTagConflicts(ctx, existing, *latest, node.ID)
+		}
+	}
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
 
 func (s *Server) validateHY2Inbound(ctx context.Context, in domain.Inbound) error {
 	if in.Protocol != domain.ProtocolHysteria2 {

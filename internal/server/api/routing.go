@@ -129,6 +129,10 @@ func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "tag is required")
 		return
 	}
+	if err := validateBuiltinOutboundTag(tag); err != nil {
+		writeDomainError(w, err)
+		return
+	}
 	if !isValidOutboundType(req.Type) {
 		writeJSONError(w, http.StatusBadRequest, "invalid outbound type")
 		return
@@ -223,6 +227,12 @@ func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request, id
 		if tag == "" {
 			writeJSONError(w, http.StatusBadRequest, "tag must not be empty")
 			return
+		}
+		if tag != cur.Tag {
+			if err := validateBuiltinOutboundTag(tag); err != nil {
+				writeDomainError(w, err)
+				return
+			}
 		}
 		cur.Tag = tag
 	}
@@ -1812,6 +1822,9 @@ func resolveAutoTunnelOutboundTag(explicit string, targetMachine domain.Machine,
 		baseName = "nat"
 	}
 	baseTag := baseName + "-" + shortProto
+	if err := validateBuiltinOutboundTag(baseTag); err != nil {
+		return "", err
+	}
 	isReserved := func(tag string) bool {
 		switch strings.ToLower(strings.TrimSpace(tag)) {
 		case "direct", "block", "reject":

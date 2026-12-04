@@ -670,7 +670,7 @@ func (s *Server) buildChainPlan(ctx context.Context, req chainRequest, isPreview
 			}
 			targetInb = *found
 		} else if req.LandingInbound != nil {
-			created, err := s.buildChainLandingInbound(landMach.ID, landInbounds, req.LandingInbound, plan.chainID)
+			created, err := s.buildChainLandingInbound(ctx, landMach.ID, landInbounds, req.LandingInbound, plan.chainID)
 			if err != nil {
 				return nil, err
 			}
@@ -1472,6 +1472,7 @@ func (s *Server) executeChainPlan(ctx context.Context, plan *chainPlan) (*chainP
 // ============================================================================
 
 func (s *Server) buildChainLandingInbound(
+	ctx context.Context,
 	machineID string,
 	existingInbounds []domain.Inbound,
 	li *wizardLandingInboundInput,
@@ -1550,7 +1551,7 @@ func (s *Server) buildChainLandingInbound(
 		return domain.Inbound{}, fmt.Errorf("%w: landing_inbound tls_mode %q not supported for auto-create", domain.ErrInvalidInput, tlsMode)
 	}
 
-	if err := checkPlannedInboundConflicts(existingInbounds, inb); err != nil {
+	if err := s.checkPlannedInboundConflicts(ctx, existingInbounds, inb); err != nil {
 		return domain.Inbound{}, err
 	}
 	return inb, nil
@@ -2089,10 +2090,20 @@ func removeRelayUserFromInbound(inb domain.Inbound, cred string) (domain.Inbound
 	return out, true, nil
 }
 
+func validateBuiltinOutboundTag(tag string) error {
+	if strings.HasPrefix(tag, "@builtin/") {
+		return fmt.Errorf("%w: %q 这是系统保留名", domain.ErrInvalidInput, tag)
+	}
+	return nil
+}
+
 func validateChainOutboundTag(tag string, usedTags map[string]struct{}, entryID string) error {
 	trimmed := strings.TrimSpace(tag)
 	if trimmed == "" {
 		return fmt.Errorf("%w: outbound tag must not be empty", domain.ErrInvalidInput)
+	}
+	if err := validateBuiltinOutboundTag(trimmed); err != nil {
+		return err
 	}
 	switch strings.ToLower(trimmed) {
 	case "direct", "block", "reject":

@@ -2723,15 +2723,7 @@ func (s *Server) loadExistingMachineInbounds(ctx context.Context, plan *wizardPl
 }
 
 func (s *Server) checkPlannedInboundConflicts(ctx context.Context, existing []domain.Inbound, candidate domain.Inbound) error {
-	for _, in := range existing {
-		if in.Tag == candidate.Tag {
-			return fmt.Errorf("%w: inbound tag %q already exists on machine %s", domain.ErrConflict, candidate.Tag, candidate.MachineID)
-		}
-		if in.Listen == candidate.Listen && in.ListenPort == candidate.ListenPort {
-			return fmt.Errorf("%w: inbound %s:%d already bound on machine %s", domain.ErrConflict, candidate.Listen, candidate.ListenPort, candidate.MachineID)
-		}
-	}
-	if err := s.checkHY2StatsTagConflicts(ctx, existing, candidate, ""); err != nil {
+	if err := s.checkInboundConflicts(ctx, existing, candidate); err != nil {
 		return err
 	}
 	if candidate.Enabled && candidate.Protocol == domain.ProtocolHysteria2 {

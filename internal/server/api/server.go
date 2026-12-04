@@ -2166,6 +2166,10 @@ func (s *Server) checkInboundUniqueness(ctx context.Context, candidate domain.In
 	if err != nil {
 		return err
 	}
+	return s.checkInboundConflicts(ctx, existing, candidate)
+}
+
+func (s *Server) checkInboundConflicts(ctx context.Context, existing []domain.Inbound, candidate domain.Inbound) error {
 	for _, in := range existing {
 		if candidate.ID != "" && in.ID == candidate.ID {
 			continue

@@ -1818,13 +1818,10 @@ func resolveAutoTunnelOutboundTag(explicit string, targetMachine domain.Machine,
 		shortProto = "vless"
 	}
 	baseName := strings.TrimSpace(targetMachine.Name)
-	if baseName == "" {
+	if baseName == "" || validateBuiltinOutboundTag(baseName) != nil {
 		baseName = "nat"
 	}
 	baseTag := baseName + "-" + shortProto
-	if err := validateBuiltinOutboundTag(baseTag); err != nil {
-		return "", err
-	}
 	isReserved := func(tag string) bool {
 		switch strings.ToLower(strings.TrimSpace(tag)) {
 		case "direct", "block", "reject":

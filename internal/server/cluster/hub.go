@@ -199,14 +199,6 @@ type telemetryUpdaterStore interface {
 	UpdateMachineTelemetry(ctx context.Context, id string, status domain.MachineStatus, telemetryJSON string, lastSeenAt time.Time) (int64, error)
 }
 
-type statusUpdaterStore interface {
-	UpdateMachineStatus(ctx context.Context, id string, status domain.MachineStatus, lastSeenAt time.Time) error
-}
-
-type capabilitiesUpdaterStore interface {
-	UpdateMachineCapabilitiesAndStatus(ctx context.Context, id, capabilitiesJSON string, status domain.MachineStatus, lastSeenAt time.Time) error
-}
-
 type detailedTrafficStore interface {
 	RecordTrafficBatchDetailed(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []domain.TrafficUsageRecord) (bool, []string, error)
 }
@@ -233,6 +225,13 @@ type agentConn struct {
 	lastHeartbeatResyncDesired int64
 	lastHeartbeatResyncAt      time.Time
 	heartbeatResyncStreak      int
+	runtimeMu                  sync.Mutex
+	confirmedVersion           int64
+	heartbeatVersion           int64
+	centerFailure              *domain.MachineSyncStatus
+	centerFailureVersion       int64
+	edgeFailure                *domain.MachineSyncStatus
+	edgeFailureVersion         int64
 }
 
 func (c *agentConn) recordPush(desiredVer int64, now time.Time) {
@@ -680,15 +679,7 @@ func (h *Hub) unregisterConn(machineID, connID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
-	if su, ok := h.store.(statusUpdaterStore); ok {
-		_ = su.UpdateMachineStatus(ctx, machineID, domain.MachineStatusOffline, now)
-		return
-	}
-	m, err := h.store.GetMachine(ctx, machineID)
-	if err != nil || m == nil {
-		return
-	}
-	_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOffline, m.TelemetryJSON, now, m.LastError)
+	_ = h.store.UpdateMachineStatus(ctx, machineID, domain.MachineStatusOffline, now)
 }
 
 // TunnelSalamanderReady uses only the current authenticated connections.
@@ -800,22 +791,91 @@ func (h *Hub) persistAuthHelloMachineState(machineID string, hello protocol.Auth
 	}
 
 	now := time.Now().UTC()
-	if cu, ok := h.store.(capabilitiesUpdaterStore); ok {
-		if err := cu.UpdateMachineCapabilitiesAndStatus(ctx, machineID, string(capBytes), domain.MachineStatusOnline, now); err == nil {
-			return
+	if err := h.store.UpdateMachineCapabilitiesAndStatus(ctx, machineID, string(capBytes), domain.MachineStatusOnline, now); err != nil {
+		h.logger.Printf("hub: record auth capabilities for %s: %v", machineID, err)
+		if statusErr := h.store.UpdateMachineStatus(ctx, machineID, domain.MachineStatusOnline, now); statusErr != nil {
+			h.logger.Printf("hub: record auth online status for %s: %v", machineID, statusErr)
 		}
 	}
+}
 
-	m, err := h.store.GetMachine(ctx, machineID)
-	if err != nil || m == nil {
+// MachineSyncStatus reports the current connection's whole-machine exchange.
+// Failures for the target version on this connection take priority, followed
+// by an apply receipt and then a matching heartbeat. The handshake version is
+// only used to decide whether to send configuration.
+// Even a success from the edge cannot certify an individual Nginx rule.
+func (h *Hub) MachineSyncStatus(machineID string, desired int64) domain.MachineSyncStatus {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ac := h.conns[machineID]
+	if ac == nil {
+		return domain.MachineSyncStatus{State: "offline"}
+	}
+	ac.runtimeMu.Lock()
+	defer ac.runtimeMu.Unlock()
+	if ac.centerFailure != nil && ac.centerFailureVersion == desired {
+		return *ac.centerFailure
+	}
+	if ac.edgeFailure != nil && ac.edgeFailureVersion == desired {
+		return *ac.edgeFailure
+	}
+	if desired > 0 && ac.confirmedVersion == desired {
+		return domain.MachineSyncStatus{State: "reported", ReportedVersion: desired}
+	}
+	if desired > 0 && ac.heartbeatVersion == desired {
+		return domain.MachineSyncStatus{State: "heartbeat_reported", ReportedVersion: desired}
+	}
+	return domain.MachineSyncStatus{State: "pending", ReportedVersion: ac.confirmedVersion}
+}
+
+func rollbackFailed(message string) bool {
+	return strings.Contains(strings.ToLower(message), "rollback failed")
+}
+
+// observeApplyResult records display evidence without consulting or changing
+// the historical applied version, persisted errors, or resend cooldown.
+func (ac *agentConn) observeApplyResult(payload protocol.ApplyResultPayload) {
+	ac.runtimeMu.Lock()
+	defer ac.runtimeMu.Unlock()
+	if strings.EqualFold(strings.TrimSpace(payload.Status), "applied") {
+		version := payload.AppliedVersion
+		if version == 0 {
+			version = payload.DesiredVersion
+		}
+		if version <= 0 || (payload.DesiredVersion != 0 && version != payload.DesiredVersion) {
+			return
+		}
+		ac.confirmedVersion = max(ac.confirmedVersion, version)
+		if ac.edgeFailureVersion <= version {
+			ac.edgeFailure = nil
+		}
 		return
 	}
-	m.CapabilitiesJSON = string(capBytes)
-	m.Status = domain.MachineStatusOnline
-	m.LastSeenAt = &now
-	if err := h.store.UpdateMachine(ctx, m); err != nil {
-		_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOnline, m.TelemetryJSON, now, m.LastError)
+	if payload.DesiredVersion > 0 && (payload.DesiredVersion < ac.confirmedVersion || payload.DesiredVersion < ac.edgeFailureVersion) {
+		return
 	}
+	reportedVersion := ac.confirmedVersion
+	if payload.AppliedVersion > 0 && payload.AppliedVersion <= payload.DesiredVersion {
+		reportedVersion = payload.AppliedVersion
+	}
+	// Legacy edges also use top-level rolled_back for partial applies.
+	// A successful Nginx restore is distinguishable only in its step error.
+	state := "failed"
+	nginx := payload.Steps["nginx"]
+	if strings.EqualFold(nginx.Status, "rolled_back") && strings.HasPrefix(nginx.Error, "nginx apply failed (rolled back):") {
+		state = "rolled_back"
+	}
+	for _, step := range payload.Steps {
+		if rollbackFailed(step.Error) {
+			state = "rollback_failed"
+			break
+		}
+	}
+	if rollbackFailed(payload.ErrorMessage) {
+		state = "rollback_failed"
+	}
+	ac.edgeFailure = &domain.MachineSyncStatus{State: state, ReportedVersion: reportedVersion}
+	ac.edgeFailureVersion = payload.DesiredVersion
 }
 
 func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *protocol.Envelope) {
@@ -849,6 +909,13 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		}
 		cancel()
 
+		ac.runtimeMu.Lock()
+		ac.heartbeatVersion = 0
+		if desiredVer > 0 && payload.AppliedVersion == desiredVer {
+			ac.heartbeatVersion = desiredVer
+		}
+		ac.runtimeMu.Unlock()
+
 		if desiredVer > 0 && payload.AppliedVersion < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
 			h.spawnTracked(func() {
 				pushCtx, pushCancel := context.WithTimeout(h.ctx, defaultOpTimeout)
@@ -865,6 +932,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		}
 		ctx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 		defer cancel()
+		ac.observeApplyResult(payload)
 		if strings.EqualFold(strings.TrimSpace(payload.Status), "applied") {
 			appliedVer := payload.AppliedVersion
 			if appliedVer == 0 {
@@ -1159,12 +1227,19 @@ func (h *Hub) bumpMachinesForGroups(ctx context.Context, groupIDs []string) []st
 
 // CompileDesiredState builds the declarative desired state payload for machineID.
 func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*protocol.SyncDesiredStatePayload, error) {
+	return h.compileDesiredState(ctx, machineID, nil)
+}
+
+func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version *int64) (*protocol.SyncDesiredStatePayload, error) {
 	if strings.TrimSpace(machineID) == "" {
 		return nil, fmt.Errorf("%w: machineID must not be empty", domain.ErrInvalidInput)
 	}
 	machine, err := h.store.GetMachine(ctx, machineID)
 	if err != nil {
 		return nil, err
+	}
+	if version != nil {
+		*version = machine.DesiredVersion
 	}
 	inbounds, err := h.store.ListInboundsByMachine(ctx, machineID)
 	if err != nil {
@@ -1434,8 +1509,20 @@ func (h *Hub) pushDesiredStateToConn(ctx context.Context, ac *agentConn) error {
 }
 
 func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64, error) {
-	desired, err := h.CompileDesiredState(ctx, ac.machineID)
+	var version int64
+	desired, err := h.compileDesiredState(ctx, ac.machineID, &version)
 	if err != nil {
+		failure := domain.MachineSyncStatus{State: "compile_failed", Message: "整机配置编译失败，请检查该边缘服务器的配置。"}
+		var configErr *compiler.NginxConfigCompileError
+		if errors.As(err, &configErr) {
+			failure.ConfigID = configErr.ConfigID
+			failure.Message = "Nginx 站点配置未通过编译，请检查引用和设置。"
+		}
+		var missing *compiler.NginxMissingInboundError
+		if errors.As(err, &missing) {
+			failure.Message = "Nginx 站点引用的入站已不存在。"
+		}
+		ac.setCenterFailure(&failure, version)
 		return 0, err
 	}
 	if desired.DesiredVersion > 0 && ac.lastPushedVersion > 0 && desired.DesiredVersion < ac.lastPushedVersion {
@@ -1449,12 +1536,23 @@ func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64,
 	err = h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired)
 	h.mu.RUnlock()
 	if err != nil {
+		ac.setCenterFailure(&domain.MachineSyncStatus{State: "delivery_failed", Message: "配置未能放入边缘服务器的发送队列。"}, desired.DesiredVersion)
 		return 0, err
 	}
+	ac.setCenterFailure(nil, desired.DesiredVersion)
 	if desired.DesiredVersion > ac.lastPushedVersion {
 		ac.lastPushedVersion = desired.DesiredVersion
 	}
 	return desired.DesiredVersion, nil
+}
+
+func (ac *agentConn) setCenterFailure(failure *domain.MachineSyncStatus, version int64) {
+	ac.runtimeMu.Lock()
+	defer ac.runtimeMu.Unlock()
+	if ac.centerFailureVersion <= version {
+		ac.centerFailure = failure
+		ac.centerFailureVersion = version
+	}
 }
 
 func (h *Hub) sendEnvelope(ac *agentConn, msgType, machineID string, payload any) error {
@@ -1614,6 +1712,13 @@ func (h *Hub) DisconnectMachine(machineID string) {
 	if ok && ac != nil {
 		ac.close()
 	}
+}
+
+// IsMachineConnected uses the current hub's authenticated sessions.
+func (h *Hub) IsMachineConnected(id string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.conns[id] != nil
 }
 
 // ConnectedMachineIDs returns a sorted slice of machine IDs with active WS sessions.

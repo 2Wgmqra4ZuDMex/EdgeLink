@@ -208,6 +208,10 @@ type migration struct {
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {
+	return migrateThrough(ctx, db, 0)
+}
+
+func migrateThrough(ctx context.Context, db *sql.DB, lastVersion int) error {
 	if _, err := db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version    INTEGER PRIMARY KEY,
@@ -269,9 +273,27 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			name:    "quic_congestion_and_obfs_v8",
 			apply:   applyMigrationV8QuicCongestionAndObfs,
 		},
+		{
+			version: 9,
+			name:    "nginx_blacklist_v9",
+			apply:   applyMigrationV9NginxBlacklist,
+		},
+		{
+			version: 10,
+			name:    "nginx_blacklist_version_boundaries_v10",
+			apply:   retainRetiredBlacklistMigration,
+		},
+		{
+			version: 11,
+			name:    "nginx_blacklist_confirmation_v11",
+			apply:   retainRetiredBlacklistMigration,
+		},
 	}
 
 	for _, m := range migrations {
+		if lastVersion > 0 && m.version > lastVersion {
+			break
+		}
 		if applied[m.version] {
 			continue
 		}

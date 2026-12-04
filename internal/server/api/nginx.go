@@ -53,6 +53,7 @@ type nginxConfigCreateRequest struct {
 }
 
 type nginxConfigUpdateRequest struct {
+	ConfigVersion    *int64          `json:"config_version"`
 	MachineID        *string         `json:"machine_id"`
 	Kind             *string         `json:"kind"`
 	Name             *string         `json:"name"`
@@ -66,7 +67,7 @@ type nginxConfigUpdateRequest struct {
 	Enabled          *bool           `json:"enabled"`
 }
 
-func (s *Server) routeNginxConfigs(w http.ResponseWriter, r *http.Request, rest []string) {
+func (s *Server) routeNginxConfigs(w http.ResponseWriter, r *http.Request, rest []string, claims *sessionClaims) {
 	switch len(rest) {
 	case 0:
 		switch r.Method {
@@ -97,6 +98,12 @@ func (s *Server) routeNginxConfigs(w http.ResponseWriter, r *http.Request, rest 
 		default:
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
+	case 2:
+		if rest[1] != "blacklist" {
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.handleNginxBlacklist(w, r, rest[0], claims.Sub)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found")
 	}
@@ -157,6 +164,8 @@ func (s *Server) handleCreateNginxConfig(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "machine_id is required")
 		return
 	}
+	unlock := s.lockChainKeys("machine:" + machineID)
+	defer unlock()
 	machine, err := s.store.GetMachine(ctx, machineID)
 	if err != nil {
 		writeDomainError(w, err)
@@ -208,11 +217,10 @@ func (s *Server) handleCreateNginxConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if err := s.store.CreateNginxConfig(ctx, candidate); err != nil {
+	if err := s.store.CreateNginxConfigAndBump(ctx, candidate); err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	_, _ = s.store.BumpMachineDesiredVersion(ctx, candidate.MachineID)
 	s.notifyMachines(ctx, candidate.MachineID)
 	writeJSON(w, http.StatusCreated, candidate)
 }
@@ -229,6 +237,10 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 	var req nginxConfigUpdateRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.ConfigVersion != nil && *req.ConfigVersion != cur.Version {
+		writeJSONError(w, http.StatusConflict, "the site changed while editing; reopen the site editor and retry")
 		return
 	}
 
@@ -302,20 +314,20 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled
 	}
+	unlock := s.lockChainKeys("machine:"+oldMachineID, "machine:"+cur.MachineID)
+	defer unlock()
 
 	if err := s.validateAndCompileNginxConfig(ctx, *cur, *machine, cur.ID); err != nil {
 		writeDomainError(w, err)
 		return
 	}
 
-	if err := s.store.UpdateNginxConfig(ctx, cur); err != nil {
+	if err := s.store.UpdateNginxConfigIfVersion(ctx, cur, req.ConfigVersion == nil); err != nil {
 		writeDomainError(w, err)
 		return
 	}
 
-	_, _ = s.store.BumpMachineDesiredVersion(ctx, cur.MachineID)
 	if oldMachineID != cur.MachineID {
-		_, _ = s.store.BumpMachineDesiredVersion(ctx, oldMachineID)
 		s.notifyMachines(ctx, oldMachineID, cur.MachineID)
 	} else {
 		s.notifyMachines(ctx, cur.MachineID)
@@ -325,17 +337,12 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 
 func (s *Server) handleDeleteNginxConfig(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	cur, err := s.store.GetNginxConfig(ctx, id)
+	machineID, err := s.store.DeleteNginxConfigAndBump(ctx, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	if err := s.store.DeleteNginxConfig(ctx, id); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	_, _ = s.store.BumpMachineDesiredVersion(ctx, cur.MachineID)
-	s.notifyMachines(ctx, cur.MachineID)
+	s.notifyMachines(ctx, machineID)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 

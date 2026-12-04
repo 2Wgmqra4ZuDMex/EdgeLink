@@ -2,6 +2,7 @@ import { buildApiUrl } from "@/lib/admin-path";
 import type {
   AccessCredentialView,
   AccessLogSummary,
+  NginxBlacklistView,
   AlertChannelInput,
   AlertChannelView,
   AlertEvent,
@@ -270,6 +271,7 @@ export interface CertDeploymentPayload {
 }
 
 export interface NginxConfigPayload {
+  config_version?: number;
   machine_id: string;
   kind: NginxKind;
   name: string;
@@ -693,6 +695,16 @@ export const api = {
       }),
   },
   nginxConfigs: {
+    blacklist: (id: string, signal?: AbortSignal) =>
+      request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, { signal }),
+    addBlacklistEntry: (id: string, payload: { address: string; machine_id: string; note: string; expires_at?: string }) =>
+      request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, {
+        method: "POST", body: JSON.stringify(payload),
+      }),
+    removeBlacklistEntry: (id: string, payload: { address: string; machine_id: string; site_version: number }) =>
+      request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, {
+        method: "DELETE", body: JSON.stringify(payload),
+      }),
     list: (params?: { machine_id?: string; kind?: NginxKind }) => {
       const search = new URLSearchParams();
       if (params?.machine_id) {

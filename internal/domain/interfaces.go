@@ -23,7 +23,10 @@ type Store interface {
 	GetMachineByTokenHash(ctx context.Context, tokenHash string) (*Machine, error)
 	ListMachines(ctx context.Context) ([]Machine, error)
 	UpdateMachine(ctx context.Context, m *Machine) error
+	UpdateMachineConfiguration(ctx context.Context, m *Machine) error
 	DeleteMachine(ctx context.Context, id string) error
+	UpdateMachineCapabilitiesAndStatus(ctx context.Context, id, capabilitiesJSON string, status MachineStatus, lastSeenAt time.Time) error
+	UpdateMachineStatus(ctx context.Context, id string, status MachineStatus, lastSeenAt time.Time) error
 	UpdateMachineStatusAndTelemetry(ctx context.Context, id string, status MachineStatus, telemetryJSON string, lastSeenAt time.Time, lastError string) error
 	BumpMachineDesiredVersion(ctx context.Context, id string) (int64, error)
 	BumpAllMachinesDesiredVersion(ctx context.Context) error
@@ -142,12 +145,18 @@ type Store interface {
 
 	// NginxConfigs
 	CreateNginxConfig(ctx context.Context, cfg *NginxConfig) error
+	CreateNginxConfigAndBump(ctx context.Context, cfg *NginxConfig) error
 	GetNginxConfig(ctx context.Context, id string) (*NginxConfig, error)
 	ListNginxConfigs(ctx context.Context) ([]NginxConfig, error)
 	ListNginxConfigsByMachine(ctx context.Context, machineID string) ([]NginxConfig, error)
 	ListNginxConfigsByCertificate(ctx context.Context, certID string) ([]NginxConfig, error)
 	UpdateNginxConfig(ctx context.Context, cfg *NginxConfig) error
+	UpdateNginxConfigIfVersion(ctx context.Context, cfg *NginxConfig, protectBlacklist bool) error
 	DeleteNginxConfig(ctx context.Context, id string) error
+	DeleteNginxConfigAndBump(ctx context.Context, id string) (string, error)
+	ListNginxBlacklist(ctx context.Context, siteID string) (NginxBlacklistView, error)
+	ChangeNginxBlacklist(ctx context.Context, siteID string, change NginxBlacklistChange) (string, error)
+	ExpireNginxBlacklist(ctx context.Context, now time.Time) ([]string, error)
 
 	// Alerting
 	CreateAlertChannel(ctx context.Context, ch *AlertChannel) error

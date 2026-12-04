@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -126,8 +127,10 @@ func TestNginxAutoBlacklistRealNginx(t *testing.T) {
 	}
 
 	mainConf := filepath.Join(dir, "nginx.conf")
+	generation := 0
 	render := func() {
 		t.Helper()
+		generation++
 		current, err := st.GetNginxConfig(ctx, site.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -148,13 +151,14 @@ error_log %[1]s/error.log notice;
 events {}
 http {
     access_log off;
+    add_header X-Test-Generation %[3]d always;
     client_body_temp_path %[1]s/body;
     proxy_temp_path %[1]s/proxy;
     fastcgi_temp_path %[1]s/fastcgi;
     uwsgi_temp_path %[1]s/uwsgi;
     scgi_temp_path %[1]s/scgi;
     include %[2]s;
-}`, dir, include)))
+}`, dir, include, generation)))
 		out, err := exec.Command(bin, "-p", dir, "-c", mainConf, "-t").CombinedOutput()
 		if err != nil {
 			t.Fatalf("nginx -t: %v\n%s\n%s", err, out, cfg.Sites[0].Content)
@@ -174,41 +178,53 @@ http {
 		}
 	})
 	address := fmt.Sprintf("127.0.0.1:%d", port)
-	dialer := net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1")}}
+	dialFrom := func(source string) func(context.Context, string, string) (net.Conn, error) {
+		dialer := net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}}
+		return func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, address)
+		}
+	}
 	// The fixture uses a local httptest certificate, with SNI and Host held constant.
 	tlsConfig := &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"}
-	transport := &http.Transport{TLSClientConfig: tlsConfig, ForceAttemptHTTP2: true, DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, address)
-		}}
-	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
-	defer client.CloseIdleConnections()
-	waitForStatus := func(want int) {
+	clientFrom := func(source string) *http.Client {
+		transport := &http.Transport{TLSClientConfig: tlsConfig.Clone(), ForceAttemptHTTP2: true, DisableKeepAlives: true,
+			DialContext: dialFrom(source)}
+		client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+		t.Cleanup(client.CloseIdleConnections)
+		return client
+	}
+	const local = "127.0.0.1"
+	client := clientFrom(local)
+	waitForDecoy := func(client *http.Client, want int, wantBody string) {
 		t.Helper()
 		var got int
+		var body []byte
 		var err error
 		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
 			var res *http.Response
 			res, err = client.Get("https://example.com/")
 			if err == nil {
 				got = res.StatusCode
+				body, err = io.ReadAll(res.Body)
 				res.Body.Close()
-				if got == want {
+				if err == nil && res.Header.Get("X-Test-Generation") == strconv.Itoa(generation) &&
+					got == want && strings.Contains(string(body), wantBody) {
 					return
 				}
 			}
 		}
-		t.Fatalf("decoy response=%d, want %d: %v", got, want, err)
+		t.Errorf("decoy response=%d %q, want %d containing %q: %v", got, body, want, wantBody, err)
 	}
-	checkWS := func(blocked bool) {
+	checkWS := func(source string, blocked bool) {
 		t.Helper()
 		wsTLS := tlsConfig.Clone()
 		wsTLS.NextProtos = []string{"http/1.1"}
 		wsDialer := websocket.Dialer{TLSClientConfig: wsTLS, HandshakeTimeout: 2 * time.Second,
-			NetDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return dialer.DialContext(ctx, network, address)
-			}}
+			NetDialContext: dialFrom(source)}
 		ws, resp, err := wsDialer.Dial("wss://example.com/ws", nil)
+		if ws != nil {
+			defer ws.Close()
+		}
 		if blocked {
 			if err == nil || resp == nil || resp.StatusCode != 403 {
 				t.Fatalf("manual blacklist did not block websocket: %v, %v", resp, err)
@@ -219,7 +235,6 @@ http {
 		if err != nil || resp.StatusCode != 101 {
 			t.Fatalf("websocket upgrade: %v, %v", resp, err)
 		}
-		defer ws.Close()
 		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 		for _, message := range []string{"first", "second"} {
 			if err := ws.WriteMessage(websocket.TextMessage, []byte(message)); err != nil {
@@ -231,7 +246,7 @@ http {
 			}
 		}
 	}
-	checkGRPC := func(want int) {
+	checkGRPC := func(client *http.Client, want int) {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.com/rpc/Echo", bytes.NewReader(grpcMessage))
 		if err != nil {
@@ -260,22 +275,54 @@ http {
 		}
 	}
 
-	waitForStatus(403)
-	checkWS(false)
-	checkGRPC(200)
+	waitForDecoy(client, 403, "")
+	checkWS(local, false)
+	checkGRPC(client, 200)
 	t.Log("automatic: decoy 403, WS 101 and two echoes, gRPC HTTP/2 echo with grpc-status 0")
 	if changed, err := st.SweepNginxAutoBlacklist(ctx, machine.ID, now.Add(time.Hour), nil); err != nil || !changed {
 		t.Fatalf("expire automatic entry: %v, changed=%v", err, changed)
 	}
 	reload()
-	waitForStatus(200)
+	waitForDecoy(client, 200, "local decoy")
 	t.Log("automatic expiry: decoy 200 after reload")
 	if _, err := st.ChangeNginxBlacklist(ctx, site.ID, domain.NginxBlacklistChange{Address: "127.0.0.1"}); err != nil {
 		t.Fatal(err)
 	}
 	reload()
-	waitForStatus(403)
-	checkWS(true)
-	checkGRPC(403)
+	waitForDecoy(client, 403, "")
+	checkWS(local, true)
+	checkGRPC(client, 403)
 	t.Log("manual: static decoy, WS and gRPC all return 403")
+
+	useBuiltin := func(allowlist string) {
+		t.Helper()
+		current, err := st.GetNginxConfig(ctx, site.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.TemplateVarsJSON = fmt.Sprintf(`{"listen_addr":"127.0.0.1","routes":[{"transport":"ws","path":"/ws","backend":%q},{"transport":"grpc","path":"/rpc","backend":%q}],"security":{"ip_blacklist":["127.0.0.0/31"],"ip_whitelist":%s}}`,
+			backend.Listener.Addr().String(), backend.Listener.Addr().String(), allowlist)
+		if err := st.UpdateNginxConfig(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		reload()
+	}
+	const allowed = "127.0.0.2"
+	allowedClient := clientFrom(allowed)
+	useBuiltin(`[]`)
+	waitForDecoy(allowedClient, 200, "Service Online")
+	checkWS(local, true)
+	checkGRPC(client, 403)
+	waitForDecoy(client, 403, "")
+	useBuiltin(`["127.0.0.0/30"]`)
+	waitForDecoy(clientFrom("127.0.0.4"), 403, "")
+	checkWS(local, true)
+	checkGRPC(client, 403)
+	waitForDecoy(client, 403, "")
+	waitForDecoy(allowedClient, 200, "Service Online")
+	checkWS(allowed, false)
+	checkGRPC(allowedClient, 200)
+	if !t.Failed() {
+		t.Log("manual: builtin decoy and both transports reject deny-only and overlapping IPs; whitelist-only IP can use all three; other IPs are allowed with no whitelist")
+	}
 }

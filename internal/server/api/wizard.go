@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -33,6 +34,8 @@ const (
 	wizardTemplatePublicSingboxDirect  = "public_singbox_direct"
 	wizardTemplateNatReverseLanding    = "nat_reverse_landing"
 )
+
+var wizardCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 var (
 	wizardDNSLabelRe        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -1611,13 +1614,16 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 	endpoint := strings.TrimSpace(tunIn.EntryListenEndpoint)
 	entryHost := firstNonEmpty(hostDomain, entryMach.PublicIP)
 	if transport == domain.TunnelTransportQUICMux {
-		entryHost = strings.TrimSpace(entryMach.PublicIP)
-		if endpoint != "" && validateWizardHostname(endpoint) == nil {
+		if endpoint == "" {
+			ip, parseErr := netip.ParseAddr(strings.TrimSpace(entryMach.PublicIP))
+			ip = ip.Unmap()
+			if parseErr != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() || wizardCGNATPrefix.Contains(ip) {
+				return fmt.Errorf("%w: 入口边缘服务器的公网地址无法自动用于 QUIC 回连，请填写直连域名或完整端点", domain.ErrInvalidInput)
+			}
+			entryHost = ip.String()
+		} else if validateWizardHostname(endpoint) == nil {
 			entryHost = strings.TrimSuffix(strings.ToLower(endpoint), ".")
 			endpoint = ""
-		}
-		if endpoint == "" && entryHost == "" {
-			return fmt.Errorf("%w: QUIC requires an entry edge node public IP or an explicit direct entry hostname or endpoint", domain.ErrInvalidInput)
 		}
 	}
 	if endpoint == "" {

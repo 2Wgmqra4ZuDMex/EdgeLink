@@ -120,6 +120,54 @@ func TestWizardQUICUsesDirectEntryAddress(t *testing.T) {
 	}
 }
 
+func TestWizardQUICValidatesAutomaticallySelectedPublicIP(t *testing.T) {
+	srv, _, _, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	preview := srv.AdminPath() + "/api/wizard/preview"
+	for _, tc := range []struct {
+		name, publicIP, input, want string
+	}{
+		{name: "private IPv4", publicIP: "192.168.11.23"},
+		{name: "private IPv6", publicIP: "fc00::1"},
+		{name: "IPv4-mapped private address", publicIP: "::ffff:10.1.1.2"},
+		{name: "loopback", publicIP: "127.0.0.1"},
+		{name: "link local", publicIP: "fe80::1"},
+		{name: "unspecified", publicIP: "0.0.0.0"},
+		{name: "CGNAT", publicIP: "100.127.255.254"},
+		{name: "multicast", publicIP: "ff02::1"},
+		{name: "broadcast", publicIP: "255.255.255.255"},
+		{name: "hostname in machine address", publicIP: "entry.example.com"},
+		{name: "public IPv4", publicIP: "8.8.8.8", want: "quic://8.8.8.8:29443"},
+		{name: "public IPv6", publicIP: "2606:4700::1111", want: "quic://[2606:4700::1111]:29443"},
+		{name: "manual hostname", publicIP: "192.168.11.23", input: "entry.example.com", want: "quic://entry.example.com:29443"},
+		{name: "manual private endpoint", publicIP: "192.168.11.23", input: "quic://192.168.11.24:52443", want: "quic://192.168.11.24:52443"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := createNATTestMachine(t, srv, auth, tc.name, tc.publicIP, "public")
+			rec := doReq(t, srv, http.MethodPost, preview, map[string]any{
+				"template": "nat_reverse_landing", "entry_machine_id": entry.ID, "domain": "subscription.example.com",
+				"machine":       map[string]any{"name": "quic-landing"},
+				"tunnel":        map[string]any{"transport": "quic_mux", "entry_listen_endpoint": tc.input},
+				"entry_forward": map[string]any{"mode": "direct_port", "public_port": 25443},
+			}, auth)
+			if tc.want == "" {
+				if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "直连域名或完整端点") {
+					t.Fatalf("expected an actionable 400, got %d: %s", rec.Code, rec.Body.String())
+				}
+				return
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("preview returned %d: %s", rec.Code, rec.Body.String())
+			}
+			var out wizardPreviewResponse
+			mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &out)
+			if out.ReverseTunnel.EntryListenEndpoint != tc.want {
+				t.Fatalf("entry endpoint %q, want %q", out.ReverseTunnel.EntryListenEndpoint, tc.want)
+			}
+		})
+	}
+}
+
 func TestWizardTunnelCertificateChecksActualSANAndTrust(t *testing.T) {
 	now := time.Now()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

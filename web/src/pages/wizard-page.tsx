@@ -1196,6 +1196,11 @@ export function WizardPage() {
                               : "例如: wss://203.0.113.10:8443/tunnel"
                         }
                       />
+                      {draft.tunnel_transport === "quic_mux" ? (
+                        <FieldDescription>
+                          入口没有公网 IP 时，请填写直连域名或完整端点。
+                        </FieldDescription>
+                      ) : null}
                     </Field>
                     <Field>
                       <FieldLabel htmlFor="wizard-entry-local-port">

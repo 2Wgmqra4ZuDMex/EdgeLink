@@ -52,6 +52,7 @@ import {
   keepReverseTunnelBindAddr,
   listEntryNginxHttpsDomains,
   reverseTunnelBindAddrAfterTransportChange,
+  reverseTunnelBindUpdate,
   suggestTunnelOutboundTag,
   validateReverseTunnelDraft,
 } from "@/lib/phase2-helpers";
@@ -865,7 +866,6 @@ export function NatTunnelOrchestrationForm({
     const useAutoTarget = !isEdit && autoCreateTargetInbound;
     const useAutoOutbound = !isEdit && autoCreateEntryOutbound;
 
-    const effectiveBindAddr = entryBindAddr.trim();
     const effectiveCertId =
       transport === "wireguard" || (transport === "wss_yamux" && behindNginx443)
         ? null
@@ -930,7 +930,7 @@ export function NatTunnelOrchestrationForm({
       target_machine_id: targetMachineId,
       transport,
       entry_listen_endpoint: endpoint.trim(),
-      entry_bind_addr: effectiveBindAddr,
+      ...reverseTunnelBindUpdate(entryBindAddr),
       entry_local_port: parsedLocalPort,
       target_inbound_id: useAutoTarget ? undefined : targetInboundId,
       certificate_id: effectiveCertId,
@@ -1650,6 +1650,23 @@ export function NatTunnelOrchestrationForm({
                 </Field>
               ) : null}
             </div>
+
+            {transport === "quic_mux" ? (
+              <Field>
+                <FieldLabel htmlFor="tunnel-quic-bind-addr">入口边缘服务器监听地址</FieldLabel>
+                <Input
+                  id="tunnel-quic-bind-addr"
+                  value={entryBindAddr}
+                  onChange={(e) => {
+                    setEntryBindAddrEdited(true);
+                    setEntryBindAddr(e.target.value);
+                  }}
+                  placeholder="例如 0.0.0.0:52443"
+                  className="font-mono text-xs"
+                />
+                <FieldDescription>留空使用入口监听端点的地址和端口。</FieldDescription>
+              </Field>
+            ) : null}
 
             {transport === "wss_yamux" ? (
               <div className="flex flex-col gap-3">

@@ -1176,7 +1176,7 @@ export function WizardPage() {
                   <div className="grid gap-4 sm:grid-cols-2">
                     <Field>
                       <FieldLabel htmlFor="wizard-entry-endpoint">
-                        入口监听端点{draft.tunnel_transport === "quic_mux" ? "（留空自动分配）" : " *"}
+                        入口监听端点{draft.tunnel_transport === "quic_mux" ? "（留空使用入口公网地址）" : " *"}
                       </FieldLabel>
                       <Input
                         id="wizard-entry-endpoint"
@@ -1192,7 +1192,7 @@ export function WizardPage() {
                           draft.tunnel_transport === "wireguard"
                             ? "例如: 203.0.113.10:51820"
                             : draft.tunnel_transport === "quic_mux"
-                              ? "例如 quic://entry.example.com:29443"
+                              ? "直连域名或 quic://entry.example.com:29443"
                               : "例如: wss://203.0.113.10:8443/tunnel"
                         }
                       />

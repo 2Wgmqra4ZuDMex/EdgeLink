@@ -312,26 +312,26 @@ type AdminConfig struct {
 
 // Machine represents a physical or virtual edge node registered with the center node.
 type Machine struct {
-	ID               string        `json:"id"`
-	Name             string        `json:"name"`
-	Region           string        `json:"region"`
-	PublicIP         string        `json:"public_ip"`
-	NetworkMode      NetworkMode   `json:"network_mode"`
-	Edge443Mode      Edge443Mode   `json:"edge_443_mode"`
+	ID               string         `json:"id"`
+	Name             string         `json:"name"`
+	Region           string         `json:"region"`
+	PublicIP         string         `json:"public_ip"`
+	NetworkMode      NetworkMode    `json:"network_mode"`
+	Edge443Mode      Edge443Mode    `json:"edge_443_mode"`
 	DNSMode          DNSMode        `json:"dns_mode"`
 	DNSSettingsJSON  string         `json:"dns_settings_json"`
 	NetTuneProfile   NetTuneProfile `json:"net_tune_profile"`
 	OpsSSHEnabled    bool           `json:"ops_ssh_enabled"`
-	TokenHash        string        `json:"-"`
-	Status           MachineStatus `json:"status"`
-	CapabilitiesJSON string        `json:"capabilities_json"`
-	DesiredVersion   int64         `json:"desired_version"`
-	AppliedVersion   int64         `json:"applied_version"`
-	LastError        string        `json:"last_error"`
-	LastSeenAt       *time.Time    `json:"last_seen_at,omitempty"`
-	TelemetryJSON    string        `json:"telemetry_json"`
-	CreatedAt        time.Time     `json:"created_at"`
-	UpdatedAt        time.Time     `json:"updated_at"`
+	TokenHash        string         `json:"-"`
+	Status           MachineStatus  `json:"status"`
+	CapabilitiesJSON string         `json:"capabilities_json"`
+	DesiredVersion   int64          `json:"desired_version"`
+	AppliedVersion   int64          `json:"applied_version"`
+	LastError        string         `json:"last_error"`
+	LastSeenAt       *time.Time     `json:"last_seen_at,omitempty"`
+	TelemetryJSON    string         `json:"telemetry_json"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
 }
 
 // OpsAuditLog records the lifecycle and byte accounting of an ephemeral operations session.
@@ -477,16 +477,16 @@ type RouteRule struct {
 
 // ReverseTunnel configures a point-to-point data-plane tunnel from a NAT edge to a public entry edge.
 type ReverseTunnel struct {
-	ID                  string          `json:"id"`
-	Name                string          `json:"name"`
-	EntryMachineID      string          `json:"entry_machine_id"`
-	TargetMachineID     string          `json:"target_machine_id"`
-	Transport           TunnelTransport    `json:"transport"`
-	EntryListenEndpoint string             `json:"entry_listen_endpoint"`
-	EntryBindAddr       string             `json:"entry_bind_addr"`
-	EntryLocalPort      int                `json:"entry_local_port"`
-	TargetInboundID     string             `json:"target_inbound_id"`
-	CertificateID       *string            `json:"certificate_id,omitempty"`
+	ID                  string                  `json:"id"`
+	Name                string                  `json:"name"`
+	EntryMachineID      string                  `json:"entry_machine_id"`
+	TargetMachineID     string                  `json:"target_machine_id"`
+	Transport           TunnelTransport         `json:"transport"`
+	EntryListenEndpoint string                  `json:"entry_listen_endpoint"`
+	EntryBindAddr       string                  `json:"entry_bind_addr"`
+	EntryLocalPort      int                     `json:"entry_local_port"`
+	TargetInboundID     string                  `json:"target_inbound_id"`
+	CertificateID       *string                 `json:"certificate_id,omitempty"`
 	Protocols           TunnelProtocolMode      `json:"protocols"`
 	TLSFingerprint      string                  `json:"tls_fingerprint"`
 	CongestionControl   TunnelCongestionControl `json:"congestion_control"`
@@ -494,13 +494,14 @@ type ReverseTunnel struct {
 	DownMbps            int                     `json:"down_mbps"`
 	ObfsType            TunnelObfsType          `json:"obfs_type"`
 	HasObfsPassword     bool                    `json:"has_obfs_password"`
+	StatusReason        string                  `json:"status_reason,omitempty"`
 	SecretEnc           string                  `json:"-"`
-	Status              string          `json:"status"`
-	LatencyMS           int             `json:"latency_ms"`
-	LastConnectedAt     *time.Time      `json:"last_connected_at,omitempty"`
-	Enabled             bool            `json:"enabled"`
-	CreatedAt           time.Time       `json:"created_at"`
-	UpdatedAt           time.Time       `json:"updated_at"`
+	Status              string                  `json:"status"`
+	LatencyMS           int                     `json:"latency_ms"`
+	LastConnectedAt     *time.Time              `json:"last_connected_at,omitempty"`
+	Enabled             bool                    `json:"enabled"`
+	CreatedAt           time.Time               `json:"created_at"`
+	UpdatedAt           time.Time               `json:"updated_at"`
 }
 
 // Node represents a logical subscription entry decoupled from physical inbounds.

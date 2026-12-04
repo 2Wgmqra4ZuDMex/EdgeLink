@@ -33,6 +33,34 @@ import (
 	"edgelink/internal/pkg/protocol"
 )
 
+func TestQUICMuxSharedPortCanonicalizesLocalhost(t *testing.T) {
+	port := freeLoopbackUDPPort(t)
+	mgr := NewQUICMuxManager(QUICConfig{})
+	defer mgr.Close()
+	first := protocol.DesiredTunnel{ID: "localhost-route", Transport: TransportQUICMux, Role: "server", Endpoint: fmt.Sprintf("quic://127.0.0.1:%d", port), BindAddr: fmt.Sprintf("LOCALHOST.:%d", port), LocalPort: freeLoopbackPort(t), Secret: "test", Protocols: []string{"tcp"}}
+	second := first
+	second.ID = "ipv4-route"
+	second.BindAddr = fmt.Sprintf("127.0.0.1:%d", port)
+	second.LocalPort = freeLoopbackPort(t)
+	if first.LocalPort == second.LocalPort {
+		second.LocalPort = freeLoopbackPort(t)
+	}
+	if err := mgr.Reconcile(context.Background(), []protocol.DesiredTunnel{first, second}); err != nil {
+		t.Fatalf("equivalent bind addresses should reuse one listener: %v", err)
+	}
+	mgr.quicServersMu.Lock()
+	defer mgr.quicServersMu.Unlock()
+	server := mgr.quicServers[second.BindAddr]
+	if len(mgr.quicServers) != 1 || server == nil {
+		t.Fatalf("expected a shared IPv4 listener, got %d listeners", len(mgr.quicServers))
+	}
+	server.routesMu.Lock()
+	defer server.routesMu.Unlock()
+	if len(server.routes) != 2 {
+		t.Fatalf("shared listener serves %d routes, want 2", len(server.routes))
+	}
+}
+
 func TestQUICMuxClientHandshakeTimesOutOnSilentPeer(t *testing.T) {
 	for _, waitFor := range []string{"auth ack", "initial pong"} {
 		t.Run(waitFor, func(t *testing.T) {

@@ -319,6 +319,10 @@ export function reverseTunnelBindAddrAfterTransportChange(
   return currentTransport === nextTransport ? entryBindAddr : "";
 }
 
+export function reverseTunnelBindUpdate(entryBindAddr: string): Pick<ReverseTunnelPayload, "entry_bind_addr"> {
+  return { entry_bind_addr: entryBindAddr.trim() };
+}
+
 export function keepReverseTunnelBindAddr(
   edited: boolean,
   currentTransport: TunnelTransport,
@@ -1730,11 +1734,16 @@ export function validateWizardStep(
         errors.push("入口本地转发端口必须在 1–65535 之间");
       }
       const endpoint = draft.entry_listen_endpoint.trim();
-      const endpointErr = draft.tunnel_transport === "quic_mux" && endpoint === ""
+      const endpointErr = draft.tunnel_transport === "quic_mux" &&
+        (endpoint === "" || isValidHostnameFormat(endpoint))
         ? null
         : validateTunnelEndpointOnly(draft.tunnel_transport, endpoint);
       if (endpointErr) {
         errors.push(endpointErr);
+      }
+      const entry = machines?.find((machine) => machine.id === draft.entry_machine_id);
+      if (draft.tunnel_transport === "quic_mux" && !endpoint && entry && !entry.public_ip?.trim()) {
+        errors.push("入口边缘服务器没有公网地址，请填写可直连入口的域名或端点");
       }
     }
 

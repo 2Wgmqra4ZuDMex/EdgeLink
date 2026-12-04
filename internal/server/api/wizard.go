@@ -1609,8 +1609,18 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 
 	tunID := uuid.NewString()
 	endpoint := strings.TrimSpace(tunIn.EntryListenEndpoint)
+	entryHost := firstNonEmpty(hostDomain, entryMach.PublicIP)
+	if transport == domain.TunnelTransportQUICMux {
+		entryHost = strings.TrimSpace(entryMach.PublicIP)
+		if endpoint != "" && validateWizardHostname(endpoint) == nil {
+			entryHost = strings.TrimSuffix(strings.ToLower(endpoint), ".")
+			endpoint = ""
+		}
+		if endpoint == "" && entryHost == "" {
+			return fmt.Errorf("%w: QUIC requires an entry edge node public IP or an explicit direct entry hostname or endpoint", domain.ErrInvalidInput)
+		}
+	}
 	if endpoint == "" {
-		entryHost := firstNonEmpty(hostDomain, entryMach.PublicIP)
 		if entryHost == "" {
 			return fmt.Errorf("%w: tunnel.entry_listen_endpoint is required", domain.ErrInvalidInput)
 		}

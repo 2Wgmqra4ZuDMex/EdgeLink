@@ -94,6 +94,7 @@ function formatTunnelStateText(
   tun: ReverseTunnel,
   live?: TunnelTelemetry,
 ): string {
+  if (tun.status_reason) return tun.status_reason;
   const effectiveStatus = live?.status || tun.status;
   let statusText: string;
   switch (effectiveStatus) {
@@ -471,7 +472,7 @@ export function MachinesPage() {
                                     : "隧道已停用";
                                   const isConnected =
                                     tun.enabled &&
-                                    (live?.status || tun.status) === "connected";
+                                    !tun.status_reason && (live?.status || tun.status) === "connected";
                                   return (
                                     <Badge
                                       key={tun.id}

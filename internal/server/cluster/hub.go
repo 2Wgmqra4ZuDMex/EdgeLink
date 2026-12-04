@@ -223,6 +223,7 @@ const (
 type agentConn struct {
 	connID                     string
 	machineID                  string
+	supportsSalamander         bool
 	ws                         *websocket.Conn
 	sendCh                     chan []byte
 	done                       chan struct{}
@@ -461,6 +462,7 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	}
 
 	ac.machineID = machine.ID
+	ac.supportsSalamander = protocol.SupportsTunnelSalamander(hello.AgentVersion)
 	_ = ws.SetReadDeadline(time.Time{})
 
 	// Start dedicated writer goroutine before queuing any outbound messages.
@@ -476,6 +478,8 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	}()
 
 	// Register connection and ensure stale disconnects cannot clobber newer sessions.
+	// Hold the push lock before registration so peer refreshes cannot precede auth.welcome.
+	ac.pushMu.Lock()
 	h.updateMachineMeta(machine)
 	h.registerConn(machine.ID, ac)
 	defer h.unregisterConn(machine.ID, ac.connID)
@@ -484,7 +488,6 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	h.persistAuthHelloMachineState(machine.ID, hello)
 
 	// Serialize initial auth.welcome and any initial sync ahead of concurrent NotifyMachine pushes.
-	ac.pushMu.Lock()
 	opCtx, cancel = context.WithTimeout(h.ctx, defaultOpTimeout)
 	latest, err := h.store.GetMachine(opCtx, machine.ID)
 	cancel()
@@ -529,6 +532,9 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 		cancel()
 	}
 	ac.pushMu.Unlock()
+	h.spawnTracked(func() {
+		h.refreshSalamanderPeers(machine.ID)
+	})
 
 	// Step 2: Main read loop for authenticated edge node frames.
 	for {
@@ -683,6 +689,51 @@ func (h *Hub) unregisterConn(machineID, connID string) {
 		return
 	}
 	_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOffline, m.TelemetryJSON, now, m.LastError)
+}
+
+// TunnelSalamanderReady uses only the current authenticated connections.
+func (h *Hub) TunnelSalamanderReady(entryID, targetID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return supportsLiveSalamander(h.conns[entryID]) && supportsLiveSalamander(h.conns[targetID])
+}
+
+func supportsLiveSalamander(ac *agentConn) bool {
+	if ac == nil || !ac.supportsSalamander {
+		return false
+	}
+	select {
+	case <-ac.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (h *Hub) refreshSalamanderPeers(machineID string) {
+	ctx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
+	defer cancel()
+	tunnels, err := h.store.ListReverseTunnelsByMachine(ctx, machineID)
+	if err != nil {
+		h.logger.Printf("hub: look up Salamander peers for %s: %v", machineID, err)
+		return
+	}
+	peers := make(map[string]struct{})
+	for _, tun := range tunnels {
+		if !tun.Enabled || tun.ObfsType != domain.TunnelObfsSalamander {
+			continue
+		}
+		peer := tun.EntryMachineID
+		if peer == machineID {
+			peer = tun.TargetMachineID
+		}
+		peers[peer] = struct{}{}
+	}
+	for peer := range peers {
+		if err := h.NotifyMachine(ctx, peer); err != nil {
+			h.logger.Printf("hub: refresh Salamander peer %s: %v", peer, err)
+		}
+	}
 }
 
 func (h *Hub) fireOfflineAlert(machineID string, gen uint64) {
@@ -1152,6 +1203,14 @@ func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*proto
 	if err != nil {
 		return nil, err
 	}
+	// Never silently replace an obfuscated listener with a plaintext one. Suppress
+	// only the unavailable tunnel and leave its saved settings ready for recovery.
+	for i := range tunnels {
+		tun := &tunnels[i]
+		if tun.Enabled && tun.ObfsType == domain.TunnelObfsSalamander && !h.TunnelSalamanderReady(tun.EntryMachineID, tun.TargetMachineID) {
+			tun.Enabled = false
+		}
+	}
 
 	desiredNginx, err := compiler.CompileNginx(ctx, compiler.NginxCompileInput{
 		Machine:        *machine,
@@ -1382,7 +1441,14 @@ func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64,
 	if desired.DesiredVersion > 0 && ac.lastPushedVersion > 0 && desired.DesiredVersion < ac.lastPushedVersion {
 		return 0, nil
 	}
-	if err := h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired); err != nil {
+	h.mu.RLock()
+	if h.conns[ac.machineID] != ac {
+		h.mu.RUnlock()
+		return 0, ErrMachineOffline
+	}
+	err = h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired)
+	h.mu.RUnlock()
+	if err != nil {
 		return 0, err
 	}
 	if desired.DesiredVersion > ac.lastPushedVersion {

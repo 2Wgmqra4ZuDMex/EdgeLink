@@ -590,6 +590,7 @@ export interface ReverseTunnel {
   down_mbps?: number;
   obfs_type?: TunnelObfsType;
   has_obfs_password?: boolean;
+  status_reason?: string;
   status: string;
   latency_ms: number;
   last_connected_at?: string;

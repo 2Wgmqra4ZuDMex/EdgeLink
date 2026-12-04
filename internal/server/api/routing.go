@@ -1664,18 +1664,16 @@ func (s *Server) validateReverseTunnelCandidateWithObfs(ctx context.Context, tun
 	if tun.EntryMachineID == tun.TargetMachineID {
 		return nil, fmt.Errorf("%w: entry_machine_id and target_machine_id must differ", domain.ErrInvalidInput)
 	}
-	entry, err := s.store.GetMachine(ctx, tun.EntryMachineID)
+	_, err := s.store.GetMachine(ctx, tun.EntryMachineID)
 	if err != nil {
 		return nil, err
 	}
-	target, err := s.store.GetMachine(ctx, tun.TargetMachineID)
+	_, err = s.store.GetMachine(ctx, tun.TargetMachineID)
 	if err != nil {
 		return nil, err
 	}
-	if tun.Enabled && tun.ObfsType == domain.TunnelObfsSalamander {
-		if !agentSupportsSalamander(entry.CapabilitiesJSON) || !agentSupportsSalamander(target.CapabilitiesJSON) {
-			return nil, fmt.Errorf("%w: Salamander requires both entry and target edge nodes to report EdgeLink Agent v0.6.3 or newer; upgrade both nodes or disable obfuscation", domain.ErrInvalidInput)
-		}
+	if tun.Enabled && tun.ObfsType == domain.TunnelObfsSalamander && (s.hub == nil || !s.hub.TunnelSalamanderReady(tun.EntryMachineID, tun.TargetMachineID)) {
+		return nil, fmt.Errorf("%w: Salamander requires both entry and target edge nodes to be connected and report EdgeLink Agent v0.6.3 or newer", domain.ErrInvalidInput)
 	}
 	if !tun.Transport.Valid() {
 		return nil, fmt.Errorf("%w: invalid transport %q (expected wireguard, wss_yamux, or quic_mux)", domain.ErrInvalidInput, tun.Transport)
@@ -1968,6 +1966,10 @@ func hasUnsafeTunnelStr(s string) bool {
 func (s *Server) enrichReverseTunnelView(tun *domain.ReverseTunnel) {
 	if tun == nil {
 		return
+	}
+	if tun.Enabled && tun.ObfsType == domain.TunnelObfsSalamander && (s.hub == nil || !s.hub.TunnelSalamanderReady(tun.EntryMachineID, tun.TargetMachineID)) {
+		tun.Status = "error"
+		tun.StatusReason = "Salamander 暂停：入口和落地边缘节点均须在线，并运行 v0.6.3 或更新的正式版。"
 	}
 	if tun.CongestionControl == "" {
 		tun.CongestionControl = domain.TunnelCCBBR

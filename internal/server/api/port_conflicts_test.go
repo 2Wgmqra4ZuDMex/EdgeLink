@@ -14,8 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"edgelink/internal/domain"
+	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/pkg/porthop"
+	"edgelink/internal/pkg/protocol"
 	"edgelink/internal/server/compiler"
 	"edgelink/internal/server/store/sqlite"
 )
@@ -27,10 +31,35 @@ func reportAgentVersion(t *testing.T, st *sqlite.Store, machine domain.Machine, 
 	}
 }
 
-func reportSalamanderReady(t *testing.T, st *sqlite.Store, machines ...domain.Machine) {
+func connectSalamanderTestAgent(t *testing.T, tsURL string, st *sqlite.Store, machine domain.Machine, version string) *websocket.Conn {
 	t.Helper()
+	ctx := context.Background()
+	stored, err := st.GetMachine(ctx, machine.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential := "test-salamander-" + machine.ID
+	stored.TokenHash = crypto.HashToken(credential)
+	if err := st.UpdateMachine(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	return connectTestAgentVersion(t, tsURL, machine.ID, credential, version)
+}
+
+func reportSalamanderReady(t *testing.T, srv *Server, st *sqlite.Store, machines ...domain.Machine) {
+	t.Helper()
+	server := httptest.NewServer(srv)
+	t.Cleanup(server.Close)
 	for _, machine := range machines {
-		reportAgentVersion(t, st, machine, "edgelink-agent/v0.6.3")
+		ws := connectSalamanderTestAgent(t, server.URL, st, machine, "edgelink-agent/v0.6.3")
+		_ = ws.SetReadDeadline(time.Time{})
+		go func() {
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
 	}
 }
 
@@ -63,10 +92,88 @@ func TestReverseTunnelAPI_SalamanderRequiresBothAgents(t *testing.T) {
 	if rec := doReq(t, srv, http.MethodPut, update, map[string]any{"enabled": true}, auth); rec.Code != http.StatusBadRequest {
 		t.Fatalf("enabled with an older agent: status %d", rec.Code)
 	}
-	reportSalamanderReady(t, st, entry, target)
+	reportSalamanderReady(t, srv, st, entry, target)
 	if rec := doReq(t, srv, http.MethodPut, update, map[string]any{"enabled": true}, auth); rec.Code != http.StatusOK {
 		t.Fatalf("enabled with both supported agents: status %d", rec.Code)
 	}
+}
+
+func TestReverseTunnelAPI_SalamanderOfflineAndDowngradedReconnect(t *testing.T) {
+	srv, st, hub, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	path := srv.AdminPath() + "/api/reverse-tunnels"
+	entry := createNATTestMachine(t, srv, auth, "Entry-Live-Gate", "203.0.113.30", "public")
+	target := createNATTestMachine(t, srv, auth, "Target-Live-Gate", "", "nat_reverse")
+	server := httptest.NewServer(srv)
+	t.Cleanup(server.Close)
+	entryWS := connectSalamanderTestAgent(t, server.URL, st, entry, "v0.6.3")
+	targetWS := connectSalamanderTestAgent(t, server.URL, st, target, "v0.6.4")
+	payload := map[string]any{
+		"name": "live-salamander", "entry_machine_id": entry.ID, "target_machine_id": target.ID,
+		"transport": "quic_mux", "entry_listen_endpoint": "quic://203.0.113.30:24443",
+		"auto_create_target_inbound": true, "obfs_type": "salamander", "obfs_password": "fixture",
+	}
+	rec := doReq(t, srv, http.MethodPost, path, payload, auth)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create while both supported agents are online: status %d", rec.Code)
+	}
+	var created reverseTunnelCreateResponse
+	mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &created)
+	awaitState := func(ws *websocket.Conn, wantTunnel bool) {
+		t.Helper()
+		_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+		for {
+			_, frame, err := ws.ReadMessage()
+			if err != nil {
+				t.Fatalf("waiting for desired state, tunnel present=%v: %v", wantTunnel, err)
+			}
+			env, err := protocol.DecodeEnvelope(frame)
+			if err != nil || env.Type != protocol.TypeSyncDesiredState {
+				continue
+			}
+			state, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, tun := range state.Tunnels {
+				if tun.ID == created.ID {
+					found = true
+					if tun.ObfsType != "salamander" {
+						t.Fatal("the tunnel was silently downgraded")
+					}
+				}
+			}
+			if found == wantTunnel && state.DesiredVersion > 1 {
+				return
+			}
+		}
+	}
+	awaitState(entryWS, true)
+	awaitState(targetWS, true)
+	_ = targetWS.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for hub.TunnelSalamanderReady(entry.ID, target.ID) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// A stale, persisted supported version must never authorize enabling the tunnel.
+	reportAgentVersion(t, st, target, "v0.6.4")
+	update := path + "/" + created.ID
+	if rec := doReq(t, srv, http.MethodPut, update, map[string]any{"enabled": true}, auth); rec.Code != http.StatusBadRequest {
+		t.Fatalf("offline agent with cached supported version: status %d", rec.Code)
+	}
+	oldWS := connectSalamanderTestAgent(t, server.URL, st, target, "v0.6.2")
+	awaitState(oldWS, false)
+	awaitState(entryWS, false)
+	var blocked domain.ReverseTunnel
+	rec = doReq(t, srv, http.MethodGet, update, nil, auth)
+	mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &blocked)
+	if blocked.Status != "error" || blocked.StatusReason == "" || !blocked.Enabled || blocked.ObfsType != domain.TunnelObfsSalamander {
+		t.Fatal("expected a visible error while preserving saved obfuscation settings")
+	}
+	newWS := connectSalamanderTestAgent(t, server.URL, st, target, "edgelink-agent/v0.6.4")
+	awaitState(newWS, true)
+	awaitState(entryWS, true)
 }
 
 func TestPortConflicts_QUICSocketVsLoopbackForwarding(t *testing.T) {
@@ -98,6 +205,11 @@ func TestPortConflicts_QUICSocketVsLoopbackForwarding(t *testing.T) {
 	public.EntryBindAddr = independent.EntryBindAddr
 	if err := checkTunnelPortConflicts(nil, []domain.ReverseTunnel{independent}, &public, ""); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("shared socket parity = %v, want conflict", err)
+	}
+	public.EntryBindAddr = "LOCALHOST.:29443"
+	independent.EntryBindAddr = "127.0.0.1:29443"
+	if err := checkTunnelPortConflicts(nil, []domain.ReverseTunnel{independent}, &public, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("localhost and IPv4 loopback must share obfuscation parity: %v", err)
 	}
 	public.EntryBindAddr = "0.0.0.0:29443"
 	independent.EntryBindAddr = "[::1]:29443"
@@ -1383,7 +1495,7 @@ func TestReverseTunnelAPI_QUICCongestionAndObfsLifecycle(t *testing.T) {
 
 	entryMach := createNATTestMachine(t, srv, authHdr, "Entry-QUIC-API", "203.0.113.30", "public")
 	targetMach := createNATTestMachine(t, srv, authHdr, "Target-QUIC-API", "", "nat_reverse")
-	reportSalamanderReady(t, st, entryMach, targetMach)
+	reportSalamanderReady(t, srv, st, entryMach, targetMach)
 
 	rec := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", map[string]any{
 		"machine_id":  targetMach.ID,
@@ -1854,7 +1966,7 @@ func TestPortConflicts_SharedQUICSalamanderParity(t *testing.T) {
 	otherEntry := createNATTestMachine(t, srv, authHdr, "Other-Entry-Parity", "203.0.113.41", "public")
 	targetMach := createNATTestMachine(t, srv, authHdr, "Target-Parity", "", "nat_reverse")
 	thirdMach := createNATTestMachine(t, srv, authHdr, "Third-Parity", "", "nat_reverse")
-	reportSalamanderReady(t, st, entryMach, otherEntry, targetMach, thirdMach)
+	reportSalamanderReady(t, srv, st, entryMach, otherEntry, targetMach, thirdMach)
 
 	createTargetInbound := func(machID, tag string, port int) domain.Inbound {
 		t.Helper()
@@ -2138,7 +2250,7 @@ func TestPortConflicts_ConcurrentSharedQUICSalamanderParity(t *testing.T) {
 
 		entryMach := createNATTestMachine(t, srv, authHdr, "Entry-ConcPost", "203.0.113.50", "public")
 		targetMach := createNATTestMachine(t, srv, authHdr, "Target-ConcPost", "", "nat_reverse")
-		reportSalamanderReady(t, st, entryMach, targetMach)
+		reportSalamanderReady(t, srv, st, entryMach, targetMach)
 
 		inbRec := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", map[string]any{
 			"machine_id":  targetMach.ID,
@@ -2270,7 +2382,7 @@ func TestPortConflicts_ConcurrentSharedQUICSalamanderParity(t *testing.T) {
 		entryMach := createNATTestMachine(t, srv, authHdr, "Entry-ConcPut", "203.0.113.51", "public")
 		targetMach1 := createNATTestMachine(t, srv, authHdr, "Target-ConcPut-1", "", "nat_reverse")
 		targetMach2 := createNATTestMachine(t, srv, authHdr, "Target-ConcPut-2", "", "nat_reverse")
-		reportSalamanderReady(t, st, entryMach, targetMach1, targetMach2)
+		reportSalamanderReady(t, srv, st, entryMach, targetMach1, targetMach2)
 
 		createTargetInbound := func(machID, tag string, port int) domain.Inbound {
 			t.Helper()
@@ -2403,7 +2515,7 @@ func TestPortConflicts_ConcurrentSharedQUICSalamanderParity(t *testing.T) {
 		entry2 := createNATTestMachine(t, srv, authHdr, "Entry-Move-2", "203.0.113.53", "public")
 		target1 := createNATTestMachine(t, srv, authHdr, "Target-Move-1", "", "nat_reverse")
 		target2 := createNATTestMachine(t, srv, authHdr, "Target-Move-2", "", "nat_reverse")
-		reportSalamanderReady(t, st, entry1, entry2, target1, target2)
+		reportSalamanderReady(t, srv, st, entry1, entry2, target1, target2)
 
 		createTargetInbound := func(machID, tag string, port int) domain.Inbound {
 			t.Helper()
@@ -2891,7 +3003,7 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 
 	entryMach := createNATTestMachine(t, srv, authHdr, "Entry-WizParity", "203.0.113.71", "public")
 	targetMach := createNATTestMachine(t, srv, authHdr, "Target-WizParity", "", "nat_reverse")
-	reportSalamanderReady(t, st, entryMach, targetMach)
+	reportSalamanderReady(t, srv, st, entryMach, targetMach)
 
 	inbRec := doReq(t, srv, http.MethodPost, ap+"/api/inbounds", map[string]any{
 		"machine_id":  targetMach.ID,

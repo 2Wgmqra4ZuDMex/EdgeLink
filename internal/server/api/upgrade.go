@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"golang.org/x/mod/semver"
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/crypto"
@@ -396,20 +395,6 @@ func parseMachineCapabilitiesSummary(raw string) machineCapabilitiesSummary {
 	out.Arch = normalizePlatformArch(out.Arch)
 	out.AgentVersion = strings.TrimSpace(out.AgentVersion)
 	return out
-}
-
-func agentSupportsSalamander(capabilitiesJSON string) bool {
-	version := parseMachineCapabilitiesSummary(capabilitiesJSON).AgentVersion
-	version = strings.TrimPrefix(version, "edgelink-agent/")
-	if strings.HasPrefix(version, "V") {
-		version = "v" + version[1:]
-	} else if !strings.HasPrefix(version, "v") {
-		version = "v" + version
-	}
-	// The semver package accepts shortened versions. Require an actual release version.
-	core := strings.SplitN(strings.SplitN(version, "+", 2)[0], "-", 2)[0]
-	return strings.Count(core, ".") == 2 && semver.IsValid(version) &&
-		semver.Prerelease(version) == "" && semver.Compare(version, "v0.6.3") >= 0
 }
 
 type machineUpgradeRequest struct {

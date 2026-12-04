@@ -18,6 +18,7 @@ import {
   listMachineHysteria2UDPRanges,
   listNATBoundOutbounds,
   reverseTunnelBindAddrAfterTransportChange,
+  reverseTunnelBindUpdate,
   parseDNSSettings,
   parsePortHoppingRanges,
   pickMatchingCertificateForTunnelEntry,
@@ -698,8 +699,16 @@ test("QUIC wizard allows the center to allocate the public UDP port", () => {
   draft.entry_listen_endpoint = "";
   assert.deepEqual(validateWizardStep(2, draft, []), []);
   assert.equal(buildWizardRequestPayload(draft).tunnel?.entry_listen_endpoint, "");
+  draft.entry_listen_endpoint = "entry.example.com";
+  assert.deepEqual(validateWizardStep(2, draft, []), []);
+  assert.equal(buildWizardRequestPayload(draft).tunnel?.entry_listen_endpoint, "entry.example.com");
   draft.entry_listen_endpoint = "quic://entry.example.com:29443";
   assert.equal(buildWizardRequestPayload(draft).tunnel?.entry_listen_endpoint, draft.entry_listen_endpoint);
+});
+
+test("QUIC advanced binding saves an edited address and explicitly clears a blank address", () => {
+  assert.deepEqual(reverseTunnelBindUpdate(" 127.0.0.1:52443 "), { entry_bind_addr: "127.0.0.1:52443" });
+  assert.deepEqual(reverseTunnelBindUpdate(""), { entry_bind_addr: "" });
 });
 
 test("reverse tunnel transport selection keeps explicit binds until the transport changes", () => {

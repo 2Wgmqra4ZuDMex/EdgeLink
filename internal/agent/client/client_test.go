@@ -316,6 +316,7 @@ type mockHub struct {
 	conns          []*mockConn
 	headers        []http.Header
 	received       []*protocol.Envelope
+	receivedChange chan struct{}
 	autoWelcome    bool
 	autoAck        bool
 	trafficAckHook func(rep protocol.TrafficReportPayload) (reply bool, accepted bool)
@@ -325,11 +326,12 @@ func newMockHub(t *testing.T) *mockHub {
 	t.Helper()
 	ln := newPipeListener()
 	h := &mockHub{
-		ln:          ln,
-		url:         "http://" + ln.Addr().String(),
-		upgrader:    websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
-		autoWelcome: true,
-		autoAck:     false,
+		ln:             ln,
+		url:            "http://" + ln.Addr().String(),
+		upgrader:       websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		autoWelcome:    true,
+		autoAck:        false,
+		receivedChange: make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/agent/ws", func(w http.ResponseWriter, r *http.Request) {
@@ -355,6 +357,8 @@ func newMockHub(t *testing.T) *mockHub {
 			}
 			h.mu.Lock()
 			h.received = append(h.received, env)
+			close(h.receivedChange)
+			h.receivedChange = make(chan struct{})
 			autoAck := h.autoAck
 			ackHook := h.trafficAckHook
 			h.mu.Unlock()
@@ -451,6 +455,37 @@ func (h *mockHub) findEnvelopes(msgType string) []*protocol.Envelope {
 	return out
 }
 
+func awaitMockPayload[T any](t *testing.T, ctx context.Context, hub *mockHub, msgType, description string, start int, matches func(T) bool) (T, int) {
+	t.Helper()
+	for {
+		hub.mu.Lock()
+		end := len(hub.received)
+		batch := hub.received[start:end]
+		change := hub.receivedChange
+		hub.mu.Unlock()
+		for i, env := range batch {
+			if env.Type != msgType {
+				continue
+			}
+			payload, err := protocol.DecodePayload[T](env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if matches(payload) {
+				return payload, start + i + 1
+			}
+		}
+		start = end
+		select {
+		case <-change:
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v", description, ctx.Err())
+			var zero T
+			return zero, start
+		}
+	}
+}
+
 func (h *mockHub) closeAllConns() {
 	h.mu.Lock()
 	conns := append([]*mockConn(nil), h.conns...)
@@ -482,15 +517,21 @@ func TestClient_AuthSyncDedupRollbackAndPermissions(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	runDone := make(chan error, 1)
 	go func() { runDone <- cl.Run(ctx) }()
 
 	// 1. Verify WS upgrade auth headers + auth.hello + heartbeat.telemetry honoring explicit 80ms interval.
-	waitCond(t, 3*time.Second, func() bool {
-		return len(hub.findEnvelopes(protocol.TypeHeartbeatTelemetry)) >= 2
-	}, "auth.hello, auth.welcome, and periodic heartbeat.telemetry")
+	_, firstHeartbeat := awaitMockPayload(t, ctx, hub, protocol.TypeHeartbeatTelemetry, "first heartbeat", 0, func(protocol.HeartbeatTelemetryPayload) bool { return true })
+	awaitMockPayload(t, ctx, hub, protocol.TypeHeartbeatTelemetry, "periodic heartbeat", firstHeartbeat, func(protocol.HeartbeatTelemetryPayload) bool { return true })
+	awaitApply := func(version int64) protocol.ApplyResultPayload {
+		t.Helper()
+		result, _ := awaitMockPayload(t, ctx, hub, protocol.TypeApplyResult, fmt.Sprintf("apply.result for v%d", version), 0, func(result protocol.ApplyResultPayload) bool {
+			return result.DesiredVersion == version
+		})
+		return result
+	}
 
 	hub.mu.Lock()
 	hdr := hub.headers[0]
@@ -525,14 +566,7 @@ func TestClient_AuthSyncDedupRollbackAndPermissions(t *testing.T) {
 		},
 	})
 
-	waitCond(t, 3*time.Second, func() bool {
-		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 1
-	}, "apply.result for v5")
-
-	res1, err := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[0])
-	if err != nil {
-		t.Fatalf("decode apply.result 1: %v", err)
-	}
+	res1 := awaitApply(5)
 	if res1.Status != "applied" || res1.AppliedVersion != 5 {
 		t.Fatalf("expected applied v5, got %+v", res1)
 	}
@@ -559,9 +593,9 @@ func TestClient_AuthSyncDedupRollbackAndPermissions(t *testing.T) {
 			SHA256:     goodSHA,
 		},
 	})
-	waitCond(t, 3*time.Second, func() bool {
-		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 2
-	}, "apply.result for dedup v6")
+	if res := awaitApply(6); res.Status != "applied" || res.AppliedVersion != 6 {
+		t.Fatalf("expected applied v6, got %+v", res)
+	}
 
 	callsAfterDedup, _, _, _ := drv.snapshot()
 	if callsAfterDedup != 1 {
@@ -581,14 +615,7 @@ func TestClient_AuthSyncDedupRollbackAndPermissions(t *testing.T) {
 			SHA256:     shaHex(badCfg),
 		},
 	})
-	waitCond(t, 3*time.Second, func() bool {
-		return len(hub.findEnvelopes(protocol.TypeApplyResult)) >= 3
-	}, "apply.result for rollback v7")
-
-	res3, err := protocol.DecodePayload[protocol.ApplyResultPayload](hub.findEnvelopes(protocol.TypeApplyResult)[2])
-	if err != nil {
-		t.Fatalf("decode apply.result 3: %v", err)
-	}
+	res3 := awaitApply(7)
 	if res3.Status != "rolled_back" || res3.AppliedVersion != 6 {
 		t.Fatalf("expected rolled_back keeping v6, got %+v", res3)
 	}
@@ -611,9 +638,7 @@ func TestClient_AuthSyncDedupRollbackAndPermissions(t *testing.T) {
 		Mode:      "web_pty",
 		TTLSec:    60,
 	})
-	waitCond(t, 3*time.Second, func() bool {
-		return len(hub.findEnvelopes(protocol.TypeControlAck)) >= 1
-	}, "control.ack")
+	awaitMockPayload(t, ctx, hub, protocol.TypeControlAck, "control.ack req-1", 0, func(ack protocol.ControlAckPayload) bool { return ack.RequestID == "req-1" })
 
 	// 6. Clean Close() does not stop CoreDriver.
 	if err := cl.Close(); err != nil {
@@ -649,24 +674,22 @@ func TestClient_TrafficBufferOfflineReplayAndAck(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	runDone := make(chan error, 1)
 	go func() { runDone <- cl.Run(ctx) }()
 
 	// Wait for initial WS connection.
-	waitCond(t, 3*time.Second, func() bool {
-		return len(hub.findEnvelopes(protocol.TypeAuthHello)) >= 1
-	}, "initial auth.hello")
+	awaitMockPayload(t, ctx, hub, protocol.TypeAuthHello, "initial auth.hello", 0, func(protocol.AuthHelloPayload) bool { return true })
 
 	// Enqueue traffic batch #1; mockHub has autoAck=false so it stays un-acked in state.json.
 	drv.enqueueStats([]domain.TrafficUsageRecord{
 		{UserUUID: "u-1", InboundTag: "vless-in", UpBytes: 100, DownBytes: 200},
 	})
 
-	waitCond(t, 3*time.Second, func() bool {
-		return len(hub.findEnvelopes(protocol.TypeTrafficReport)) >= 1
-	}, "traffic.report #1")
+	first, lastFrame := awaitMockPayload(t, ctx, hub, protocol.TypeTrafficReport, "first traffic batch", 0, func(report protocol.TrafficReportPayload) bool {
+		return report.ReportID != "" && len(report.Records) == 1 && report.Records[0].UserUUID == "u-1" && report.Records[0].UpBytes == 100 && report.Records[0].DownBytes == 200
+	})
 
 	// Verify state.json holds the un-acked report.
 	waitCond(t, 2*time.Second, func() bool {
@@ -678,7 +701,7 @@ func TestClient_TrafficBufferOfflineReplayAndAck(t *testing.T) {
 		if json.Unmarshal(b, &st) != nil {
 			return false
 		}
-		return len(st.PendingTraffic) == 1
+		return len(st.PendingTraffic) == 1 && st.PendingTraffic[0].ReportID == first.ReportID
 	}, "state.json persists un-acked traffic report")
 
 	// Force disconnect and pause auto-welcome briefly? Even simpler: close conns while collecting offline stats,
@@ -692,12 +715,15 @@ func TestClient_TrafficBufferOfflineReplayAndAck(t *testing.T) {
 	drv.enqueueStats([]domain.TrafficUsageRecord{
 		{UserUUID: "u-2", InboundTag: "vless-in", UpBytes: 300, DownBytes: 400},
 	})
+	awaitMockPayload(t, ctx, hub, protocol.TypeTrafficReport, "replayed first traffic batch", lastFrame, func(report protocol.TrafficReportPayload) bool {
+		return report.ReportID == first.ReportID
+	})
+	awaitMockPayload(t, ctx, hub, protocol.TypeTrafficReport, "second traffic batch", lastFrame, func(report protocol.TrafficReportPayload) bool {
+		return report.ReportID != first.ReportID && len(report.Records) == 1 && report.Records[0].UserUUID == "u-2" && report.Records[0].UpBytes == 300 && report.Records[0].DownBytes == 400
+	})
 
 	waitCond(t, 5*time.Second, func() bool {
-		// Wait until reconnected AND all pending traffic reports have been acked & cleared from state.json.
-		if len(hub.findEnvelopes(protocol.TypeAuthHello)) < 2 {
-			return false
-		}
+		// The expected batches were observed on the wire. Verify ACK cleanup on disk.
 		b, err := os.ReadFile(stateFile)
 		if err != nil {
 			return false
@@ -706,7 +732,7 @@ func TestClient_TrafficBufferOfflineReplayAndAck(t *testing.T) {
 		if json.Unmarshal(b, &st) != nil {
 			return false
 		}
-		return len(st.PendingTraffic) == 0 && len(hub.findEnvelopes(protocol.TypeTrafficReport)) >= 3
+		return len(st.PendingTraffic) == 0
 	}, "replayed traffic reports after reconnect and cleared state.json after traffic.ack")
 
 	cancel()

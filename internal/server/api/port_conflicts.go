@@ -12,6 +12,7 @@ import (
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/porthop"
+	"edgelink/internal/pkg/protocol"
 	"edgelink/internal/server/compiler"
 )
 
@@ -335,7 +336,7 @@ func tunnelUDPListenerHost(tun domain.ReverseTunnel) string {
 		}
 	}
 	host, _, _ := net.SplitHostPort(address)
-	return normalizeListenerHost(host)
+	return protocol.NormalizeQUICListenHost(host)
 }
 
 func udpListenerHostsOverlap(a, b string) bool {

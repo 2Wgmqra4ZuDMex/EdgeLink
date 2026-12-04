@@ -907,12 +907,10 @@ func (m *QUICMuxManager) registerServerQUICRoute(mt *quicManagedTunnel) (func(),
 		listenAddr = mt.bindAddr
 		allowHostnameWildcardFallback = false
 	}
-	if host, port, splitErr := net.SplitHostPort(listenAddr); splitErr == nil {
-		if ip := net.ParseIP(host); ip != nil {
-			listenAddr = net.JoinHostPort(ip.String(), port)
-		}
-	}
-	_, listenPort, _ := net.SplitHostPort(listenAddr)
+	host, listenPort, _ := net.SplitHostPort(listenAddr)
+	host = protocol.NormalizeQUICListenHost(host)
+	listenAddr = net.JoinHostPort(host, listenPort)
+	allowHostnameWildcardFallback = allowHostnameWildcardFallback && net.ParseIP(host) == nil
 	useShared := listenPort != "0"
 
 	m.quicServersMu.Lock()
@@ -920,7 +918,7 @@ func (m *QUICMuxManager) registerServerQUICRoute(mt *quicManagedTunnel) (func(),
 	var srv *sharedQUICServer
 	if useShared {
 		srv = m.quicServers[listenAddr]
-		if srv == nil && allowHostnameWildcardFallback && net.ParseIP(mt.endpoint.host) == nil {
+		if srv == nil && allowHostnameWildcardFallback {
 			wildcardAddr := net.JoinHostPort("0.0.0.0", mt.endpoint.port)
 			srv = m.quicServers[wildcardAddr]
 		}
@@ -951,7 +949,7 @@ func (m *QUICMuxManager) registerServerQUICRoute(mt *quicManagedTunnel) (func(),
 
 	effectiveKey := listenAddr
 	quicUDPConn, err := m.listenPacket(context.Background(), "udp", listenAddr)
-	if err != nil && allowHostnameWildcardFallback && net.ParseIP(mt.endpoint.host) == nil {
+	if err != nil && allowHostnameWildcardFallback {
 		wildcardAddr := net.JoinHostPort("0.0.0.0", mt.endpoint.port)
 		quicUDPConn, err = m.listenPacket(context.Background(), "udp", wildcardAddr)
 		if err == nil {

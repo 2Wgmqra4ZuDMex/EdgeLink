@@ -83,6 +83,43 @@ func TestWizardQUICReservesForwardPortAndWarnsWithoutTrustedCertificate(t *testi
 	}
 }
 
+func TestWizardQUICUsesDirectEntryAddress(t *testing.T) {
+	srv, _, _, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	endpoint := srv.AdminPath() + "/api/wizard/preview"
+	entry := createNATTestMachine(t, srv, auth, "Direct-Entry", "203.0.113.71", "public")
+	noIP := createNATTestMachine(t, srv, auth, "Entry-Without-IP", "", "public")
+	for _, tc := range []struct {
+		name, machine, input, want string
+		code                       int
+	}{
+		{"separate subscription hostname", entry.ID, "", "quic://203.0.113.71:29443", http.StatusOK},
+		{"explicit direct hostname", entry.ID, "entry.example.com", "quic://entry.example.com:29443", http.StatusOK},
+		{"explicit endpoint without public IP", noIP.ID, "quic://entry.example.com:52443", "quic://entry.example.com:52443", http.StatusOK},
+		{"reject subscription fallback", noIP.ID, "", "", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := map[string]any{
+				"template": "nat_reverse_landing", "entry_machine_id": tc.machine, "domain": "subscription.example.com",
+				"machine":       map[string]any{"name": "quic-landing"},
+				"tunnel":        map[string]any{"transport": "quic_mux", "entry_listen_endpoint": tc.input},
+				"entry_forward": map[string]any{"mode": "direct_port", "public_port": 25443},
+			}
+			rec := doReq(t, srv, http.MethodPost, endpoint, request, auth)
+			if rec.Code != tc.code {
+				t.Fatalf("status %d, want %d: %s", rec.Code, tc.code, rec.Body.String())
+			}
+			if tc.code == http.StatusOK {
+				var out wizardPreviewResponse
+				mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &out)
+				if out.ReverseTunnel.EntryListenEndpoint != tc.want {
+					t.Fatalf("entry endpoint %q, want %q", out.ReverseTunnel.EntryListenEndpoint, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestWizardTunnelCertificateChecksActualSANAndTrust(t *testing.T) {
 	now := time.Now()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

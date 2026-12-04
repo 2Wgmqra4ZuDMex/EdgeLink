@@ -20,6 +20,11 @@ func toWSURL(httpURL, path string) string {
 
 func connectTestAgentWS(t *testing.T, tsURL, machineID, machineToken string) *websocket.Conn {
 	t.Helper()
+	return connectTestAgentVersion(t, tsURL, machineID, machineToken, "0.3.0-test")
+}
+
+func connectTestAgentVersion(t *testing.T, tsURL, machineID, machineToken, version string) *websocket.Conn {
+	t.Helper()
 	ws, _, err := websocket.DefaultDialer.Dial(toWSURL(tsURL, "/agent/ws"), http.Header{
 		"X-Machine-Token": []string{machineToken},
 	})
@@ -32,7 +37,7 @@ func connectTestAgentWS(t *testing.T, tsURL, machineID, machineToken string) *we
 
 	env, err := protocol.NewEnvelope(protocol.TypeAuthHello, machineID, protocol.AuthHelloPayload{
 		MachineToken: machineToken,
-		AgentVersion: "0.3.0-test",
+		AgentVersion: version,
 		Hostname:     "api-ops-edge",
 		OS:           "linux",
 		Arch:         "amd64",

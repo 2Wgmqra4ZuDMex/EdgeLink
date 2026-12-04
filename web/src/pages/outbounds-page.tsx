@@ -495,8 +495,9 @@ export function OutboundsPage() {
                         const live = liveTunnelTelemetryMap.get(
                           matchedTunnel.id,
                         );
-                        const effectiveStatus =
-                          live?.status || matchedTunnel.status;
+                        const effectiveStatus = matchedTunnel.status_reason
+                          ? matchedTunnel.status
+                          : live?.status || matchedTunnel.status;
                         const effectiveLatency =
                           live && live.latency_ms > 0
                             ? live.latency_ms
@@ -559,7 +560,9 @@ export function OutboundsPage() {
                                       : "—"}
                                   </span>
                                 </div>
-                                {live?.last_error ? (
+                                {matchedTunnel.status_reason ? (
+                                  <span className="text-xs text-destructive">{matchedTunnel.status_reason}</span>
+                                ) : live?.last_error ? (
                                   <span className="max-w-48 truncate text-[11px] text-destructive">
                                     {live.last_error}
                                   </span>
@@ -751,7 +754,7 @@ export function OutboundsPage() {
                       const targetMachine = machineMap.get(tun.target_machine_id);
                       const targetInbound = inboundMap.get(tun.target_inbound_id);
                       const live = liveTunnelTelemetryMap.get(tun.id);
-                      const effectiveStatus = live?.status || tun.status;
+                      const effectiveStatus = tun.status_reason ? tun.status : live?.status || tun.status;
                       const effectiveLatency =
                         live && live.latency_ms > 0
                           ? live.latency_ms
@@ -827,6 +830,9 @@ export function OutboundsPage() {
                             <div className="flex flex-col gap-0.5">
                               <div className="flex items-center gap-2">
                                 <TunnelStatusBadge status={effectiveStatus} />
+                                {tun.status_reason ? (
+                                  <span className="text-xs text-destructive">{tun.status_reason}</span>
+                                ) : null}
                                 <span className="font-mono text-xs text-muted-foreground">
                                   {effectiveLatency > 0
                                     ? `${effectiveLatency} ms`

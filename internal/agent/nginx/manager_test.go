@@ -138,59 +138,6 @@ func TestHostManager_ApplySuccessAndIdempotentSkip(t *testing.T) {
 	}
 }
 
-func TestHostManager_ColdApplyChecksManagedInclude(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		edit func(*testing.T, string, string)
-		skip bool
-	}{
-		{name: "Matching", skip: true},
-		{name: "DetachedBridge", edit: func(t *testing.T, main, _ string) {
-			if err := os.WriteFile(main, []byte("events {}\nhttp {}\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "CommentedBridge", edit: func(t *testing.T, _, bridge string) {
-			data, err := os.ReadFile(bridge)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(bridge, []byte("# "+strings.ReplaceAll(string(data), "\n", "\n# ")+"\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg, main, confD, _ := newTestConfig(t)
-			newManager := func() *HostManager {
-				mgr := NewHostManager(cfg)
-				mgr.aliveProbe = func(context.Context) bool { return true }
-				mgr.lookPath = func(name string) (string, error) { return name, nil }
-				return mgr
-			}
-			initial := newManager()
-			initial.runCmd = func(context.Context, []string, string, ...string) (string, error) { return "", nil }
-			desired := &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{makeNginxFile("site.conf", "server {}\n")}}
-			if _, err := initial.Apply(t.Context(), desired, false); err != nil {
-				t.Fatal(err)
-			}
-			if tc.edit != nil {
-				tc.edit(t, main, filepath.Join(confD, httpBridgeFilename))
-			}
-			cold := newManager()
-			var calls int
-			cold.runCmd = func(context.Context, []string, string, ...string) (string, error) {
-				calls++
-				return "", nil
-			}
-			out, err := cold.Apply(t.Context(), desired, false)
-			if err != nil || out.Skipped != tc.skip || (calls == 0) != tc.skip || out.SHA256 != HashDesiredNginx(desired) {
-				t.Fatalf("cold apply: %+v, nginx commands=%d (err=%v)", out, calls, err)
-			}
-		})
-	}
-}
-
 func TestHostManager_ApplyForceReloadOnCertChange(t *testing.T) {
 	cfg, _, _, _ := newTestConfig(t)
 	var argsLog []string

@@ -60,6 +60,9 @@ type LocalState struct {
 	Tunnels        []protocol.DesiredTunnel        `json:"tunnels,omitempty"`
 	SingboxConfig  json.RawMessage                 `json:"singbox_config,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
+
+	// Certificate batch from an Nginx reload ahead of the applied version.
+	NginxCertsSHA256 string `json:"nginx_certs_sha256,omitempty"`
 }
 
 // OpsExecutor handles ephemeral Web PTY and reverse SSH operations sessions.
@@ -883,10 +886,15 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		desiredNginxSHA := nginx.HashDesiredNginx(payload.Nginx)
 		c.stateMu.Lock()
 		curNginxSHA := c.state.NginxSHA256
+		curNginxCertsSHA := c.state.NginxCertsSHA256
 		c.stateMu.Unlock()
 		nextNginxSHA = curNginxSHA
+		if curNginxCertsSHA == "" {
+			curNginxCertsSHA = curCertsSHA
+		}
+		nginxCertsChanged := certsSHA != "" && certsSHA != curNginxCertsSHA
 
-		nginxUnchanged := desiredNginxSHA == curNginxSHA && !certsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
+		nginxUnchanged := desiredNginxSHA == curNginxSHA && !nginxCertsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
 		if nginxUnchanged {
 			steps["nginx"] = protocol.ApplyStepResult{
 				Status:     "skipped",
@@ -894,7 +902,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			}
 		} else {
 			nginxStart := time.Now()
-			outcome, err := c.nginx.Apply(ctx, payload.Nginx, certsChanged)
+			outcome, err := c.nginx.Apply(ctx, payload.Nginx, nginxCertsChanged)
 			dur := time.Since(nginxStart).Milliseconds()
 			if err != nil {
 				stepStatus := "failed"
@@ -918,6 +926,18 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			nextNginxSHA = outcome.SHA256
 			if nextNginxSHA == "" && outcome.Skipped && desiredNginxSHA != "" {
 				nextNginxSHA = desiredNginxSHA
+			}
+			// A reload survives later failures. Disk-only writes wait for full success.
+			if outcome.Reloaded && (nextNginxSHA != curNginxSHA || nginxCertsChanged) {
+				c.stateMu.Lock()
+				c.state.NginxSHA256 = nextNginxSHA
+				if certsSHA != "" {
+					c.state.NginxCertsSHA256 = certsSHA
+				}
+				if err := c.persistStateLocked(); err != nil {
+					c.logf("client: persist Nginx digests: %v", err)
+				}
+				c.stateMu.Unlock()
 			}
 			stepStatus := "ok"
 			if outcome.Skipped {
@@ -1094,6 +1114,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		c.state.AppliedVersion = payload.DesiredVersion
 		if c.nginx != nil {
 			c.state.NginxSHA256 = nextNginxSHA
+			c.state.NginxCertsSHA256 = ""
 		}
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
@@ -1165,6 +1186,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		c.state.AppliedVersion = payload.DesiredVersion
 		if c.nginx != nil {
 			c.state.NginxSHA256 = nextNginxSHA
+			c.state.NginxCertsSHA256 = ""
 		}
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
@@ -1195,7 +1217,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	err := c.driver.ApplyConfig(ctx, payload.Singbox.ConfigJSON, desiredSHA)
 	dur := time.Since(applyStart).Milliseconds()
 	if err != nil {
-		// Rollback: revert pre-singbox subsystems and keep previous AppliedVersion, SingboxSHA256, SingboxConfig, and state.json intact.
+		// Roll back tunnels and port hops and keep the previous sing-box config and applied version.
 		rollbackPreSingbox()
 		steps["singbox"] = protocol.ApplyStepResult{
 			Status:     "failed",
@@ -1217,6 +1239,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	c.state.SingboxSHA256 = desiredSHA
 	if c.nginx != nil {
 		c.state.NginxSHA256 = nextNginxSHA
+		c.state.NginxCertsSHA256 = ""
 	}
 	if c.dnsMgr != nil {
 		c.state.DNSSHA256 = nextDNSSHA
@@ -1519,6 +1542,8 @@ type localStateEnvelope struct {
 	PortHops       []protocol.DesiredPortHop       `json:"port_hops,omitempty"`
 	Tunnels        []protocol.DesiredTunnel        `json:"tunnels,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
+
+	NginxCertsSHA256 string `json:"nginx_certs_sha256,omitempty"`
 }
 
 func (c *Client) persistStateLocked() error {
@@ -1533,6 +1558,8 @@ func (c *Client) persistStateLocked() error {
 		PortHops:       c.state.PortHops,
 		Tunnels:        c.state.Tunnels,
 		PendingTraffic: c.state.PendingTraffic,
+
+		NginxCertsSHA256: c.state.NginxCertsSHA256,
 	}
 	data, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {

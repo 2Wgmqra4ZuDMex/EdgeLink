@@ -129,6 +129,10 @@ func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "tag is required")
 		return
 	}
+	if err := validateBuiltinOutboundTag(tag); err != nil {
+		writeDomainError(w, err)
+		return
+	}
 	if !isValidOutboundType(req.Type) {
 		writeJSONError(w, http.StatusBadRequest, "invalid outbound type")
 		return
@@ -223,6 +227,12 @@ func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request, id
 		if tag == "" {
 			writeJSONError(w, http.StatusBadRequest, "tag must not be empty")
 			return
+		}
+		if tag != cur.Tag {
+			if err := validateBuiltinOutboundTag(tag); err != nil {
+				writeDomainError(w, err)
+				return
+			}
 		}
 		cur.Tag = tag
 	}
@@ -1808,7 +1818,7 @@ func resolveAutoTunnelOutboundTag(explicit string, targetMachine domain.Machine,
 		shortProto = "vless"
 	}
 	baseName := strings.TrimSpace(targetMachine.Name)
-	if baseName == "" {
+	if baseName == "" || validateBuiltinOutboundTag(baseName) != nil {
 		baseName = "nat"
 	}
 	baseTag := baseName + "-" + shortProto
@@ -2365,20 +2375,21 @@ func (s *Server) dryRunCompileMachine(ctx context.Context, machineID string, ov 
 	}
 
 	now := time.Now().UTC()
-	inboundInputs := make([]compiler.InboundInput, 0, len(inbounds))
+	var nginxConfigs []domain.NginxConfig
 	for _, in := range inbounds {
-		inCopy := dryRunACMECertFallback(in, certPaths)
-		var users []domain.User
-		if inCopy.Enabled {
-			users, err = s.store.ListActiveUsersForInbound(ctx, inCopy.ID, now)
+		if in.Enabled && in.HY2MasqueradeSiteID() != "" {
+			nginxConfigs, err = s.store.ListNginxConfigsByMachine(ctx, machineID)
 			if err != nil {
 				return err
 			}
+			break
 		}
-		inboundInputs = append(inboundInputs, compiler.InboundInput{
-			Inbound: inCopy,
-			Users:   users,
-		})
+	}
+	inboundInputs, err := compiler.LoadInboundInputs(ctx, s.store, inbounds, nginxConfigs, now, func(in domain.Inbound) domain.Inbound {
+		return dryRunACMECertFallback(in, certPaths)
+	})
+	if err != nil {
+		return err
 	}
 
 	_, err = s.dryRunCompiler().Compile(ctx, compiler.CompileInput{

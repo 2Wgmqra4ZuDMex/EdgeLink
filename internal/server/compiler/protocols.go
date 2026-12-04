@@ -17,9 +17,10 @@ import (
 // BuildContext provides machine-level context and secret/certificate lookup
 // needed by ProtocolAdapter implementations while compiling an inbound.
 type BuildContext struct {
-	Machine    domain.Machine
-	CertPaths  map[string]CertPaths
-	DecryptKey []byte
+	hy2LineUsers []relayUserEntry
+	Machine      domain.Machine
+	CertPaths    map[string]CertPaths
+	DecryptKey   []byte
 }
 
 // ProtocolAdapter compiles a single domain.Inbound and its authorized users
@@ -191,14 +192,20 @@ func (hysteria2Adapter) BuildInbound(ctx context.Context, in domain.Inbound, use
 	}
 
 	compiledUsers := make([]map[string]any, 0, len(users))
-	for _, u := range users {
-		compiledUsers = append(compiledUsers, map[string]any{
-			"name":     ScopedStatsUserName(in.Tag, u.UUID),
-			"password": u.UUID,
-		})
+	if bctx.hy2LineUsers == nil {
+		for _, u := range users {
+			compiledUsers = append(compiledUsers, map[string]any{
+				"name":     ScopedStatsUserName(in.Tag, u.UUID),
+				"password": u.UUID,
+			})
+		}
+	} else {
+		for _, user := range bctx.hy2LineUsers {
+			compiledUsers = append(compiledUsers, map[string]any{"name": user.Name, "password": user.Credential})
+		}
 	}
 
-	relayUsers, err := parseRelayUsers(settings, in.Tag, domain.ProtocolHysteria2, users, false)
+	relayUsers, err := parseRelayUsers(settings, in.Tag, domain.ProtocolHysteria2, users, false, bctx.hy2LineUsers...)
 	if err != nil {
 		return nil, err
 	}
@@ -771,7 +778,7 @@ func ValidateInboundRelayUsers(protocol domain.InboundProtocol, settingsJSON, ta
 	return err
 }
 
-func parseRelayUsers(settings map[string]any, inboundTag string, protocol domain.InboundProtocol, activeUsers []domain.User, allowFlow bool) ([]relayUserEntry, error) {
+func parseRelayUsers(settings map[string]any, inboundTag string, protocol domain.InboundProtocol, activeUsers []domain.User, allowFlow bool, lineUsers ...relayUserEntry) ([]relayUserEntry, error) {
 	if settings == nil {
 		return nil, nil
 	}
@@ -805,6 +812,10 @@ func parseRelayUsers(settings map[string]any, inboundTag string, protocol domain
 		}
 		activeCreds[u.UUID] = struct{}{}
 		usedNames[ScopedStatsUserName(inboundTag, u.UUID)] = struct{}{}
+	}
+	for _, u := range lineUsers {
+		activeCreds[u.Credential] = struct{}{}
+		usedNames[u.Name] = struct{}{}
 	}
 
 	type parsedRelayCandidate struct {

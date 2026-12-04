@@ -1,7 +1,9 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -451,6 +453,16 @@ type Inbound struct {
 	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
+func (in Inbound) HY2MasqueradeSiteID() string {
+	var settings struct {
+		SiteID string `json:"masquerade_site_id"`
+	}
+	if in.Protocol == ProtocolHysteria2 && json.Unmarshal([]byte(in.SettingsJSON), &settings) == nil {
+		return strings.TrimSpace(settings.SiteID)
+	}
+	return ""
+}
+
 // Outbound defines an egress path or chained detour on a machine.
 type Outbound struct {
 	ID               string       `json:"id"`
@@ -505,11 +517,15 @@ type ReverseTunnel struct {
 	UpdatedAt           time.Time               `json:"updated_at"`
 }
 
+// HY2BuiltinDirect is the logical node's explicit built-in outbound choice.
+const HY2BuiltinDirect = "@builtin/direct"
+
 // Node represents a logical subscription entry decoupled from physical inbounds.
 type Node struct {
 	ID              string    `json:"id"`
 	Name            string    `json:"name"`
 	InboundID       string    `json:"inbound_id"`
+	OutboundTag     string    `json:"outbound_tag,omitempty"`
 	EntryMachineID  *string   `json:"entry_machine_id,omitempty"`
 	ServerAddr      string    `json:"server_addr"`
 	ServerPort      int       `json:"server_port"`

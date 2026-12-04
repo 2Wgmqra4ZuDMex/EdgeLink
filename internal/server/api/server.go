@@ -517,6 +517,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request, toke
 	formatRaw := firstNonEmpty(q.Get("format"), q.Get("target"), q.Get("flag"))
 	res, err := sub.Render(sub.RenderRequest{
 		User:                *user,
+		MasterKey:           s.cfg.MasterKey,
 		Token:               secondaryTok,
 		Entries:             entries,
 		Format:              sub.Format(formatRaw),
@@ -1704,7 +1705,7 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.checkInboundUniqueness(ctx, machineID, "", tag, listen, req.ListenPort); err != nil {
+	if err := s.checkInboundUniqueness(ctx, domain.Inbound{MachineID: machineID, Tag: tag, Listen: listen, ListenPort: req.ListenPort, Protocol: req.Protocol}); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -1752,6 +1753,10 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		TransportJSON: transportJSON,
 		SettingsJSON:  settingsJSON,
 		Enabled:       enabled,
+	}
+	if err := s.validateHY2Inbound(ctx, *in); err != nil {
+		writeDomainError(w, err)
+		return
 	}
 
 	machineTunnels, err := s.store.ListReverseTunnelsByMachine(ctx, machineID)
@@ -2022,7 +2027,11 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request, id 
 		cur.Enabled = *req.Enabled
 	}
 
-	if err := s.checkInboundUniqueness(ctx, cur.MachineID, cur.ID, cur.Tag, cur.Listen, cur.ListenPort); err != nil {
+	if err := s.checkInboundUniqueness(ctx, *cur); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.validateHY2Inbound(ctx, *cur); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -2152,23 +2161,27 @@ func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request, id 
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
-func (s *Server) checkInboundUniqueness(ctx context.Context, machineID, excludeID, tag, listen string, port int) error {
-	existing, err := s.store.ListInboundsByMachine(ctx, machineID)
+func (s *Server) checkInboundUniqueness(ctx context.Context, candidate domain.Inbound) error {
+	existing, err := s.store.ListInboundsByMachine(ctx, candidate.MachineID)
 	if err != nil {
 		return err
 	}
+	return s.checkInboundConflicts(ctx, existing, candidate)
+}
+
+func (s *Server) checkInboundConflicts(ctx context.Context, existing []domain.Inbound, candidate domain.Inbound) error {
 	for _, in := range existing {
-		if excludeID != "" && in.ID == excludeID {
+		if candidate.ID != "" && in.ID == candidate.ID {
 			continue
 		}
-		if in.Tag == tag {
-			return fmt.Errorf("%w: inbound tag %q already exists on machine %s", domain.ErrConflict, tag, machineID)
+		if in.Tag == candidate.Tag {
+			return fmt.Errorf("%w: inbound tag %q already exists on machine %s", domain.ErrConflict, candidate.Tag, candidate.MachineID)
 		}
-		if in.Listen == listen && in.ListenPort == port {
-			return fmt.Errorf("%w: inbound %s:%d already bound on machine %s", domain.ErrConflict, listen, port, machineID)
+		if in.Listen == candidate.Listen && in.ListenPort == candidate.ListenPort {
+			return fmt.Errorf("%w: inbound %s:%d already bound on machine %s", domain.ErrConflict, candidate.Listen, candidate.ListenPort, candidate.MachineID)
 		}
 	}
-	return nil
+	return s.checkHY2StatsTagConflicts(ctx, existing, candidate, "")
 }
 
 func normalizeJSONObjectString(raw string) (string, error) {
@@ -2195,6 +2208,9 @@ func prepareInboundSettings(tlsMode domain.TLSMode, rawJSON string, existingJSON
 	var settings map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &settings); err != nil || settings == nil {
 		return "", fmt.Errorf("%w: invalid settings_json", domain.ErrInvalidInput)
+	}
+	if siteID, ok := settings["masquerade_site_id"].(string); ok {
+		settings["masquerade_site_id"] = strings.TrimSpace(siteID)
 	}
 
 	if tlsMode != domain.TLSModeReality {
@@ -2398,6 +2414,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name            string   `json:"name"`
 		InboundID       string   `json:"inbound_id"`
+		OutboundTag     string   `json:"outbound_tag"`
 		EntryMachineID  *string  `json:"entry_machine_id"`
 		ServerAddr      string   `json:"server_addr"`
 		ServerPort      int      `json:"server_port"`
@@ -2465,8 +2482,10 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	n := &domain.Node{
+		ID:              uuid.NewString(),
 		Name:            name,
 		InboundID:       inb.ID,
+		OutboundTag:     req.OutboundTag,
 		EntryMachineID:  entryMachineID,
 		ServerAddr:      serverAddr,
 		ServerPort:      req.ServerPort,
@@ -2479,7 +2498,14 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		ExtraParamsJSON: extraJSON,
 		Visible:         visible,
 	}
-	if err := s.store.CreateNode(ctx, n); err != nil {
+	unlock, err := s.lockHY2NodeStatsTag(ctx, inb, n)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	err = s.store.CreateNode(ctx, n)
+	unlock()
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -2500,6 +2526,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, id str
 	var req struct {
 		Name            *string   `json:"name"`
 		InboundID       *string   `json:"inbound_id"`
+		OutboundTag     *string   `json:"outbound_tag"`
 		EntryMachineID  *string   `json:"entry_machine_id"`
 		ServerAddr      *string   `json:"server_addr"`
 		ServerPort      *int      `json:"server_port"`
@@ -2547,6 +2574,9 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, id str
 			}
 			cur.EntryMachineID = &emid
 		}
+	}
+	if req.OutboundTag != nil {
+		cur.OutboundTag = *req.OutboundTag
 	}
 	if req.ServerAddr != nil {
 		addr := strings.TrimSpace(*req.ServerAddr)
@@ -2597,7 +2627,14 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, id str
 		cur.Visible = *req.Visible
 	}
 
-	if err := s.store.UpdateNode(ctx, cur); err != nil {
+	unlock, err := s.lockHY2NodeStatsTag(ctx, newInb, cur)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	err = s.store.UpdateNode(ctx, cur)
+	unlock()
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}

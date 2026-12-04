@@ -17,6 +17,7 @@ import (
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/porthop"
+	"edgelink/internal/server/hy2"
 )
 
 // Format identifies a supported pure-node subscription output format.
@@ -40,6 +41,7 @@ type NodeEntry struct {
 // RenderRequest encapsulates all inputs needed to render a user's pure-node subscription.
 type RenderRequest struct {
 	User                domain.User
+	MasterKey           []byte
 	Token               *domain.SubscriptionToken
 	Entries             []NodeEntry
 	Format              Format
@@ -112,6 +114,19 @@ func Render(req RenderRequest) (*RenderResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	for i := range resolved {
+		node := &resolved[i]
+		if node.Protocol != domain.ProtocolHysteria2 {
+			continue
+		}
+		node.HY2Password = req.User.UUID
+		if node.LineID != "" {
+			node.HY2Password, err = hy2.LinePassword(req.MasterKey, req.User.UUID, node.LineID)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	var body []byte
 	var contentType string
@@ -177,6 +192,8 @@ func isTrafficQuotaExhausted(up, down, limit int64) bool {
 }
 
 type resolvedNode struct {
+	LineID         string
+	HY2Password    string
 	DisplayName    string
 	Protocol       domain.InboundProtocol
 	Server         string
@@ -410,7 +427,12 @@ func resolveNodeEntry(entry NodeEntry, taken map[string]bool) (resolvedNode, err
 		return resolvedNode{}, fmt.Errorf("%w: unsupported subscription protocol %q", domain.ErrInvalidInput, entry.Inbound.Protocol)
 	}
 
+	var lineID string
+	if entry.Node.OutboundTag != "" {
+		lineID = entry.Node.ID
+	}
 	return resolvedNode{
+		LineID:         lineID,
 		DisplayName:    displayName,
 		Protocol:       entry.Inbound.Protocol,
 		Server:         bareHost,
@@ -666,7 +688,7 @@ func buildClashProxy(n resolvedNode, user domain.User) map[string]any {
 		attachClashTransport(p, n)
 
 	case domain.ProtocolHysteria2:
-		p["password"] = user.UUID
+		p["password"] = n.HY2Password
 		p["alpn"] = n.ALPN
 		if n.SNI != "" {
 			p["sni"] = n.SNI
@@ -865,7 +887,7 @@ func buildSingBoxOutbound(n resolvedNode, user domain.User) map[string]any {
 		}
 
 	case domain.ProtocolHysteria2:
-		out["password"] = user.UUID
+		out["password"] = n.HY2Password
 		if len(n.PortRanges) > 0 {
 			delete(out, "server_port")
 			out["server_ports"] = porthop.FormatSingBox(n.PortRanges)
@@ -998,7 +1020,7 @@ func buildNodeURI(n resolvedNode, user domain.User) string {
 		if n.Ports != "" {
 			params = append(params, linkParam{"mport", n.Ports})
 		}
-		return formatShareURL("hysteria2", url.User(user.UUID), n.ServerForURI, n.Port, params, n.DisplayName)
+		return formatShareURL("hysteria2", url.User(n.HY2Password), n.ServerForURI, n.Port, params, n.DisplayName)
 
 	case domain.ProtocolTrojan:
 		netType := n.TransportType

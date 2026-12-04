@@ -422,6 +422,24 @@ func (s *Store) DeleteNginxConfigAndBump(ctx context.Context, id string) (string
 		return "", err
 	}
 	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT i.tag, i.settings_json FROM inbounds i
+		JOIN nginx_configs n ON n.machine_id = i.machine_id WHERE n.id = ? AND i.protocol = 'hysteria2'`, id)
+	if err != nil {
+		return "", translateErr(err, false)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		in := domain.Inbound{Protocol: domain.ProtocolHysteria2}
+		if err := rows.Scan(&in.Tag, &in.SettingsJSON); err != nil {
+			return "", translateErr(err, false)
+		}
+		if in.HY2MasqueradeSiteID() == id {
+			return "", fmt.Errorf("%w: 请先修改引用该伪装站的 HY2 入站 %q", domain.ErrConflict, in.Tag)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", translateErr(err, false)
+	}
 	var machineID string
 	if err := tx.QueryRowContext(ctx, `DELETE FROM nginx_configs WHERE id = ? RETURNING machine_id`, id).Scan(&machineID); err != nil {
 		return "", translateErr(err, true)

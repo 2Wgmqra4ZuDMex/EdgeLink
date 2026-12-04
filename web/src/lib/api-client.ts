@@ -197,6 +197,7 @@ export type {
 export interface NodePayload {
   name: string;
   inbound_id: string;
+  outbound_tag?: string;
   entry_machine_id?: string | null;
   server_addr: string;
   server_port: number;

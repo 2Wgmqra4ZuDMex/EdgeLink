@@ -317,6 +317,10 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 	unlock := s.lockChainKeys("machine:"+oldMachineID, "machine:"+cur.MachineID)
 	defer unlock()
 
+	if err := s.validateHY2MasqueradeSiteChange(ctx, cur.ID, oldMachineID, cur); err != nil {
+		writeDomainError(w, err)
+		return
+	}
 	if err := s.validateAndCompileNginxConfig(ctx, *cur, *machine, cur.ID); err != nil {
 		writeDomainError(w, err)
 		return

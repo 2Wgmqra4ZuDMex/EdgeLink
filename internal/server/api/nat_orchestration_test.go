@@ -427,6 +427,40 @@ func TestNATOrchestration_AutoProvisionAllProtocols(t *testing.T) {
 	}
 }
 
+func TestNATOrchestration_ReservedMachineNameUsesDefaultOutboundTag(t *testing.T) {
+	srv, _, _, token := newNATTestEnv(t, nil)
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	entry := createNATTestMachine(t, srv, auth, "Entry", "198.51.100.20", "public")
+	target := createNATTestMachine(t, srv, auth, "@builtin/landing", "", "nat_reverse")
+	path := srv.AdminPath() + "/api/reverse-tunnels"
+	req := map[string]any{
+		"name": "reserved-machine", "entry_machine_id": entry.ID, "target_machine_id": target.ID,
+		"transport": "wireguard", "entry_listen_endpoint": "198.51.100.20:51820", "inner_protocol": "vless",
+		"auto_create_target_inbound": true, "auto_create_entry_outbound": true,
+	}
+	t.Run("explicit_reserved_tag", func(t *testing.T) {
+		req["entry_outbound_tag"] = "@builtin/x"
+		defer delete(req, "entry_outbound_tag")
+		r := doReq(t, srv, http.MethodPost, path, req, auth)
+		if r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "这是系统保留名") {
+			t.Fatalf("explicit reserved tag = %d %s, want 400 with a reserved-name error", r.Code, r.Body.String())
+		}
+	})
+	t.Run("automatic_tag", func(t *testing.T) {
+		r := doReq(t, srv, http.MethodPost, path, req, auth)
+		if r.Code != http.StatusCreated {
+			t.Fatalf("automatic tag = %d %s, want 201", r.Code, r.Body.String())
+		}
+		var created reverseTunnelCreateResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &created); err != nil {
+			t.Fatal(err)
+		}
+		if created.EntryOutbound == nil || created.EntryOutbound.Tag != "nat-vless" {
+			t.Fatalf("entry outbound = %+v, want the default tag nat-vless", created.EntryOutbound)
+		}
+	})
+}
+
 func TestNATOrchestration_MultiTunnelCoexistence(t *testing.T) {
 	srv, st, hub, token := newNATTestEnv(t, nil)
 	authHdr := map[string]string{"Authorization": "Bearer " + token}

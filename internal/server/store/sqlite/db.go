@@ -300,6 +300,17 @@ func migrateThrough(ctx context.Context, db *sql.DB, lastVersion int) error {
 				return err
 			},
 		},
+		{
+			version: 13,
+			name:    "node_outbound_tag_v13",
+			apply: func(ctx context.Context, tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, nodeSchemaSQL); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `ALTER TABLE nodes ADD COLUMN outbound_tag TEXT NOT NULL DEFAULT ''`)
+				return err
+			},
+		},
 	}
 
 	for _, m := range migrations {
@@ -1025,6 +1036,12 @@ CREATE INDEX IF NOT EXISTS idx_reverse_tunnels_entry ON reverse_tunnels(entry_ma
 CREATE INDEX IF NOT EXISTS idx_reverse_tunnels_target ON reverse_tunnels(target_machine_id);
 
 -- 11. nodes
+` + nodeSchemaSQL + `
+
+-- 12. user_groups
+` + remainingInitialSchemaSQL
+
+const nodeSchemaSQL = `
 CREATE TABLE IF NOT EXISTS nodes (
 	id                TEXT PRIMARY KEY,
 	name              TEXT NOT NULL,
@@ -1045,8 +1062,9 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_inbound ON nodes(inbound_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_sort ON nodes(sort_order, created_at);
+`
 
--- 12. user_groups
+const remainingInitialSchemaSQL = `
 CREATE TABLE IF NOT EXISTS user_groups (
 	id                          TEXT PRIMARY KEY,
 	name                        TEXT NOT NULL UNIQUE,

@@ -4,6 +4,7 @@ import { ChevronDownIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon } from "lucide-r
 import { toast } from "sonner";
 import { OutboundDialog } from "@/components/tunnels/outbound-dialog";
 import { buildMachineOutboundSelectItems } from "@/components/tunnels/route-rule-dialog";
+import { mergeInboundFormSettings } from "@/lib/inbound-settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -282,6 +283,7 @@ export function InboundFormDialog({
   const [downMbps, setDownMbps] = useState("");
   const [ignoreBandwidth, setIgnoreBandwidth] = useState(false);
   const [salamanderPassword, setSalamanderPassword] = useState("");
+  const [masqueradeSiteId, setMasqueradeSiteId] = useState("");
   const [portHopping, setPortHopping] = useState("");
   const [hopInterval, setHopInterval] = useState("30");
 
@@ -494,8 +496,9 @@ export function InboundFormDialog({
         setDownMbps(typeof s.down_mbps === "number" && s.down_mbps > 0 ? String(s.down_mbps) : "");
         setIgnoreBandwidth(Boolean(s.ignore_client_bandwidth));
         setSalamanderPassword(
-          obfs.type === "salamander" && typeof obfs.password === "string" ? obfs.password : "",
+          firstNonEmptyString(obfs.password, s.obfs_password),
         );
+        setMasqueradeSiteId(firstNonEmptyString(s.masquerade_site_id));
         setPortHopping(firstNonEmptyString(s.port_hopping, s.ports, s.mport));
         const rawHopInt = s.hop_interval ?? s["hop-interval"];
         setHopInterval(
@@ -582,6 +585,7 @@ export function InboundFormDialog({
         setDownMbps("");
         setIgnoreBandwidth(false);
         setSalamanderPassword("");
+        setMasqueradeSiteId("");
         setPortHopping("");
         setHopInterval("30");
 
@@ -1094,6 +1098,9 @@ export function InboundFormDialog({
     }
 
     if (protocol === "hysteria2") {
+      if (masqueradeSiteId) {
+        obj.masquerade_site_id = masqueradeSiteId;
+      }
       if (ignoreBandwidth) {
         obj.ignore_client_bandwidth = true;
       } else {
@@ -1121,7 +1128,8 @@ export function InboundFormDialog({
       }
     }
 
-    return obj;
+    const original = asRecord(safeJsonParse(inbound?.settings_json ?? "{}", {}));
+    return mergeInboundFormSettings(original, obj);
   };
 
   const buildStructuredTransport = (): Record<string, unknown> => {
@@ -1136,6 +1144,13 @@ export function InboundFormDialog({
 
   const computedSettingsJson = JSON.stringify(buildStructuredSettings(), null, 2);
   const computedTransportJson = JSON.stringify(buildStructuredTransport(), null, 2);
+  const masqueradeSites = [
+    { value: "", label: "不选择托管站点" },
+    ...nginxConfigs.filter((site) => (
+      site.machine_id === machineId && site.enabled && site.kind === "http_site" &&
+      (site.template_id === "http_decoy" || site.template_id === "http_proxy_transport")
+    )).map((site) => ({ value: site.id, label: `${site.name} (${site.domains.join(", ")})` })),
+  ];
 
   const handleGenerateKeypair = async () => {
     const seq = ++keygenSeqRef.current;
@@ -1716,6 +1731,26 @@ export function InboundFormDialog({
                   {protocol === "hysteria2" ? (
                     <div className="flex flex-col gap-4 rounded-lg border p-4">
                       <span className="text-sm font-medium">Hysteria2 端口跳跃、拥塞控制与混淆</span>
+                      <Field>
+                        <FieldLabel htmlFor="hy2-masquerade">伪装站</FieldLabel>
+                        <Select
+                          items={masqueradeSites}
+                          value={masqueradeSiteId}
+                          onValueChange={(value) => setMasqueradeSiteId(value ?? "")}
+                        >
+                          <SelectTrigger id="hy2-masquerade" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent alignItemWithTrigger={false}>
+                            <SelectGroup>
+                              {masqueradeSites.map((item) => (
+                                <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                              ))}
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                        <FieldDescription>只显示同机启用的托管站点。HY2 证书须覆盖站点域名。</FieldDescription>
+                      </Field>
                       <div className="grid gap-4 sm:grid-cols-2">
                         <Field>
                           <FieldLabel htmlFor="hy2-port-hopping">端口跳跃范围 (Port Hopping，可选)</FieldLabel>

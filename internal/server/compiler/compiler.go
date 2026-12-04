@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"edgelink/internal/domain"
+	"edgelink/internal/server/hy2"
 )
 
 const defaultV2RayAPIListen = "127.0.0.1:10085"
@@ -28,8 +30,9 @@ type CertPaths struct {
 // InboundInput pairs a machine's Inbound definition with the active users
 // authorized to connect to that inbound.
 type InboundInput struct {
-	Inbound domain.Inbound
-	Users   []domain.User
+	Inbound  domain.Inbound
+	Users    []domain.User
+	HY2Lines []HY2LineInput
 }
 
 // CompileInput contains the complete desired proxy topology for a single edge machine.
@@ -170,6 +173,7 @@ func (c *Compiler) Compile(ctx context.Context, input CompileInput) (*CompiledCo
 	compiledInbounds := make([]map[string]any, 0, len(enabledInbounds))
 	inboundTags := make([]string, 0, len(enabledInbounds))
 	statsUserSet := make(map[string]struct{})
+	var lineRoutes []hy2LineRoute
 
 	for _, item := range enabledInbounds {
 		adapter, ok := c.getAdapter(item.Inbound.Protocol)
@@ -178,11 +182,36 @@ func (c *Compiler) Compile(ctx context.Context, input CompileInput) (*CompiledCo
 		}
 
 		activeUsers := filterAndSortUsers(item.Users, now)
-		for _, u := range activeUsers {
-			statsUserSet[ScopedStatsUserName(item.Inbound.Tag, u.UUID)] = struct{}{}
+		inboundContext := bctx
+		if len(item.HY2Lines) > 0 {
+			inboundContext.hy2LineUsers = []relayUserEntry{}
+			for _, line := range item.HY2Lines {
+				route := hy2LineRoute{inbound: item.Inbound.Tag, outbound: line.Node.OutboundTag}
+				for _, u := range filterAndSortUsers(line.Users, now) {
+					name, err := hy2LineStatsName(item.Inbound.Tag, line.Node.ID, u.UUID)
+					if err != nil {
+						return nil, err
+					}
+					password, err := hy2.LinePassword(decryptKey, u.UUID, line.Node.ID)
+					if err != nil {
+						return nil, err
+					}
+					inboundContext.hy2LineUsers = append(inboundContext.hy2LineUsers, relayUserEntry{Name: name, Credential: password})
+					statsUserSet[name] = struct{}{}
+					route.users = append(route.users, name)
+				}
+				// An empty auth_user filter would match other users on this inbound.
+				if len(route.users) > 0 {
+					lineRoutes = append(lineRoutes, route)
+				}
+			}
+		} else {
+			for _, u := range activeUsers {
+				statsUserSet[ScopedStatsUserName(item.Inbound.Tag, u.UUID)] = struct{}{}
+			}
 		}
 
-		compiled, err := adapter.BuildInbound(ctx, item.Inbound, activeUsers, bctx)
+		compiled, err := adapter.BuildInbound(ctx, item.Inbound, activeUsers, inboundContext)
 		if err != nil {
 			return nil, err
 		}
@@ -260,7 +289,26 @@ func (c *Compiler) Compile(ctx context.Context, input CompileInput) (*CompiledCo
 	}
 
 	// 5. Build route rules starting with sniff and optional sing-box 1.14 rule_set synthesis.
-	routeBlock, hasRemoteRuleSets, err := buildRouteConfig(input.RouteRules, input.SyntheticRouteRules, routableTags, rejectTags, directTags, dnsFinalTag, input.RuleSetURLs)
+	syntheticRoutes := input.SyntheticRouteRules
+	if len(lineRoutes) > 0 {
+		builtinTag := "direct"
+		if slices.ContainsFunc(lineRoutes, func(line hy2LineRoute) bool { return line.outbound == domain.HY2BuiltinDirect }) &&
+			slices.ContainsFunc(input.Outbounds, func(out domain.Outbound) bool { return out.Enabled && out.Tag == "direct" }) {
+			// The saved outbound owns the plain tag. Give the built-in outbound a
+			// separate tag so an explicit built-in choice still dials directly.
+			builtinTag = "hy2-builtin-direct"
+			for suffix := 2; ; suffix++ {
+				if _, exists := seenTags[builtinTag]; !exists {
+					break
+				}
+				builtinTag = fmt.Sprintf("hy2-builtin-direct-%d", suffix)
+			}
+			compiledOutbounds = append(compiledOutbounds, map[string]any{"type": "direct", "tag": builtinTag})
+			routableTags[builtinTag] = struct{}{}
+		}
+		syntheticRoutes = append(compileHY2LineRules(lineRoutes, input.Outbounds, routableTags, builtinTag), syntheticRoutes...)
+	}
+	routeBlock, hasRemoteRuleSets, err := buildRouteConfig(input.RouteRules, syntheticRoutes, routableTags, rejectTags, directTags, dnsFinalTag, input.RuleSetURLs)
 	if err != nil {
 		return nil, err
 	}

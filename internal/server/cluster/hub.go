@@ -1351,20 +1351,11 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 	}
 
 	now := time.Now().UTC()
-	inboundInputs := make([]compiler.InboundInput, 0, len(inbounds))
-	for _, in := range inbounds {
-		inCopy := h.withACMECertFallback(in, certPaths)
-		var users []domain.User
-		if inCopy.Enabled {
-			users, err = h.store.ListActiveUsersForInbound(ctx, inCopy.ID, now)
-			if err != nil {
-				return nil, err
-			}
-		}
-		inboundInputs = append(inboundInputs, compiler.InboundInput{
-			Inbound: inCopy,
-			Users:   users,
-		})
+	inboundInputs, err := compiler.LoadInboundInputs(ctx, h.store, inbounds, nginxCfgs, now, func(in domain.Inbound) domain.Inbound {
+		return h.withACMECertFallback(in, certPaths)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	compiled, err := h.compiler.Compile(ctx, compiler.CompileInput{

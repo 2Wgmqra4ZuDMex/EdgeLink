@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { toast } from "sonner";
+import { buildMachineOutboundSelectItems } from "@/components/tunnels/route-rule-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -29,7 +30,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api-client";
-import type { Inbound, Machine, Node } from "@/types/api";
+import type { Inbound, Machine, Node, Outbound, ReverseTunnel } from "@/types/api";
 
 interface NodeFormDialogProps {
   open: boolean;
@@ -37,6 +38,8 @@ interface NodeFormDialogProps {
   node: Node | null;
   inbounds: Inbound[];
   machines: Machine[];
+  outbounds: Outbound[];
+  reverseTunnels: ReverseTunnel[];
   defaultInboundId?: string;
   onSaved: () => void;
 }
@@ -47,12 +50,15 @@ export function NodeFormDialog({
   node,
   inbounds,
   machines,
+  outbounds,
+  reverseTunnels,
   defaultInboundId,
   onSaved,
 }: NodeFormDialogProps) {
   const isEdit = node !== null;
   const [name, setName] = useState("");
   const [inboundId, setInboundId] = useState("");
+  const [outboundTag, setOutboundTag] = useState("");
   const [entryMachineId, setEntryMachineId] = useState("");
   const [serverAddr, setServerAddr] = useState("");
   const [serverPort, setServerPort] = useState("443");
@@ -65,6 +71,25 @@ export function NodeFormDialog({
   const [extraParamsJson, setExtraParamsJson] = useState("{}");
   const [visible, setVisible] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const selectedInbound = inbounds.find((inb) => inb.id === inboundId);
+  const isHY2 = selectedInbound?.protocol === "hysteria2";
+  const customDirect = outbounds.find((out) => out.machine_id === selectedInbound?.machine_id && out.tag === "direct");
+  const builtinDirect = "@builtin/direct";
+  const outboundItems = [
+    { label: "不指定出口", value: "" },
+    { label: "本机直出（内置）", value: builtinDirect },
+    ...(customDirect?.enabled || outboundTag === "direct"
+      ? [{ label: `direct（${customDirect?.type ?? "已删除"}）`, value: "direct" }]
+      : []),
+    ...buildMachineOutboundSelectItems({
+      machineId: selectedInbound?.machine_id ?? "",
+      inbounds,
+      machines,
+      reverseTunnels,
+      outbounds: outbounds.filter((out) => out.enabled || out.tag === outboundTag),
+      currentValue: outboundTag,
+    }).filter((item) => !["direct", "block", "reject", builtinDirect].includes(item.value)),
+  ];
 
   const machineMap = useMemo(
     () => new Map(machines.map((m) => [m.id, m])),
@@ -103,6 +128,7 @@ export function NodeFormDialog({
     if (node) {
       setName(node.name);
       setInboundId(node.inbound_id);
+      setOutboundTag(node.outbound_tag ?? "");
       setEntryMachineId(node.entry_machine_id ?? "");
       setServerAddr(node.server_addr);
       setServerPort(String(node.server_port));
@@ -121,6 +147,7 @@ export function NodeFormDialog({
       const firstMachine = firstInb ? machineMap.get(firstInb.machine_id) : undefined;
       setName(firstInb && firstMachine ? `${firstMachine.name}-${firstInb.protocol}` : "");
       setInboundId(firstInb?.id ?? "");
+      setOutboundTag("");
       setEntryMachineId("");
       setServerAddr(firstMachine?.public_ip ?? "");
       setServerPort(firstInb ? String(firstInb.listen_port) : "443");
@@ -137,6 +164,9 @@ export function NodeFormDialog({
 
   const handleInboundChange = (nextId: string) => {
     setInboundId(nextId);
+    if (nextId !== inboundId) {
+      setOutboundTag("");
+    }
     if (!isEdit) {
       const inb = inbounds.find((i) => i.id === nextId);
       if (inb) {
@@ -185,6 +215,7 @@ export function NodeFormDialog({
       const payload = {
         name: name.trim(),
         inbound_id: inboundId,
+        outbound_tag: isHY2 ? outboundTag : "",
         entry_machine_id: entryMachineId,
         server_addr: serverAddr.trim(),
         server_port: port,
@@ -258,6 +289,31 @@ export function NodeFormDialog({
                 </Select>
               </Field>
             </div>
+
+            {isHY2 && (
+              <Field>
+                <FieldLabel htmlFor="node-outbound">出口</FieldLabel>
+                <Select
+                  items={outboundItems}
+                  value={outboundTag}
+                  onValueChange={(value) => setOutboundTag(value ?? "")}
+                >
+                  <SelectTrigger id="node-outbound" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {outboundItems.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <FieldDescription>同一 HY2 入站下的节点必须全部选择出口，或全部留空。</FieldDescription>
+              </Field>
+            )}
 
             <Field>
               <FieldLabel htmlFor="node-entry-machine">中转入口边缘节点 (可选)</FieldLabel>

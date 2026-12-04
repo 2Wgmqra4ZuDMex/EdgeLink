@@ -269,7 +269,15 @@ func (s *Scheduler) Tick(ctx context.Context, now time.Time) (resetCount, expire
 		s.bumpAndNotifyGroups(ctx, affectedGroups)
 	}
 
-	return len(resetUsers), len(expiredUsers), errors.Join(resetErr, expErr)
+	blacklistMachines, blacklistErr := s.store.ExpireNginxBlacklist(ctx, now)
+	if s.notifier != nil {
+		for _, id := range blacklistMachines {
+			if err := s.notifier.NotifyMachine(ctx, id); err != nil {
+				s.logger.Printf("lifecycle: notify machine %s after blacklist expiration: %v", id, err)
+			}
+		}
+	}
+	return len(resetUsers), len(expiredUsers), errors.Join(resetErr, expErr, blacklistErr)
 }
 
 func (s *Scheduler) bumpAndNotifyGroups(ctx context.Context, groups map[string]struct{}) {

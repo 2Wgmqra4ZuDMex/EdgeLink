@@ -54,6 +54,7 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { NginxFormDialog } from "@/components/nginx/nginx-form-dialog";
+import { NginxBlacklistDialog, NginxBlacklistPanel, NginxOptionField, type BlacklistTarget } from "@/components/nginx/nginx-blacklist";
 import { NginxPreviewDialog } from "@/components/nginx/nginx-preview-dialog";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import {
@@ -62,11 +63,7 @@ import {
 } from "@/components/shared/status-badge";
 import { api } from "@/lib/api-client";
 import { formatDateTime, safeJsonParse } from "@/lib/format";
-import { parseHTTPDecoyVars } from "@/lib/nginx-templates";
-import {
-  appendIPToSecurityBlacklist,
-  canonicalizeIPOrCIDR,
-} from "@/lib/phase3-helpers";
+import { Input } from "@/components/ui/input";
 import type {
   AccessLogSummary,
   CertificateView,
@@ -106,7 +103,7 @@ function formatSuspiciousReason(reason: string): {
     case "rate_limited_429":
       return { label: "触发限速 (429)", variant: "destructive" };
     case "scanner_ua":
-      return { label: "恶意扫描 UA", variant: "destructive" };
+      return { label: "疑似扫描客户端", variant: "outline" };
     case "sensitive_path":
       return { label: "敏感路径探测", variant: "destructive" };
     case "forbidden_403":
@@ -131,7 +128,7 @@ const LOG_WINDOW_ITEMS = [
 ];
 
 export function NginxPage() {
-  const [pageTab, setPageTab] = useState<"configs" | "analytics">("configs");
+  const [pageTab, setPageTab] = useState<"configs" | "analytics" | "blacklist">("configs");
   const [allConfigs, setAllConfigs] = useState<NginxConfig[]>([]);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [certificates, setCertificates] = useState<CertificateView[]>([]);
@@ -157,10 +154,14 @@ export function NginxPage() {
   const [analyticsMachineId, setAnalyticsMachineId] = useState("");
   const [windowMinutes, setWindowMinutes] = useState("60");
   const [targetBlacklistSiteId, setTargetBlacklistSiteId] = useState("");
+  const [blacklistTarget, setBlacklistTarget] = useState<BlacklistTarget | null>(null);
+  const [blacklistRefresh, setBlacklistRefresh] = useState(0);
+  const [logIPFilter, setLogIPFilter] = useState("");
+  const [logStatusFilter, setLogStatusFilter] = useState("all");
+  const [logReasonFilter, setLogReasonFilter] = useState("all");
   const [logSummary, setLogSummary] = useState<AccessLogSummary | null>(null);
   const [logLoading, setLogLoading] = useState(false);
   const [logError, setLogError] = useState<string | null>(null);
-  const [blacklistingIP, setBlacklistingIP] = useState<string | null>(null);
   const logRequestSeqRef = useRef(0);
 
   const loadData = useCallback(async () => {
@@ -353,12 +354,11 @@ export function NginxPage() {
     [machineMap, analyticsMachineId],
   );
 
-  const eligibleBlacklistSites = useMemo(
+  const blacklistSites = useMemo(
     () =>
       allConfigs.filter(
         (cfg) =>
           cfg.machine_id === analyticsMachineId &&
-          cfg.enabled &&
           cfg.kind === "http_site" &&
           (cfg.template_id === "http_decoy" ||
             cfg.template_id === "http_proxy_transport"),
@@ -366,44 +366,7 @@ export function NginxPage() {
     [allConfigs, analyticsMachineId],
   );
 
-  useEffect(() => {
-    if (eligibleBlacklistSites.length === 0) {
-      setTargetBlacklistSiteId("");
-      return;
-    }
-    if (!eligibleBlacklistSites.some((cfg) => cfg.id === targetBlacklistSiteId)) {
-      setTargetBlacklistSiteId(eligibleBlacklistSites[0].id);
-    }
-  }, [eligibleBlacklistSites, targetBlacklistSiteId]);
-
-  const targetBlacklistSite = useMemo(
-    () =>
-      eligibleBlacklistSites.find((cfg) => cfg.id === targetBlacklistSiteId) ??
-      eligibleBlacklistSites[0] ??
-      null,
-    [eligibleBlacklistSites, targetBlacklistSiteId],
-  );
-
-  const targetBlacklistSet = useMemo(() => {
-    if (!targetBlacklistSite) {
-      return new Set<string>();
-    }
-    const parsed = parseHTTPDecoyVars(targetBlacklistSite.template_vars_json);
-    return new Set(
-      (parsed.security?.ip_blacklist ?? []).map(
-        (ip) => canonicalizeIPOrCIDR(ip) ?? ip.trim().toLowerCase(),
-      ),
-    );
-  }, [targetBlacklistSite]);
-
-  const blacklistSiteItems = useMemo(
-    () =>
-      eligibleBlacklistSites.map((cfg) => ({
-        label: `${cfg.name} (${cfg.domains[0] || formatTemplateBadge(cfg)})`,
-        value: cfg.id,
-      })),
-    [eligibleBlacklistSites],
-  );
+  const enabledBlacklistSites = blacklistSites.filter((site) => site.enabled);
 
   const loadLogSummary = useCallback(async () => {
     const reqSeq = ++logRequestSeqRef.current;
@@ -462,46 +425,29 @@ export function NginxPage() {
     [],
   );
 
-  const handleBlacklistIP = async (clientIP: string) => {
-    const ip = clientIP.trim();
-    if (!ip) {
-      return;
-    }
-    if (!targetBlacklistSite) {
-      toast.error(
-        "当前边缘服务器暂无已启用的图形化 HTTP 站点（HTTPS 伪装站或代理反代），请先创建或启用后再拉黑 IP",
-      );
-      return;
-    }
+  function changeAnalyticsMachine(id: string) {
+    if (id === analyticsMachineId) return;
+    logRequestSeqRef.current += 1;
+    setLogLoading(false);
+    setLogSummary(null);
+    setLogError(null);
+    setAnalyticsMachineId(id);
+    setTargetBlacklistSiteId("");
+  }
 
-    const res = appendIPToSecurityBlacklist(
-      targetBlacklistSite.template_vars_json,
-      ip,
-    );
-    if (res.error) {
-      toast.error(res.error);
-      return;
-    }
-    if (!res.added) {
-      toast.info(`${ip} 已存在于「${targetBlacklistSite.name}」的 IP 黑名单中`);
-      return;
-    }
-
-    setBlacklistingIP(ip);
-    try {
-      await api.nginxConfigs.update(targetBlacklistSite.id, {
-        template_vars_json: res.template_vars_json,
-      });
-      toast.success(
-        `已将 ${ip} 加入「${targetBlacklistSite.name}」IP 黑名单并下发至边缘服务器`,
-      );
-      await loadData();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "一键拉黑 IP 失败");
-    } finally {
-      setBlacklistingIP(null);
-    }
-  };
+  const suspicious = logSummary?.recent_suspicious ?? [];
+  const statuses = [...new Set(suspicious.map((entry) => entry.status))].sort((left, right) => left - right);
+  const reasons = [...new Set(suspicious.map((entry) => entry.reason))];
+  const filteredSuspicious = suspicious.filter((entry) =>
+    entry.client_ip.toLowerCase().includes(logIPFilter.trim().toLowerCase()) &&
+    (logStatusFilter === "all" || String(entry.status) === logStatusFilter) &&
+    (logReasonFilter === "all" || entry.reason === logReasonFilter),
+  );
+  const logWindow = LOG_WINDOW_ITEMS.find((item) => item.value === String(logSummary?.window_minutes))?.label;
+  const blockedRatio = logSummary && logSummary.total_requests > 0
+    ? new Intl.NumberFormat("zh-CN", { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1 })
+      .format(logSummary.blocked_count / logSummary.total_requests)
+    : null;
 
   return (
     <div className="flex flex-col gap-6">
@@ -567,14 +513,15 @@ export function NginxPage() {
       <Tabs
         value={pageTab}
         onValueChange={(v) => {
-          if (v === "configs" || v === "analytics") {
+          if (v === "configs" || v === "analytics" || v === "blacklist") {
             setPageTab(v);
           }
         }}
       >
-        <TabsList>
+        <TabsList className="h-auto max-w-full flex-wrap justify-start">
           <TabsTrigger value="configs">托管配置列表</TabsTrigger>
           <TabsTrigger value="analytics">访问日志与安全分析</TabsTrigger>
+          <TabsTrigger value="blacklist">黑名单</TabsTrigger>
         </TabsList>
 
         <TabsContent value="configs" className="flex flex-col gap-6 pt-4">
@@ -849,101 +796,28 @@ export function NginxPage() {
       </Card>
         </TabsContent>
 
-        <TabsContent value="analytics" className="flex flex-col gap-6 pt-4">
-          <Card>
-            <CardContent className="flex flex-wrap items-center justify-between gap-4 py-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <Select
-                  items={analyticsMachineItems}
-                  value={analyticsMachineId}
-                  onValueChange={(v) => {
-                    const next = v ?? "";
-                    if (next !== analyticsMachineId) {
-                      logRequestSeqRef.current += 1;
-                      setLogLoading(false);
-                      setLogSummary(null);
-                      setLogError(null);
-                    }
-                    setAnalyticsMachineId(next);
-                  }}
-                >
-                  <SelectTrigger className="w-56">
-                    <SelectValue placeholder="选择边缘服务器" />
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false}>
-                    <SelectGroup>
-                      {analyticsMachineItems.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
-                          {item.label}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
+        <TabsContent value="analytics" className="flex min-w-0 flex-col gap-6 pt-4">
+          <div className="grid min-w-0 items-end gap-3 sm:grid-cols-[minmax(0,14rem)_minmax(0,10rem)_auto] sm:justify-start">
+            <NginxOptionField id="nginx-log-machine" label="边缘服务器" value={analyticsMachineId}
+              options={analyticsMachineItems} onChange={changeAnalyticsMachine} placeholder="选择边缘服务器" />
+            <NginxOptionField id="nginx-log-window" label="查询时间" value={windowMinutes}
+              options={LOG_WINDOW_ITEMS} onChange={(value) => setWindowMinutes(value || "60")} />
+            <Button variant="outline" size="sm" disabled={logLoading || !analyticsMachineId}
+              onClick={() => void loadLogSummary()}>
+              {logLoading ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
+              更新日志
+            </Button>
+          </div>
+          <p className="text-sm text-muted-foreground">
+            统计所选机器的可读日志，覆盖情况未知。每次最多扫描 64 个候选文件、合计 5,000 行，每个文件最多读取末尾 4 MiB，压缩的轮转日志不计入。
+          </p>
 
-                <Select
-                  items={LOG_WINDOW_ITEMS}
-                  value={windowMinutes}
-                  onValueChange={(v) => setWindowMinutes(v ?? "60")}
-                >
-                  <SelectTrigger className="w-40">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false}>
-                    <SelectGroup>
-                      {LOG_WINDOW_ITEMS.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
-                          {item.label}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-
-                {eligibleBlacklistSites.length > 0 ? (
-                  <Select
-                    items={blacklistSiteItems}
-                    value={targetBlacklistSite?.id ?? ""}
-                    onValueChange={(v) => setTargetBlacklistSiteId(v ?? "")}
-                  >
-                    <SelectTrigger className="w-60">
-                      <SelectValue placeholder="选择拉黑写入站点" />
-                    </SelectTrigger>
-                    <SelectContent alignItemWithTrigger={false}>
-                      <SelectGroup>
-                        {blacklistSiteItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                ) : null}
-              </div>
-
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={logLoading || !analyticsMachineId}
-                onClick={() => void loadLogSummary()}
-              >
-                {logLoading ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <RefreshCwIcon data-icon="inline-start" />
-                )}
-                分析最新日志
-              </Button>
-            </CardContent>
-          </Card>
-
-          {analyticsMachine && eligibleBlacklistSites.length === 0 ? (
+          {analyticsMachine && enabledBlacklistSites.length === 0 ? (
             <Alert>
               <ShieldAlertIcon />
               <AlertTitle>提示：当前边缘服务器尚未启用图形化 HTTP 站点</AlertTitle>
               <AlertDescription className="text-xs">
-                若要开启日志采集与「一键拉黑 IP」防护，请先在「托管配置列表」中创建或启用至少一个「HTTPS 伪装站」或「代理反代」站点，并在「安全防护与访问日志」中打开访问日志。
+                可在「托管配置列表」中启用 HTTPS 伪装站或代理反代，并在「安全防护与访问日志」中打开站点访问日志。
               </AlertDescription>
             </Alert>
           ) : null}
@@ -965,17 +839,19 @@ export function NginxPage() {
               <Skeleton className="h-24 w-full" />
               <Skeleton className="h-24 w-full" />
             </div>
-          ) : !logSummary ? (
+          ) : !logSummary || logSummary.total_requests === 0 ? (
             <Empty>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <ActivityIcon />
                 </EmptyMedia>
-                <EmptyTitle>暂无日志分析数据</EmptyTitle>
+                <EmptyTitle>{logSummary ? logSummary.files_scanned.length ? "读到了日志文件，但没有匹配记录" : "没有读到日志" : "暂无日志分析数据"}</EmptyTitle>
                 <EmptyDescription>
                   {machines.length === 0
                     ? "请先添加并上线边缘服务器。"
-                    : "选择一台在线的边缘服务器并点击「分析最新日志」，中心服务器将安全读取最近访问日志并聚合统计。"}
+                    : logSummary?.files_scanned.length ? "已读取部分可用日志，所选时间内没有统计到可解析的请求。"
+                    : logSummary ? "没有找到可读取的日志文件。可在站点编辑中检查是否已开启访问日志。"
+                    : "选择一台在线的边缘服务器并点击「更新日志」。"}
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -984,25 +860,25 @@ export function NginxPage() {
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <Card>
                   <CardHeader className="pb-2">
-                    <CardDescription>窗口总请求数</CardDescription>
+                    <CardDescription>本次统计请求数</CardDescription>
                     <CardTitle className="text-2xl">
                       {logSummary.total_requests.toLocaleString()}
                     </CardTitle>
                   </CardHeader>
                   <CardContent className="text-xs text-muted-foreground">
-                    统计窗口：最近 {logSummary.window_minutes} 分钟
+                    查询{logWindow?.replace(/^最近 /, "近 ") ?? "所选时间"} · 覆盖情况未知
                   </CardContent>
                 </Card>
 
                 <Card>
                   <CardHeader className="pb-2">
-                    <CardDescription>已拦截 / 异常请求</CardDescription>
-                    <CardTitle className="text-2xl text-destructive">
+                    <CardDescription>拒绝或限速响应</CardDescription>
+                    <CardTitle className="text-2xl">
                       {logSummary.blocked_count.toLocaleString()}
                     </CardTitle>
                   </CardHeader>
                   <CardContent className="text-xs text-muted-foreground">
-                    含 444 丢弃、429 限速、403 拒绝及扫描特征命中
+                    占本次统计 {blockedRatio} · 403、429、444
                   </CardContent>
                 </Card>
 
@@ -1042,7 +918,7 @@ export function NginxPage() {
                   <CardHeader>
                     <CardTitle>Top 来源 IP</CardTitle>
                     <CardDescription>
-                      按请求频次排序（最多 20 条）；支持直接拉黑写入当前目标 HTTP 站点黑名单。
+                      按请求频次排序（最多 20 条）。加入黑名单前需确认目标站点。
                     </CardDescription>
                   </CardHeader>
                   <CardContent>
@@ -1054,17 +930,12 @@ export function NginxPage() {
                           <TableRow>
                             <TableHead>来源 IP</TableHead>
                             <TableHead>请求数</TableHead>
-                            <TableHead>拦截数</TableHead>
+                            <TableHead>拒绝或限速</TableHead>
                             <TableHead className="text-right">操作</TableHead>
                           </TableRow>
                         </TableHeader>
                         <TableBody>
-                          {logSummary.top_ips.map((entry) => {
-                            const alreadyBlocked = targetBlacklistSet.has(
-                              canonicalizeIPOrCIDR(entry.value) ??
-                                entry.value.trim().toLowerCase(),
-                            );
-                            return (
+                          {logSummary.top_ips.map((entry) => (
                               <TableRow key={entry.value}>
                                 <TableCell className="font-mono text-xs">
                                   {entry.value}
@@ -1072,7 +943,7 @@ export function NginxPage() {
                                 <TableCell>{entry.count}</TableCell>
                                 <TableCell>
                                   {entry.blocked_count ? (
-                                    <Badge variant="destructive">
+                                    <Badge variant="secondary">
                                       {entry.blocked_count}
                                     </Badge>
                                   ) : (
@@ -1080,27 +951,13 @@ export function NginxPage() {
                                   )}
                                 </TableCell>
                                 <TableCell className="text-right">
-                                  {alreadyBlocked ? (
-                                    <Badge variant="secondary">已在黑名单</Badge>
-                                  ) : (
-                                    <Button
-                                      variant="outline"
-                                      size="xs"
-                                      disabled={blacklistingIP === entry.value}
-                                      onClick={() => void handleBlacklistIP(entry.value)}
-                                    >
-                                      {blacklistingIP === entry.value ? (
-                                        <Spinner data-icon="inline-start" />
-                                      ) : (
-                                        <BanIcon data-icon="inline-start" />
-                                      )}
-                                      一键拉黑 IP
-                                    </Button>
-                                  )}
+                                  <Button variant="outline" size="xs" disabled={!enabledBlacklistSites.length}
+                                    onClick={() => setBlacklistTarget({ address: entry.value, evidence: `机器日志样本：${entry.count} 次请求，${entry.blocked_count ?? 0} 次拒绝或限速。` })}>
+                                    <BanIcon data-icon="inline-start" />加入站点黑名单…
+                                  </Button>
                                 </TableCell>
                               </TableRow>
-                            );
-                          })}
+                          ))}
                         </TableBody>
                       </Table>
                     )}
@@ -1180,13 +1037,25 @@ export function NginxPage() {
                 <CardHeader>
                   <CardTitle>近期可疑请求明细</CardTitle>
                   <CardDescription>
-                    展示最近被拦截、触发限速、命中敏感路径或扫描器特征的请求（最多 100 条）。
+                    只筛选本次返回的明细（最多 100 条）。疑似特征和响应状态供人工核查。
                   </CardDescription>
                 </CardHeader>
-                <CardContent>
-                  {logSummary.recent_suspicious.length === 0 ? (
+                <CardContent className="flex min-w-0 flex-col gap-4">
+                  {suspicious.length > 0 && (
+                    <div className="grid min-w-0 gap-3 sm:grid-cols-3">
+                      <div className="flex min-w-0 flex-col gap-2">
+                        <label className="text-sm font-medium" htmlFor="nginx-log-ip">来源 IP</label>
+                        <Input id="nginx-log-ip" value={logIPFilter} onChange={(event) => setLogIPFilter(event.target.value)} placeholder="输入 IP 或其中一部分" />
+                      </div>
+                      <NginxOptionField id="nginx-log-status" label="响应状态" value={logStatusFilter} onChange={setLogStatusFilter}
+                        options={[{ value: "all", label: "全部状态" }, ...statuses.map((status) => ({ value: String(status), label: String(status) }))]} />
+                      <NginxOptionField id="nginx-log-reason" label="原因" value={logReasonFilter} onChange={setLogReasonFilter}
+                        options={[{ value: "all", label: "全部原因" }, ...reasons.map((reason) => ({ value: reason, label: formatSuspiciousReason(reason).label }))]} />
+                    </div>
+                  )}
+                  {filteredSuspicious.length === 0 ? (
                     <p className="text-xs text-muted-foreground">
-                      统计窗口内未检测到可疑请求。
+                      {suspicious.length ? "已返回的明细中没有符合筛选条件的请求。" : "本次读到的记录中没有可疑请求。"}
                     </p>
                   ) : (
                     <Table>
@@ -1201,12 +1070,8 @@ export function NginxPage() {
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {logSummary.recent_suspicious.map((item, idx) => {
+                        {filteredSuspicious.map((item, idx) => {
                           const reasonMeta = formatSuspiciousReason(item.reason);
-                          const alreadyBlocked = targetBlacklistSet.has(
-                            canonicalizeIPOrCIDR(item.client_ip) ??
-                              item.client_ip.trim().toLowerCase(),
-                          );
                           return (
                             <TableRow key={`${item.timestamp}-${item.client_ip}-${idx}`}>
                               <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
@@ -1230,25 +1095,10 @@ export function NginxPage() {
                                 {item.user_agent || "—"}
                               </TableCell>
                               <TableCell className="text-right">
-                                {alreadyBlocked ? (
-                                  <Badge variant="secondary">已在黑名单</Badge>
-                                ) : (
-                                  <Button
-                                    variant="outline"
-                                    size="xs"
-                                    disabled={blacklistingIP === item.client_ip}
-                                    onClick={() =>
-                                      void handleBlacklistIP(item.client_ip)
-                                    }
-                                  >
-                                    {blacklistingIP === item.client_ip ? (
-                                      <Spinner data-icon="inline-start" />
-                                    ) : (
-                                      <BanIcon data-icon="inline-start" />
-                                    )}
-                                    一键拉黑 IP
-                                  </Button>
-                                )}
+                                <Button variant="outline" size="xs" disabled={!enabledBlacklistSites.length || !item.client_ip}
+                                  onClick={() => setBlacklistTarget({ address: item.client_ip, evidence: `${formatDateTime(item.timestamp)} · ${item.status} · ${reasonMeta.label}` })}>
+                                  <BanIcon data-icon="inline-start" />加入站点黑名单…
+                                </Button>
                               </TableCell>
                             </TableRow>
                           );
@@ -1261,7 +1111,25 @@ export function NginxPage() {
             </>
           )}
         </TabsContent>
+        <TabsContent value="blacklist" className="min-w-0 pt-4">
+          {pageTab === "blacklist" && (
+            <NginxBlacklistPanel machineId={analyticsMachineId} machines={analyticsMachineItems} sites={blacklistSites}
+              siteId={targetBlacklistSiteId} refreshVersion={blacklistRefresh} onMachineChange={changeAnalyticsMachine}
+              onSiteChange={setTargetBlacklistSiteId} onAction={setBlacklistTarget} />
+          )}
+        </TabsContent>
       </Tabs>
+
+      {blacklistTarget && (
+        <NginxBlacklistDialog target={blacklistTarget} machineName={analyticsMachine?.name ?? "所选边缘服务器"}
+          sites={blacklistTarget.siteId ? blacklistSites : enabledBlacklistSites} onClose={() => setBlacklistTarget(null)}
+          onSaved={(siteId) => {
+            setTargetBlacklistSiteId(siteId);
+            setBlacklistRefresh((value) => value + 1);
+            setPageTab("blacklist");
+            void loadData();
+          }} />
+      )}
 
       <NginxFormDialog
         open={formOpen}

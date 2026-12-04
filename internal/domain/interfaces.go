@@ -147,7 +147,11 @@ type Store interface {
 	ListNginxConfigsByMachine(ctx context.Context, machineID string) ([]NginxConfig, error)
 	ListNginxConfigsByCertificate(ctx context.Context, certID string) ([]NginxConfig, error)
 	UpdateNginxConfig(ctx context.Context, cfg *NginxConfig) error
+	UpdateNginxConfigIfVersion(ctx context.Context, cfg *NginxConfig) error
 	DeleteNginxConfig(ctx context.Context, id string) error
+	ListNginxBlacklist(ctx context.Context, siteID string) (NginxBlacklistView, error)
+	ChangeNginxBlacklist(ctx context.Context, siteID string, change NginxBlacklistChange) (string, error)
+	ExpireNginxBlacklist(ctx context.Context, now time.Time) ([]string, error)
 
 	// Alerting
 	CreateAlertChannel(ctx context.Context, ch *AlertChannel) error

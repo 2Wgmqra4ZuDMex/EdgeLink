@@ -881,6 +881,17 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 				}
 				if payload.DesiredVersion > 0 {
 					ac.recordPush(payload.DesiredVersion, time.Now().UTC())
+					if recorder, ok := h.store.(interface {
+						RecordMachineApplyFailure(context.Context, string, int64, string, bool) error
+					}); ok {
+						nginx := payload.Steps["nginx"]
+						// Older agents report a rollback attempt in the step status even if restoration failed.
+						rolledBack := nginx.Status == "rolled_back" && strings.HasPrefix(nginx.Error, "nginx apply failed (rolled back):")
+						if err := recorder.RecordMachineApplyFailure(ctx, machineID, payload.DesiredVersion, payload.ErrorMessage, rolledBack); err != nil {
+							h.logger.Printf("hub: record apply failure for %s: %v", machineID, err)
+						}
+						return
+					}
 				}
 				_ = h.store.MarkMachineAppliedVersion(ctx, machineID, cur.AppliedVersion, payload.ErrorMessage)
 			}

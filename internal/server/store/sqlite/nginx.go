@@ -245,6 +245,14 @@ func (s *Store) ListNginxConfigsByCertificate(ctx context.Context, certID string
 }
 
 func (s *Store) UpdateNginxConfig(ctx context.Context, cfg *domain.NginxConfig) error {
+	return s.updateNginxConfig(ctx, cfg, false)
+}
+
+func (s *Store) UpdateNginxConfigIfVersion(ctx context.Context, cfg *domain.NginxConfig) error {
+	return s.updateNginxConfig(ctx, cfg, true)
+}
+
+func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, checkVersion bool) error {
 	if cfg == nil {
 		return fmt.Errorf("%w: nginx config is required", domain.ErrInvalidInput)
 	}
@@ -275,7 +283,22 @@ func (s *Store) UpdateNginxConfig(ctx context.Context, cfg *domain.NginxConfig) 
 		return err
 	}
 
-	err = s.writeDB.QueryRowContext(
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var oldVersion int64
+	var oldMachineID string
+	var oldEnabled bool
+	err = tx.QueryRowContext(ctx, `SELECT version, machine_id, enabled FROM nginx_configs WHERE id = ?`, cfg.ID).Scan(&oldVersion, &oldMachineID, &oldEnabled)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	if checkVersion && oldVersion != cfg.Version {
+		return fmt.Errorf("%w: the site changed while editing; reload it and retry", domain.ErrConflict)
+	}
+	err = tx.QueryRowContext(
 		ctx,
 		`UPDATE nginx_configs
 		 SET machine_id = ?, kind = ?, name = ?, domains = ?, listen_ports = ?, certificate_id = ?, template_id = ?, template_vars_json = ?, raw_content = ?, enabled = ?, version = version + 1, updated_at = ?
@@ -294,7 +317,13 @@ func (s *Store) UpdateNginxConfig(ctx context.Context, cfg *domain.NginxConfig) 
 		toUnixNano(cfg.UpdatedAt),
 		cfg.ID,
 	).Scan(&cfg.Version)
-	return translateErr(err, false)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	if err := reconcileBlacklistMetadata(ctx, tx, cfg, oldMachineID != cfg.MachineID, !oldEnabled && cfg.Enabled); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeleteNginxConfig(ctx context.Context, id string) error {

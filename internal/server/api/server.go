@@ -613,7 +613,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 	case "cert-deployments":
 		s.routeCertDeployments(w, r, segs[1:])
 	case "nginx-configs":
-		s.routeNginxConfigs(w, r, segs[1:])
+		s.routeNginxConfigs(w, r, segs[1:], claims)
 	case "outbounds":
 		s.routeOutbounds(w, r, segs[1:])
 	case "route-rules":

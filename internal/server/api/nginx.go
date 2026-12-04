@@ -53,6 +53,7 @@ type nginxConfigCreateRequest struct {
 }
 
 type nginxConfigUpdateRequest struct {
+	ConfigVersion    *int64          `json:"config_version"`
 	MachineID        *string         `json:"machine_id"`
 	Kind             *string         `json:"kind"`
 	Name             *string         `json:"name"`
@@ -66,7 +67,7 @@ type nginxConfigUpdateRequest struct {
 	Enabled          *bool           `json:"enabled"`
 }
 
-func (s *Server) routeNginxConfigs(w http.ResponseWriter, r *http.Request, rest []string) {
+func (s *Server) routeNginxConfigs(w http.ResponseWriter, r *http.Request, rest []string, claims *sessionClaims) {
 	switch len(rest) {
 	case 0:
 		switch r.Method {
@@ -97,6 +98,12 @@ func (s *Server) routeNginxConfigs(w http.ResponseWriter, r *http.Request, rest 
 		default:
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
+	case 2:
+		if rest[1] != "blacklist" {
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.handleNginxBlacklist(w, r, rest[0], claims.Sub)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found")
 	}
@@ -231,6 +238,10 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if req.ConfigVersion != nil && *req.ConfigVersion != cur.Version {
+		writeJSONError(w, http.StatusConflict, "the site changed while editing; reopen the site editor and retry")
+		return
+	}
 
 	if req.MachineID != nil {
 		mid := strings.TrimSpace(*req.MachineID)
@@ -308,7 +319,7 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if err := s.store.UpdateNginxConfig(ctx, cur); err != nil {
+	if err := s.store.UpdateNginxConfigIfVersion(ctx, cur); err != nil {
 		writeDomainError(w, err)
 		return
 	}

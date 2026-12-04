@@ -858,7 +858,7 @@ export function NginxFormDialog({
     setSaving(true);
     try {
       if (config) {
-        await api.nginxConfigs.update(config.id, payload);
+        await api.nginxConfigs.update(config.id, { ...payload, config_version: config.version });
         toast.success(`Nginx 配置 ${payload.name} 已更新并触发下发`);
       } else {
         await api.nginxConfigs.create(payload);

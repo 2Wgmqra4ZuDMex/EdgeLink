@@ -1137,6 +1137,25 @@ export interface AccessLogSummary {
   files_scanned: string[];
 }
 
+export interface NginxBlacklistEntry {
+  address: string;
+  source: "manual" | "historical";
+  actor?: string;
+  note?: string;
+  added_at?: string;
+  expires_at?: string;
+  removed_at?: string;
+  state: "applied" | "pending" | "failed" | "rolled_back" | "site_disabled" | "unknown";
+  other_denies?: string[];
+  outside_allowlist?: boolean;
+}
+
+export interface NginxBlacklistView {
+  entries: NginxBlacklistEntry[];
+  allow_only: boolean;
+  machine_online: boolean;
+}
+
 export interface Plan {
   id: string;
   name: string;

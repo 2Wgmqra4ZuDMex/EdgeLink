@@ -705,9 +705,8 @@ func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T)
 	defer ws.Close()
 
 	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{
-		MachineToken:   tok,
-		AgentVersion:   "0.1.0",
-		AppliedVersion: 0,
+		MachineToken: tok,
+		AgentVersion: "0.1.0",
 	})
 	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
 		t.Fatalf("auth.welcome failed: err=%v env=%v", err, env)
@@ -716,12 +715,8 @@ func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T)
 		t.Fatalf("initial sync.desired_state failed: err=%v env=%v", err, env)
 	}
 
-	// First heartbeat while AppliedVersion == 0 < DesiredVersion(2) triggers a resync.
-	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{
-		UptimeSec:      10,
-		SingboxAlive:   false,
-		AppliedVersion: 0,
-	})
+	// Omit applied_version on the wire, as a legacy edge would.
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, map[string]int64{"uptime_sec": 10})
 	env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
 	if err != nil || env.Type != protocol.TypeSyncDesiredState {
 		t.Fatalf("expected resync sync.desired_state on AppliedVersion==0 heartbeat, got err=%v env=%v", err, env)
@@ -729,6 +724,9 @@ func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T)
 	p1, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
 	if err != nil || p1.DesiredVersion != 2 {
 		t.Fatalf("expected DesiredVersion=2 in resync, got %+v err=%v", p1, err)
+	}
+	if status := hub.MachineSyncStatus(m.ID, 2, ""); status.State != "pending" {
+		t.Fatalf("legacy heartbeat without a version should stay pending: %+v", status)
 	}
 
 	// Immediate repeated heartbeat with AppliedVersion==0 & same DesiredVersion(2) must be suppressed by cooldown.
@@ -779,7 +777,25 @@ func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T)
 	}
 }
 
-func TestHub_MatchingHeartbeatsRetryLostApplyResultWithCooldown(t *testing.T) {
+func TestHub_MatchingHeartbeatsOnlyUpdateMachineSyncDisplay(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		result     string
+		wantState  string
+		wantTarget bool
+	}{
+		{name: "missing_receipt", wantState: "heartbeat_reported", wantTarget: true},
+		{name: "confirmed_receipt", result: "applied", wantState: "reported", wantTarget: true},
+		{name: "explicit_failure", result: "rolled_back", wantState: "rollback_failed"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			testMatchingHeartbeat(t, scenario.result, scenario.wantState, scenario.wantTarget)
+		})
+	}
+}
+
+func testMatchingHeartbeat(t *testing.T, result, wantState string, wantTarget bool) {
+	t.Helper()
 	ctx := context.Background()
 	st := openTestStore(t)
 	const token = "lost-apply-result-test"
@@ -806,18 +822,9 @@ func TestHub_MatchingHeartbeatsRetryLostApplyResultWithCooldown(t *testing.T) {
 	if err := hub.NotifyMachine(ctx, machine.ID); err != nil {
 		t.Fatal(err)
 	}
-	expectSync := func() {
-		t.Helper()
-		env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
-		if err != nil || env.Type != protocol.TypeSyncDesiredState {
-			t.Fatalf("expected sync.desired_state for version %d: %v, %v", desired, env, err)
-		}
-		payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
-		if err != nil || payload.DesiredVersion != desired {
-			t.Fatalf("expected version %d: %+v, %v", desired, payload, err)
-		}
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("expected initial sync.desired_state: %v, %v", env, err)
 	}
-	expectSync()
 	hub.mu.RLock()
 	conn := hub.conns[machine.ID]
 	hub.mu.RUnlock()
@@ -825,37 +832,43 @@ func TestHub_MatchingHeartbeatsRetryLostApplyResultWithCooldown(t *testing.T) {
 	conn.lastHeartbeatResyncAt = time.Now().Add(-heartbeatResyncBaseCooldown)
 	conn.pushMu.Unlock()
 
-	// Three matching heartbeats after a lost result should cause one retry.
+	if result != "" {
+		payload := protocol.ApplyResultPayload{DesiredVersion: desired, AppliedVersion: desired, Status: result}
+		if result == "rolled_back" {
+			payload.AppliedVersion = initial
+			payload.ErrorMessage = "nginx apply failed (fixture); rollback failed: fixture"
+		}
+		sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, payload)
+	}
 	for _, uptime := range []int64{10, 11, 12} {
 		sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: desired, UptimeSec: uptime})
 	}
-	expectSync()
-	machine, err = st.GetMachine(ctx, machine.ID)
-	if err != nil || machine.AppliedVersion != initial || hub.MachineSyncStatus(machine.ID, desired, machine.LastError).State != "pending" {
-		t.Fatalf("heartbeat alone recorded success: %+v, %v", machine, err)
-	}
-	sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, protocol.ApplyResultPayload{DesiredVersion: desired, AppliedVersion: desired, Status: "applied"})
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		machine, err = st.GetMachine(ctx, machine.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		status := hub.MachineSyncStatus(machine.ID, desired, machine.LastError)
-		if machine.AppliedVersion == desired && status.State == "reported" && status.ReportedVersion == desired {
+		if strings.Contains(machine.TelemetryJSON, `"uptime_sec":12`) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("retry result was not recorded: version=%d status=%+v", machine.AppliedVersion, status)
+			t.Fatal("matching heartbeats were not processed")
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	conn.pushMu.Lock()
-	conn.lastHeartbeatResyncAt = time.Now().Add(-heartbeatResyncMaxCooldown)
-	conn.pushMu.Unlock()
-	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: desired, UptimeSec: 13})
-	if env, err := readEnvelopeTimeout(t, ws, 150*time.Millisecond); err == nil || env != nil {
-		t.Fatalf("unexpected duplicate sync after matching heartbeats: %v, %v", env, err)
+	var timeout net.Error
+	if env, err := readEnvelopeTimeout(t, ws, 150*time.Millisecond); !errors.As(err, &timeout) || !timeout.Timeout() || env != nil {
+		t.Errorf("matching heartbeat must not send a frame: %v, %v", env, err)
+	}
+	wantReported, wantPersisted := initial, initial
+	if wantTarget {
+		wantReported = desired
+	}
+	if result == "applied" {
+		wantPersisted = desired
+	}
+	status := hub.MachineSyncStatus(machine.ID, desired, machine.LastError)
+	if status.State != wantState || status.ReportedVersion != wantReported || machine.AppliedVersion != wantPersisted {
+		t.Errorf("want state=%s reported=%d persisted=%d, got status=%+v persisted=%d", wantState, wantReported, wantPersisted, status, machine.AppliedVersion)
 	}
 }
 

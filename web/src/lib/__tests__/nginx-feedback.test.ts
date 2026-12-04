@@ -11,6 +11,12 @@ test("Nginx failure notices only claim rollback from explicit evidence", () => {
   assert.match(blacklist, /case "rolled_back": return "边缘服务器报告应用失败，Nginx 已回滚"/);
 });
 
+test("blacklist distinguishes a matching heartbeat from an apply receipt", () => {
+  assert.match(blacklist, /case "heartbeat_reported": return `边缘服务器心跳报告第 \$\{sync\.reported_version\} 版配置（尚未收到应用回执）`/);
+  assert.match(blacklist, /case "reported": return `边缘服务器报告已应用第 \$\{sync\.reported_version\} 版配置`/);
+  assert.match(blacklist, /单条规则是否已在 Nginx 生效，要等后续版本升级边缘服务器后才能逐条显示。/);
+});
+
 test("blacklist mutation toast describes queue submission", () => {
   assert.match(blacklist, /saved\.dispatched \? "已保存，已提交下发，状态见上方"/);
   assert.doesNotMatch(blacklist, /已保存并下发/);

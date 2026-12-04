@@ -236,6 +236,7 @@ type agentConn struct {
 	runtimeMu                  sync.Mutex
 	reportedVersion            int64
 	confirmedVersion           int64
+	heartbeatVersion           int64
 	centerFailure              *domain.MachineSyncStatus
 	centerFailureVersion       int64
 	edgeFailure                *domain.MachineSyncStatus
@@ -270,18 +271,10 @@ func (c *agentConn) shouldResyncOnHeartbeat(desiredVer, appliedVer int64, now ti
 	c.pushMu.Lock()
 	defer c.pushMu.Unlock()
 
-	if desiredVer <= 0 || appliedVer > desiredVer {
+	if desiredVer <= 0 || appliedVer >= desiredVer {
+		c.heartbeatResyncStreak = 0
+		c.lastHeartbeatResyncDesired = 0
 		return false
-	}
-	if appliedVer == desiredVer {
-		// A heartbeat can reveal a lost apply.result. Ask for a fresh result
-		// under the same cooldown as a lagging edge, without persisting success.
-		c.runtimeMu.Lock()
-		needsResult := c.reportedVersion < desiredVer || (c.lastPushedVersion == desiredVer && c.confirmedVersion < desiredVer)
-		c.runtimeMu.Unlock()
-		if !needsResult {
-			return false
-		}
 	}
 
 	if desiredVer != c.lastHeartbeatResyncDesired {
@@ -837,6 +830,8 @@ func (h *Hub) persistAuthHelloMachineState(machineID string, hello protocol.Auth
 }
 
 // MachineSyncStatus reports the current connection's whole-machine exchange.
+// Failures for the target version take priority. A matching heartbeat without
+// an apply receipt is a separate observation and does not update applied state.
 // Even a success from the edge cannot certify an individual Nginx rule.
 func (h *Hub) MachineSyncStatus(machineID string, desired int64, lastError string) domain.MachineSyncStatus {
 	h.mu.RLock()
@@ -858,6 +853,9 @@ func (h *Hub) MachineSyncStatus(machineID string, desired int64, lastError strin
 			return domain.MachineSyncStatus{State: "rollback_failed", ReportedVersion: ac.reportedVersion}
 		}
 		return domain.MachineSyncStatus{State: "failed", ReportedVersion: ac.reportedVersion}
+	}
+	if lastError == "" && desired > 0 && ac.heartbeatVersion == desired && ac.confirmedVersion != desired {
+		return domain.MachineSyncStatus{State: "heartbeat_reported", ReportedVersion: desired}
 	}
 	state := "pending"
 	if ac.reportedVersion > 0 && ac.reportedVersion == desired && lastError == "" {
@@ -901,11 +899,18 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		}
 		cancel()
 
-		if ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
+		ac.runtimeMu.Lock()
+		ac.heartbeatVersion = 0
+		if desiredVer > 0 && payload.AppliedVersion == desiredVer {
+			ac.heartbeatVersion = desiredVer
+		}
+		ac.runtimeMu.Unlock()
+
+		if desiredVer > 0 && payload.AppliedVersion < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
 			h.spawnTracked(func() {
 				pushCtx, pushCancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 				defer pushCancel()
-				_ = h.pushDesiredStateToConn(pushCtx, ac)
+				_ = h.NotifyMachine(pushCtx, machineID)
 			})
 		}
 

@@ -25,6 +25,15 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
+		request.MachineID = strings.TrimSpace(request.MachineID)
+		if request.MachineID == "" {
+			writeJSONError(w, http.StatusBadRequest, "请选择要确认的边缘服务器")
+			return
+		}
+		if r.Method == http.MethodDelete && (request.SiteVersion == nil || *request.SiteVersion <= 0) {
+			writeJSONError(w, http.StatusBadRequest, "缺少站点版本，请刷新黑名单后重新确认")
+			return
+		}
 		note := strings.TrimSpace(request.Note)
 		if utf8.RuneCountInString(note) > 500 {
 			writeJSONError(w, http.StatusBadRequest, "note must be at most 500 characters")

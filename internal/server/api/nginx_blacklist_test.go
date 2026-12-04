@@ -12,6 +12,81 @@ import (
 	"edgelink/internal/domain"
 )
 
+func TestAPI_NginxBlacklistEditorRemovalAndRequiredConfirmation(t *testing.T) {
+	for _, scenario := range []string{"editor_removal_waits_for_edge", "http_requires_confirmation"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			srv, st, _, _ := newTestAPIServer(t, "/ops")
+			token, _ := bootstrapAndLogin(t, srv)
+			auth := map[string]string{"Authorization": "Bearer " + token}
+			machine := &domain.Machine{Name: "test edge", TokenHash: "review-edge"}
+			if err := st.CreateMachine(ctx, machine); err != nil {
+				t.Fatal(err)
+			}
+			site := &domain.NginxConfig{MachineID: machine.ID, Name: "test site", Kind: domain.NginxKindHTTPSite,
+				TemplateID: "http_decoy", Domains: []string{"site.invalid"}, ListenPorts: []int{80}, Enabled: true,
+				TemplateVarsJSON: `{"root_dir":"/srv/decoy"}`}
+			if err := st.CreateNginxConfig(ctx, site); err != nil {
+				t.Fatal(err)
+			}
+			base := "/ops/api/nginx-configs/" + site.ID
+			address := "198.51.100.4"
+			expiry := time.Now().Add(time.Hour)
+			if _, err := st.ChangeNginxBlacklist(ctx, site.ID, domain.NginxBlacklistChange{
+				Address: address, Actor: "operator", Note: "retained note", ExpiresAt: &expiry,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			current, err := st.GetNginxConfig(ctx, site.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "http_requires_confirmation" {
+				for _, request := range []struct {
+					method string
+					body   map[string]any
+				}{
+					{http.MethodPost, map[string]any{"address": "198.51.100.5"}},
+					{http.MethodDelete, map[string]any{"address": address, "site_version": current.Version}},
+					{http.MethodDelete, map[string]any{"address": address, "machine_id": machine.ID}},
+				} {
+					r := doReq(t, srv, request.method, base+"/blacklist", request.body, auth)
+					if r.Code != http.StatusBadRequest {
+						t.Errorf("missing confirmation returned status %d, want 400", r.Code)
+					}
+				}
+				return
+			}
+			r := doReq(t, srv, http.MethodPut, base, map[string]any{
+				"config_version": current.Version, "template_vars_json": site.TemplateVarsJSON,
+			}, auth)
+			if r.Code != http.StatusOK {
+				t.Fatalf("save site edit = %d, want 200", r.Code)
+			}
+			assertRemoval := func(want string) {
+				t.Helper()
+				view, err := st.ListNginxBlacklist(ctx, site.ID)
+				if err != nil || len(view.Entries) != 1 {
+					t.Fatalf("expected removal receipt, got %+v, %v", view, err)
+				}
+				entry := view.Entries[0]
+				if entry.State != want || entry.RemovedAt == nil || entry.Actor != "operator" || entry.ExpiresAt == nil || entry.Note != "retained note" {
+					t.Fatalf("unexpected removal receipt: %+v", entry)
+				}
+			}
+			assertRemoval("pending")
+			updated, err := st.GetMachine(ctx, machine.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.MarkMachineAppliedVersion(ctx, machine.ID, updated.DesiredVersion, ""); err != nil {
+				t.Fatal(err)
+			}
+			assertRemoval("applied")
+		})
+	}
+}
+
 func TestAPI_NginxBlacklistAddAndRemove(t *testing.T) {
 	srv, st, _, _ := newTestAPIServer(t, "/ops")
 	token, _ := bootstrapAndLogin(t, srv)
@@ -33,8 +108,8 @@ func TestAPI_NginxBlacklistAddAndRemove(t *testing.T) {
 	if r := doReq(t, srv, http.MethodGet, path, nil, nil); r.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated blacklist returned %d", r.Code)
 	}
-	addr := map[string]any{"address": "198.51.100.4", "note": "reviewed request", "expires_at": time.Now().UTC().Add(time.Hour)}
-	if r := doReq(t, srv, http.MethodPost, path, map[string]any{"address": "2001:db8::1%eth0"}, auth); r.Code != http.StatusBadRequest {
+	addr := map[string]any{"address": "198.51.100.4", "machine_id": m.ID, "note": "reviewed request", "expires_at": time.Now().UTC().Add(time.Hour)}
+	if r := doReq(t, srv, http.MethodPost, path, map[string]any{"address": "2001:db8::1%eth0", "machine_id": m.ID}, auth); r.Code != http.StatusBadRequest {
 		t.Fatalf("invalid address response = %d", r.Code)
 	}
 	r := doReq(t, srv, http.MethodPost, path, addr, auth)
@@ -55,7 +130,7 @@ func TestAPI_NginxBlacklistAddAndRemove(t *testing.T) {
 	if r := doReq(t, srv, http.MethodPut, base, map[string]any{"config_version": cfg.Version, "template_vars_json": `{}`}, auth); r.Code != http.StatusConflict {
 		t.Fatalf("stale site editor response = %d", r.Code)
 	}
-	if r := doReq(t, srv, http.MethodDelete, path, map[string]string{"address": entry.Address}, auth); r.Code != http.StatusOK {
+	if r := doReq(t, srv, http.MethodDelete, path, map[string]any{"address": entry.Address, "machine_id": m.ID, "site_version": view.SiteVersion}, auth); r.Code != http.StatusOK {
 		t.Fatalf("remove = %d: %s", r.Code, r.Body.String())
 	}
 	if r := doReq(t, srv, http.MethodPut, base, map[string]string{"template_vars_json": `{"root_dir":"/srv/decoy","security":{"ip_blacklist":["203.0.113.8"]}}`}, auth); r.Code != http.StatusOK {
@@ -63,7 +138,7 @@ func TestAPI_NginxBlacklistAddAndRemove(t *testing.T) {
 	}
 	r = doReq(t, srv, http.MethodGet, path, nil, auth)
 	view = domain.NginxBlacklistView{}
-	if err := json.Unmarshal(r.Body.Bytes(), &view); err != nil || len(view.Entries) != 2 || view.Entries[0].RemovedAt == nil || view.Entries[1].Address != "203.0.113.8" || view.Entries[1].Source != "historical" {
+	if err := json.Unmarshal(r.Body.Bytes(), &view); err != nil || len(view.Entries) != 3 || view.Entries[0].RemovedAt == nil || view.Entries[1].RemovedAt == nil || view.Entries[2].Address != "203.0.113.8" || view.Entries[2].Source != "historical" {
 		t.Fatalf("unexpected legacy update response: %+v %v", view, err)
 	}
 }
@@ -93,7 +168,17 @@ func TestAPI_NginxBlacklistReviewRegressions(t *testing.T) {
 				}
 				return r.Body.Bytes()
 			}
-			entry := map[string]any{"address": "192.0.2.1"}
+			entry := map[string]any{"address": "192.0.2.1", "machine_id": machine.ID}
+			removeEntry := func() {
+				t.Helper()
+				current, err := store.GetNginxConfig(ctx, site.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request(http.MethodDelete, blacklist, map[string]any{
+					"address": entry["address"], "machine_id": entry["machine_id"], "site_version": current.Version,
+				}, 200)
+			}
 			switch scenario {
 			case "MachineVersion":
 				stale, _ := store.GetMachine(ctx, machine.ID)
@@ -103,7 +188,7 @@ func TestAPI_NginxBlacklistReviewRegressions(t *testing.T) {
 				if err := store.UpdateMachine(ctx, stale); err != nil {
 					t.Fatal(err)
 				}
-				request(http.MethodDelete, blacklist, entry, 200)
+				removeEntry()
 				released, _ := store.GetMachine(ctx, machine.ID)
 				if released.DesiredVersion <= banned.DesiredVersion {
 					t.Fatalf("reused version %d after ban %d", released.DesiredVersion, banned.DesiredVersion)
@@ -120,9 +205,10 @@ func TestAPI_NginxBlacklistReviewRegressions(t *testing.T) {
 						t.Errorf("expected conflict for moved site, got %d", r.Code)
 					}
 				})
+				entry["machine_id"] = other.ID
 				request(http.MethodPost, blacklist, entry, 200)
 				old, _ := store.GetNginxConfig(ctx, site.ID)
-				request(http.MethodDelete, blacklist, entry, 200)
+				removeEntry()
 				request(http.MethodPost, blacklist, entry, 200)
 				request(http.MethodDelete, blacklist, map[string]any{"address": entry["address"], "machine_id": other.ID, "site_version": old.Version}, 409)
 			case "LegacyForm":
@@ -164,14 +250,14 @@ func TestAPI_NginxBlacklistReviewRegressions(t *testing.T) {
 				}
 				policy, _ := json.Marshal(map[string]any{"root_dir": "/srv/decoy", "security": map[string]any{"ip_blacklist": addresses}})
 				request(http.MethodPut, base, map[string]string{"template_vars_json": string(policy)}, 200)
-				request(http.MethodPost, blacklist, map[string]string{"address": "192.0.2.200"}, 409)
+				request(http.MethodPost, blacklist, map[string]string{"address": "192.0.2.200", "machine_id": machine.ID}, 409)
 				got := request(http.MethodGet, blacklist, nil, 200)
 				var view domain.NginxBlacklistView
 				if err := json.Unmarshal(got, &view); err != nil || len(view.Entries) != 200 || len(view.Entries[0].OtherDenies) != 1 {
 					t.Fatal("expected one representative overlap for the /24")
 				}
-				request(http.MethodDelete, blacklist, entry, 200)
-				request(http.MethodPost, blacklist, map[string]string{"address": "192.0.2.200"}, 200)
+				removeEntry()
+				request(http.MethodPost, blacklist, map[string]string{"address": "192.0.2.200", "machine_id": machine.ID}, 200)
 			}
 		})
 	}

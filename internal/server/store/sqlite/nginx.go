@@ -351,15 +351,20 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 	if err != nil {
 		return translateErr(err, false)
 	}
-	moved := old.MachineID != cfg.MachineID
-	if err := reconcileBlacklistMetadata(ctx, tx, cfg, moved, !old.Enabled && cfg.Enabled); err != nil {
-		return err
-	}
+	var desiredVersion int64
 	if checkVersion {
-		if _, err := tx.ExecContext(ctx, `UPDATE machines SET desired_version = MAX(desired_version, applied_version) + 1, updated_at = ? WHERE id IN (?, ?)`,
-			toUnixNano(cfg.UpdatedAt), cfg.MachineID, old.MachineID); err != nil {
+		desiredVersion, err = bumpMachineDesiredVersion(ctx, tx, cfg.MachineID)
+		if err != nil {
 			return err
 		}
+		if old.MachineID != cfg.MachineID {
+			if _, err := bumpMachineDesiredVersion(ctx, tx, old.MachineID); err != nil {
+				return err
+			}
+		}
+	}
+	if err := reconcileBlacklistMetadata(ctx, tx, old, cfg, desiredVersion); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

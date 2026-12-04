@@ -867,12 +867,21 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOnline, string(telBytes), now, lastErr)
 		}
 		h.recoverAppliedVersion(machineID, desiredVer, payload.AppliedVersion)
+		appliedForResync := payload.AppliedVersion
+		if desiredVer > 0 && payload.AppliedVersion == desiredVer {
+			// A matching heartbeat after a reported failure can be a successful retry
+			// with a lost result. Resend on the normal cooldown for an explicit result.
+			if m, err := h.store.GetMachine(ctx, machineID); err == nil && m.DesiredVersion == desiredVer &&
+				m.AppliedVersion < desiredVer && m.LastError != "" {
+				appliedForResync = m.AppliedVersion
+			}
+		}
 		if len(payload.Tunnels) > 0 {
 			h.persistTunnelTelemetry(ctx, machineID, payload.Tunnels, now)
 		}
 		cancel()
 
-		if desiredVer > 0 && payload.AppliedVersion < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
+		if desiredVer > 0 && appliedForResync < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, appliedForResync, now) {
 			h.spawnTracked(func() {
 				pushCtx, pushCancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 				defer pushCancel()
@@ -908,7 +917,8 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		} else {
 			cur, gErr := h.store.GetMachine(ctx, machineID)
 			if gErr == nil && cur != nil {
-				if payload.DesiredVersion > 0 && cur.AppliedVersion > 0 && payload.DesiredVersion <= cur.AppliedVersion {
+				if payload.DesiredVersion > cur.DesiredVersion ||
+					(payload.DesiredVersion > 0 && payload.DesiredVersion <= cur.AppliedVersion) {
 					return
 				}
 				if payload.DesiredVersion > 0 {

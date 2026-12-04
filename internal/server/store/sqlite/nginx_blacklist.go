@@ -427,9 +427,7 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 		return "", err
 	}
 	if change.Remove {
-		_, err = tx.ExecContext(ctx, `INSERT INTO nginx_blacklist_entries (site_id, address, removed_at, desired_version)
-			VALUES (?, ?, ?, ?) ON CONFLICT(site_id, address) DO UPDATE SET
-			removed_at = excluded.removed_at, desired_version = excluded.desired_version`, siteID, address, toUnixNano(now), version)
+		err = recordBlacklistRemoval(ctx, tx, siteID, address, now, version)
 	} else {
 		_, err = tx.ExecContext(ctx, `INSERT INTO nginx_blacklist_entries (site_id, address, actor, note, added_at, expires_at, desired_version)
 			VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(site_id, address) DO UPDATE SET actor = excluded.actor, note = excluded.note,
@@ -437,6 +435,13 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 			siteID, address, change.Actor, change.Note, toUnixNano(now), nullTimeToInt64(change.ExpiresAt), version)
 	}
 	return cfg.MachineID, err
+}
+
+func recordBlacklistRemoval(ctx context.Context, tx *sql.Tx, siteID, address string, now time.Time, version int64) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO nginx_blacklist_entries (site_id, address, removed_at, desired_version)
+		VALUES (?, ?, ?, ?) ON CONFLICT(site_id, address) DO UPDATE SET
+		removed_at = excluded.removed_at, desired_version = excluded.desired_version`, siteID, address, toUnixNano(now), version)
+	return err
 }
 
 func (s *Store) ExpireNginxBlacklist(ctx context.Context, now time.Time) ([]string, error) {
@@ -486,9 +491,11 @@ func (s *Store) ExpireNginxBlacklist(ctx context.Context, now time.Time) ([]stri
 	return out, nil
 }
 
-// A legacy site write can replace the address list. Drop metadata for entries it
-// removes, and never attach an old expiration to an address it adds back.
-func reconcileBlacklistMetadata(ctx context.Context, tx *sql.Tx, cfg *domain.NginxConfig, moved, reenabled bool) error {
+// Site edits keep removal receipts until the edge applies the new desired state.
+// An address added back through the editor must not inherit an old expiration.
+func reconcileBlacklistMetadata(ctx context.Context, tx *sql.Tx, old, cfg *domain.NginxConfig, version int64) error {
+	moved := old.MachineID != cfg.MachineID
+	reenabled := !old.Enabled && cfg.Enabled
 	if !cfg.SupportsNginxBlacklist() {
 		_, err := tx.ExecContext(ctx, `DELETE FROM nginx_blacklist_entries WHERE site_id = ?`, cfg.ID)
 		return err
@@ -515,7 +522,7 @@ func reconcileBlacklistMetadata(ctx context.Context, tx *sql.Tx, cfg *domain.Ngi
 			rows.Close()
 			return err
 		}
-		if active[address] == removed.Valid || (removed.Valid && moved) {
+		if (removed.Valid && (active[address] || moved)) || (!removed.Valid && !active[address] && (version == 0 || moved)) {
 			discard = append(discard, address)
 		}
 	}
@@ -527,9 +534,23 @@ func reconcileBlacklistMetadata(ctx context.Context, tx *sql.Tx, cfg *domain.Ngi
 			return err
 		}
 	}
+	if !moved && version > 0 {
+		previous, err := readNginxBlacklistPolicy(old)
+		if err != nil {
+			return err
+		}
+		for address := range blacklistAddresses(previous.deny) {
+			if !active[address] {
+				if err := recordBlacklistRemoval(ctx, tx, cfg.ID, address, cfg.UpdatedAt, version); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if moved || reenabled {
-		_, err = tx.ExecContext(ctx, `UPDATE nginx_blacklist_entries SET desired_version =
-			(SELECT MAX(desired_version, applied_version) + 1 FROM machines WHERE id = ?) WHERE site_id = ? AND removed_at IS NULL`, cfg.MachineID, cfg.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE nginx_blacklist_entries SET desired_version = COALESCE(NULLIF(?, 0),
+			(SELECT MAX(desired_version, applied_version) + 1 FROM machines WHERE id = ?)) WHERE site_id = ? AND removed_at IS NULL`,
+			version, cfg.MachineID, cfg.ID)
 	}
 	return err
 }

@@ -640,17 +640,22 @@ func (s *Store) MarkMachineAppliedVersion(ctx context.Context, id string, applie
 	return checkRowsAffected(res)
 }
 
-// ConfirmMachineAppliedVersion only accepts acknowledgements for the currently
-// requested configuration. A status-only report cannot supersede a failure
-// for that configuration, but can confirm a newer one after an older failure.
+// ConfirmMachineAppliedVersion records explicit successes up to the current
+// desired version. Passive reports can only confirm the current version and
+// cannot supersede a failure for it.
 func (s *Store) ConfirmMachineAppliedVersion(ctx context.Context, id string, version int64, passive bool) error {
-	_, err := s.writeDB.ExecContext(ctx, `UPDATE machines SET applied_version = ?, last_error = '', updated_at = ?
-		WHERE id = ? AND desired_version = ? AND ? > 0 AND
+	_, err := s.writeDB.ExecContext(ctx, `UPDATE machines SET applied_version = ?,
+		last_error = CASE WHEN EXISTS (
+			SELECT 1 FROM nginx_blacklist_apply_failures WHERE machine_id = machines.id AND desired_version > ?
+		) THEN last_error ELSE '' END,
+		updated_at = ?
+		WHERE id = ? AND ? > 0 AND desired_version >= ? AND (NOT ? OR desired_version = ?) AND
 		(applied_version < ? OR (applied_version = ? AND last_error <> '' AND NOT ?))
 		AND (NOT ? OR last_error = '' OR EXISTS (
 			SELECT 1 FROM nginx_blacklist_apply_failures WHERE machine_id = ? AND desired_version < ?
 		))`,
-		version, toUnixNano(time.Now()), id, version, version, version, version, passive, passive, id, version)
+		version, version, toUnixNano(time.Now()), id, version, version, passive, version,
+		version, version, passive, passive, id, version)
 	return translateErr(err, false)
 }
 

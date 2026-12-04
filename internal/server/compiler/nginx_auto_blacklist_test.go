@@ -15,7 +15,7 @@ func autoBlacklistSiteFixtures() NginxCompileInput {
 		CertPaths: map[string]CertPaths{cert: {CertPath: "/etc/edgelink/certs/fixture/fullchain.pem", KeyPath: "/etc/edgelink/certs/fixture/key.pem"}},
 		Configs: []domain.NginxConfig{
 			{ID: "first", Name: "built-in", MachineID: "fixture", Kind: domain.NginxKindHTTPSite, Enabled: true, Domains: []string{"builtin.example"},
-				TemplateID: NginxTemplateHTTPDecoy, ListenPorts: []int{80}, TemplateVarsJSON: `{"security":{"access_log_enabled":true,"ip_blacklist":["192.0.2.25"],"block_sensitive_paths":true}}`},
+				TemplateID: NginxTemplateHTTPDecoy, ListenPorts: []int{80}, TemplateVarsJSON: `{"security":{"access_log_enabled":true,"block_sensitive_paths":true}}`},
 			{ID: "second", Name: "shared", MachineID: "fixture", Kind: domain.NginxKindHTTPSite, Enabled: true, Domains: []string{"shared.example"},
 				TemplateID: NginxTemplateHTTPProxyTransport, ListenPorts: []int{443}, CertificateID: &cert,
 				TemplateVarsJSON: `{"redirect_http":true,"root_dir":"/srv/decoy","routes":[{"transport":"ws","path":"/ws","backend":"127.0.0.1:12000"},{"transport":"grpc","path":"/rpc","backend":"127.0.0.1:12001"}],"security":{"access_log_enabled":true,"block_sensitive_paths":true}}`},
@@ -32,7 +32,7 @@ func TestNginxAutoBlacklistEmptyPreservesSiteFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"built-in.conf": "c8ce7a671ca7c72559d1bcc0c06d51946e3beeaeee20850015a4c51d51f7d634",
+		"built-in.conf": "eb399bb6442f940e1d117991f42cd0bf4c03ef04b9dfe1d1390fa83727fd35ee",
 		"shared.conf":   "e54b60ff3aae40c428ca901a4b019129f2ca0be265c71ecb8c449f70a81b3ef5",
 	}
 	if len(disabled.Sites) != len(want) || len(disabled.AutoBlacklistLogs) != 0 {
@@ -40,7 +40,7 @@ func TestNginxAutoBlacklistEmptyPreservesSiteFiles(t *testing.T) {
 	}
 	for _, site := range disabled.Sites {
 		if site.SHA256 != want[site.Name] {
-			t.Errorf("%s bytes differ from a16ca2d: digest %s", site.Name, site.SHA256)
+			t.Errorf("%s bytes differ from 59e934f: digest %s", site.Name, site.SHA256)
 		}
 	}
 	for i := range input.Configs {

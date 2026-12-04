@@ -776,6 +776,16 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 		}
 		b.WriteString("}\n\n")
 	}
+	var manualDeny, manualAllow string
+	if !hasRootRoute && opts.upstreamURL == "" && opts.rootDir == "" && opts.security != nil && len(opts.security.ipBlacklist) > 0 {
+		slugHash := sha256.Sum256([]byte(opts.siteSlug))
+		suffix := hex.EncodeToString(slugHash[:8])
+		manualDeny = writeNginxManualDenyGeo(&b, "$edgelink_manual_deny_"+suffix, opts.security)
+		if len(opts.security.ipWhitelist) > 0 {
+			manualAllow = "$edgelink_manual_allow_" + suffix
+			writeNginxIPMembershipGeo(&b, manualAllow, opts.security.ipWhitelist)
+		}
+	}
 	zoneSuffix := ""
 	if opts.security != nil {
 		zoneSuffix = sanitizeNginxZoneIdent(opts.siteSlug)
@@ -837,7 +847,7 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			writeHTTPTransportLocation(&b, r)
 		}
 		if !hasRootRoute {
-			writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir, autoVariable)
+			writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir, autoVariable, manualDeny, manualAllow)
 		}
 		b.WriteString("}\n")
 	}
@@ -868,7 +878,7 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 				writeHTTPTransportLocation(&b, r)
 			}
 			if !hasRootRoute {
-				writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir, autoVariable)
+				writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir, autoVariable, manualDeny, manualAllow)
 			}
 		}
 		b.WriteString("}\n")
@@ -1078,7 +1088,56 @@ func writeHTTPTransportLocation(b *strings.Builder, r HTTPTransportRoute) {
 	b.WriteString("    }\n")
 }
 
-func writeHTTPFallbackLocation(b *strings.Builder, upstreamURL, rootDir, autoVariable string) {
+func writeNginxManualDenyGeo(b *strings.Builder, variable string, policy *validatedHTTPSecurityPolicy) string {
+	entries := policy.ipBlacklist
+	// geo always looks up mapped IPv6 clients as IPv4. The access module only
+	// does so when it has an IPv4 rule, including a whitelist's final deny all.
+	if len(policy.ipWhitelist) == 0 && !slices.ContainsFunc(entries, func(entry string) bool {
+		return !strings.Contains(entry, ":")
+	}) {
+		if mapped := mappedNginxDenyPrefixes(entries); len(mapped) > 0 {
+			writeNginxIPMembershipGeo(b, variable, append(slices.Clone(entries), mapped...))
+			ipv6Only := variable + "_ipv6"
+			fmt.Fprintf(b, "map \"$remote_addr/%s\" %s {\n    default 0;\n    ~:.*/1$ 1;\n}\n\n", variable, ipv6Only)
+			return ipv6Only
+		}
+	}
+	writeNginxIPMembershipGeo(b, variable, entries)
+	return variable
+}
+
+func mappedNginxDenyPrefixes(entries []string) []string {
+	mappedBase := netip.MustParseAddr("::ffff:0.0.0.0")
+	var mapped []string
+	for _, entry := range entries {
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			prefix = netip.PrefixFrom(netip.MustParseAddr(entry), 128)
+		}
+		if prefix.Bits() <= 96 && prefix.Contains(mappedBase) {
+			return []string{"0.0.0.0/0"}
+		}
+		if addr := prefix.Addr(); addr.Is4In6() {
+			if prefix.Bits() == 128 {
+				mapped = append(mapped, addr.Unmap().String())
+			} else {
+				mapped = append(mapped, netip.PrefixFrom(addr.Unmap(), prefix.Bits()-96).String())
+			}
+		}
+	}
+	slices.Sort(mapped)
+	return slices.Compact(mapped)
+}
+
+func writeNginxIPMembershipGeo(b *strings.Builder, variable string, entries []string) {
+	fmt.Fprintf(b, "geo $remote_addr %s {\n", variable)
+	for _, entry := range entries {
+		fmt.Fprintf(b, "    %s 1;\n", entry)
+	}
+	b.WriteString("}\n\n")
+}
+
+func writeHTTPFallbackLocation(b *strings.Builder, upstreamURL, rootDir, autoVariable, manualDeny, manualAllow string) {
 	b.WriteString("    location / {\n")
 	if autoVariable != "" {
 		fmt.Fprintf(b, "        if (%s) { return 403; }\n", autoVariable)
@@ -1098,6 +1157,14 @@ func writeHTTPFallbackLocation(b *strings.Builder, upstreamURL, rootDir, autoVar
 		b.WriteString("        index index.html index.htm;\n")
 		b.WriteString("        try_files $uri $uri/ =404;\n")
 	default:
+		// return runs before the server's access rules. Separate membership
+		// checks keep deny first even if an overlapping allow prefix is longer.
+		if manualDeny != "" {
+			fmt.Fprintf(b, "        if (%s) { return 403; }\n", manualDeny)
+		}
+		if manualAllow != "" {
+			fmt.Fprintf(b, "        if (%s = \"\") { return 403; }\n", manualAllow)
+		}
 		b.WriteString("        default_type text/html;\n")
 		b.WriteString("        return 200 '<!doctype html><html><head><meta charset=\"utf-8\"><title>Welcome</title></head><body><h1>Service Online</h1></body></html>';\n")
 	}

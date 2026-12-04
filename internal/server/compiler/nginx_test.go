@@ -15,6 +15,95 @@ import (
 
 var testSafeNginxFilenameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.conf$`)
 
+func TestNginxManualBlacklistBuiltinDecoy(t *testing.T) {
+	const baseline = `server {
+    listen 80;
+    server_name decoy.example;
+    location / {
+        default_type text/html;
+        return 200 '<!doctype html><html><head><meta charset="utf-8"><title>Welcome</title></head><body><h1>Service Online</h1></body></html>';
+    }
+}
+`
+	const fallbackStart = "    location / {\n"
+	const manualDeny = "$edgelink_manual_deny_bdeb9ba22af8fa73"
+	const manualAllow = "$edgelink_manual_allow_bdeb9ba22af8fa73"
+	for _, tc := range []struct {
+		name string
+		vars string
+		want string
+	}{
+		{name: "no manual rules", want: baseline},
+		{
+			name: "whitelist only",
+			vars: `{"security":{"ip_whitelist":["192.0.2.1"]}}`,
+			want: strings.Replace(baseline, fallbackStart, "    allow 192.0.2.1;\n    deny all;\n"+fallbackStart, 1),
+		},
+		{
+			name: "blacklist before overlapping whitelist",
+			vars: `{"security":{"ip_blacklist":["192.0.2.17/28","2001:db8::1"],"ip_whitelist":["192.0.2.0/24"]}}`,
+			want: "geo $remote_addr " + manualDeny + ` {
+    192.0.2.16/28 1;
+    2001:db8::1 1;
+}
+
+geo $remote_addr ` + manualAllow + ` {
+    192.0.2.0/24 1;
+}
+
+
+` + strings.Replace(baseline, fallbackStart, `    deny 192.0.2.16/28;
+    deny 2001:db8::1;
+    allow 192.0.2.0/24;
+    deny all;
+`+fallbackStart+"        if ("+manualDeny+") { return 403; }\n        if ("+manualAllow+" = \"\") { return 403; }\n", 1),
+		},
+		{
+			name: "IPv6-only blacklist with mapped clients",
+			vars: `{"security":{"ip_blacklist":["::ffff:192.0.2.0/120"]}}`,
+			want: "geo $remote_addr " + manualDeny + ` {
+    ::ffff:192.0.2.0/120 1;
+    192.0.2.0/24 1;
+}
+
+map "$remote_addr/` + manualDeny + `" ` + manualDeny + `_ipv6 {
+    default 0;
+    ~:.*/1$ 1;
+}
+
+
+` + strings.Replace(baseline, fallbackStart, "    deny ::ffff:192.0.2.0/120;\n"+fallbackStart+
+				"        if ("+manualDeny+"_ipv6) { return 403; }\n", 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := domain.NginxConfig{ID: "decoy", Name: "decoy", Kind: domain.NginxKindHTTPSite,
+				Enabled: true, TemplateID: NginxTemplateHTTPDecoy, ListenPorts: []int{80},
+				Domains: []string{"decoy.example"}, TemplateVarsJSON: tc.vars}
+			const autoGuard = "        if ($edgelink_auto_block_bdeb9ba22af8fa73) { return 403; }\n"
+			const autoGeo = "geo $remote_addr $edgelink_auto_block_bdeb9ba22af8fa73 {\n    default 0;\n    198.51.100.23 1;\n}\n\n"
+			for _, auto := range []bool{false, true} {
+				want := tc.want
+				if auto {
+					site.AutoBlacklist = domain.NginxAutoBlacklist{Enabled: true,
+						Entries: []domain.NginxBlacklistEntry{{Address: "198.51.100.23"}}}
+					if strings.HasPrefix(want, "server {") {
+						want = "\n" + want
+					}
+					want = autoGeo + strings.Replace(want, fallbackStart, fallbackStart+autoGuard, 1)
+				}
+				got, err := CompileNginx(context.Background(), NginxCompileInput{Configs: []domain.NginxConfig{site}, AutoBlacklist: auto})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Sites[0].Content != want {
+					t.Errorf("auto=%t: config differs\n--- got ---\n%s\n--- want ---\n%s", auto, got.Sites[0].Content, want)
+				}
+			}
+		})
+	}
+}
+
 func TestCompileNginx_HTTPDecoyAndRedirect(t *testing.T) {
 	ctx := context.Background()
 	certID := "cert-1"

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -290,7 +291,22 @@ func (c *Compiler) Compile(ctx context.Context, input CompileInput) (*CompiledCo
 	// 5. Build route rules starting with sniff and optional sing-box 1.14 rule_set synthesis.
 	syntheticRoutes := input.SyntheticRouteRules
 	if len(lineRoutes) > 0 {
-		syntheticRoutes = append(compileHY2LineRules(lineRoutes, input.Outbounds, routableTags), syntheticRoutes...)
+		builtinTag := "direct"
+		if slices.ContainsFunc(lineRoutes, func(line hy2LineRoute) bool { return line.outbound == domain.HY2BuiltinDirect }) &&
+			slices.ContainsFunc(input.Outbounds, func(out domain.Outbound) bool { return out.Enabled && out.Tag == "direct" }) {
+			// The saved outbound owns the plain tag. Give the built-in outbound a
+			// separate tag so an explicit built-in choice still dials directly.
+			builtinTag = "hy2-builtin-direct"
+			for suffix := 2; ; suffix++ {
+				if _, exists := seenTags[builtinTag]; !exists {
+					break
+				}
+				builtinTag = fmt.Sprintf("hy2-builtin-direct-%d", suffix)
+			}
+			compiledOutbounds = append(compiledOutbounds, map[string]any{"type": "direct", "tag": builtinTag})
+			routableTags[builtinTag] = struct{}{}
+		}
+		syntheticRoutes = append(compileHY2LineRules(lineRoutes, input.Outbounds, routableTags, builtinTag), syntheticRoutes...)
 	}
 	routeBlock, hasRemoteRuleSets, err := buildRouteConfig(input.RouteRules, syntheticRoutes, routableTags, rejectTags, directTags, dnsFinalTag, input.RuleSetURLs)
 	if err != nil {

@@ -8,6 +8,42 @@ import (
 	"edgelink/internal/domain"
 )
 
+func TestLegacyTrafficTagWithSeparatorUsesLiteralInbound(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "legacy-billing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	machine := &domain.Machine{Name: "legacy", TokenHash: "legacy"}
+	must(st.CreateMachine(ctx, machine))
+	prefix := &domain.Inbound{MachineID: machine.ID, Tag: "edge", ListenPort: 443, Protocol: domain.ProtocolHysteria2, TLSMode: domain.TLSModeACMECert}
+	full := &domain.Inbound{MachineID: machine.ID, Tag: "edge::node-a", ListenPort: 8443, Protocol: domain.ProtocolHysteria2, TLSMode: domain.TLSModeACMECert}
+	must(st.CreateInbound(ctx, prefix))
+	must(st.CreateInbound(ctx, full))
+	other := &domain.Node{ID: "node-a", InboundID: prefix.ID, Name: "other", ServerAddr: "localhost", ServerPort: 443, Rate: 3}
+	legacy := &domain.Node{InboundID: full.ID, Name: "legacy", ServerAddr: "localhost", ServerPort: 8443, Rate: 7}
+	must(st.CreateNode(ctx, other))
+	must(st.CreateNode(ctx, legacy))
+	group := &domain.UserGroup{Name: "legacy"}
+	must(st.CreateUserGroup(ctx, group))
+	must(st.SetGroupNodes(ctx, group.ID, []string{other.ID, legacy.ID}))
+	user := &domain.User{Username: "user", GroupID: group.ID}
+	must(st.CreateUser(ctx, user))
+	must(st.RecordTrafficBatch(ctx, machine.ID, "legacy", 0, 0, []domain.TrafficUsageRecord{{InboundTag: full.Tag, UserUUID: user.UUID, UpBytes: 100}}))
+	billed, err := st.GetUser(ctx, user.ID)
+	must(err)
+	if billed.TrafficUsedUp != 700 {
+		t.Fatalf("legacy report billed %d bytes, want 700", billed.TrafficUsedUp)
+	}
+}
+
 func TestHY2LineTrafficUsesNodeAuthorizationAndRate(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "billing.db"))
 	if err != nil {
@@ -27,8 +63,8 @@ func TestHY2LineTrafficUsesNodeAuthorizationAndRate(t *testing.T) {
 	legacy := &domain.Inbound{MachineID: m.ID, Tag: "legacy::hy2", ListenPort: 8443, Protocol: domain.ProtocolHysteria2, TLSMode: domain.TLSModeACMECert, Enabled: true}
 	must(st.CreateInbound(ctx, inbound))
 	must(st.CreateInbound(ctx, legacy))
-	lineA := &domain.Node{Name: "A", InboundID: inbound.ID, ServerAddr: "127.0.0.1", ServerPort: 443, OutboundTag: "direct", Rate: 2}
-	lineB := &domain.Node{Name: "B", InboundID: inbound.ID, ServerAddr: "127.0.0.1", ServerPort: 443, OutboundTag: "direct", Rate: 3}
+	lineA := &domain.Node{Name: "A", InboundID: inbound.ID, ServerAddr: "127.0.0.1", ServerPort: 443, OutboundTag: domain.HY2BuiltinDirect, Rate: 2}
+	lineB := &domain.Node{Name: "B", InboundID: inbound.ID, ServerAddr: "127.0.0.1", ServerPort: 443, OutboundTag: domain.HY2BuiltinDirect, Rate: 3}
 	oldNode := &domain.Node{Name: "legacy", InboundID: legacy.ID, ServerAddr: "127.0.0.1", ServerPort: 8443, Rate: 4}
 	must(st.CreateNode(ctx, lineA))
 	must(st.CreateNode(ctx, lineB))

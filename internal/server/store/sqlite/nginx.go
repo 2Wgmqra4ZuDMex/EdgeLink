@@ -422,15 +422,22 @@ func (s *Store) DeleteNginxConfigAndBump(ctx context.Context, id string) (string
 		return "", err
 	}
 	defer tx.Rollback()
-	var inboundTag string
-	err = tx.QueryRowContext(ctx, `SELECT i.tag FROM inbounds i JOIN nginx_configs n ON n.machine_id = i.machine_id
-		WHERE n.id = ? AND i.protocol = 'hysteria2' AND
-		TRIM(json_extract(CASE WHEN json_valid(i.settings_json) THEN i.settings_json ELSE '{}' END, '$.masquerade_site_id')) = n.id
-		LIMIT 1`, id).Scan(&inboundTag)
-	if err == nil {
-		return "", fmt.Errorf("%w: 请先修改引用该伪装站的 HY2 入站 %q", domain.ErrConflict, inboundTag)
+	rows, err := tx.QueryContext(ctx, `SELECT i.tag, i.settings_json FROM inbounds i
+		JOIN nginx_configs n ON n.machine_id = i.machine_id WHERE n.id = ? AND i.protocol = 'hysteria2'`, id)
+	if err != nil {
+		return "", translateErr(err, false)
 	}
-	if err != sql.ErrNoRows {
+	defer rows.Close()
+	for rows.Next() {
+		in := domain.Inbound{Protocol: domain.ProtocolHysteria2}
+		if err := rows.Scan(&in.Tag, &in.SettingsJSON); err != nil {
+			return "", translateErr(err, false)
+		}
+		if in.HY2MasqueradeSiteID() == id {
+			return "", fmt.Errorf("%w: 请先修改引用该伪装站的 HY2 入站 %q", domain.ErrConflict, in.Tag)
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return "", translateErr(err, false)
 	}
 	var machineID string

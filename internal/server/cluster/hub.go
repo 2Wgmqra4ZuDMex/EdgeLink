@@ -1364,7 +1364,6 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 		Outbounds:           outbounds,
 		RouteRules:          rules,
 		CertPaths:           certPaths,
-		DecryptKey:          h.tunnelDecryptKey(),
 		SyntheticInbounds:   compiledTunnels.SyntheticInbounds,
 		SyntheticOutbounds:  compiledTunnels.SyntheticOutbounds,
 		SyntheticEndpoints:  compiledTunnels.SyntheticEndpoints,

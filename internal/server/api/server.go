@@ -2205,6 +2205,9 @@ func prepareInboundSettings(tlsMode domain.TLSMode, rawJSON string, existingJSON
 	if err := json.Unmarshal([]byte(trimmed), &settings); err != nil || settings == nil {
 		return "", fmt.Errorf("%w: invalid settings_json", domain.ErrInvalidInput)
 	}
+	if siteID, ok := settings["masquerade_site_id"].(string); ok {
+		settings["masquerade_site_id"] = strings.TrimSpace(siteID)
+	}
 
 	if tlsMode != domain.TLSModeReality {
 		b, err := json.Marshal(settings)

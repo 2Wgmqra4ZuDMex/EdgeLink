@@ -3,10 +3,8 @@ package compiler
 import (
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/url"
 	"slices"
-	"strconv"
+	"strings"
 
 	"edgelink/internal/domain"
 )
@@ -41,18 +39,10 @@ func HY2MasqueradeOrigin(in domain.Inbound, site domain.NginxConfig) (host, orig
 	if err != nil {
 		return "", "", err
 	}
-	endpoint := url.URL{Scheme: "https", Host: host}
-	if !slices.Contains(ports, 443) {
-		endpoint.Scheme = "http"
-		for _, port := range ports {
-			if port != 80 {
-				endpoint.Scheme = "https"
-				endpoint.Host = net.JoinHostPort(host, strconv.Itoa(port))
-				break
-			}
-		}
+	if !slices.Contains(ports, 443) || site.CertificateID == nil || strings.TrimSpace(*site.CertificateID) == "" {
+		return "", "", fmt.Errorf("%w: 伪装站必须在 TCP 443 开启 TLS 并配置证书", domain.ErrInvalidInput)
 	}
-	return host, endpoint.String(), nil
+	return host, "https://" + host, nil
 }
 
 func applyHY2Masquerade(in domain.Inbound, configs []domain.NginxConfig) (domain.Inbound, error) {

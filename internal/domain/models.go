@@ -517,6 +517,9 @@ type ReverseTunnel struct {
 	UpdatedAt           time.Time               `json:"updated_at"`
 }
 
+// HY2BuiltinDirect is the logical node's explicit built-in outbound choice.
+const HY2BuiltinDirect = "@builtin/direct"
+
 // Node represents a logical subscription entry decoupled from physical inbounds.
 type Node struct {
 	ID              string    `json:"id"`

@@ -73,8 +73,14 @@ export function NodeFormDialog({
   const [submitting, setSubmitting] = useState(false);
   const selectedInbound = inbounds.find((inb) => inb.id === inboundId);
   const isHY2 = selectedInbound?.protocol === "hysteria2";
+  const customDirect = outbounds.find((out) => out.machine_id === selectedInbound?.machine_id && out.tag === "direct");
+  const builtinDirect = "@builtin/direct";
   const outboundItems = [
     { label: "不指定出口", value: "" },
+    { label: "本机直出（内置）", value: builtinDirect },
+    ...(customDirect?.enabled || outboundTag === "direct"
+      ? [{ label: `direct（${customDirect?.type ?? "已删除"}）`, value: "direct" }]
+      : []),
     ...buildMachineOutboundSelectItems({
       machineId: selectedInbound?.machine_id ?? "",
       inbounds,
@@ -82,7 +88,7 @@ export function NodeFormDialog({
       reverseTunnels,
       outbounds: outbounds.filter((out) => out.enabled || out.tag === outboundTag),
       currentValue: outboundTag,
-    }).filter((item) => item.value !== "block" && item.value !== "reject"),
+    }).filter((item) => !["direct", "block", "reject", builtinDirect].includes(item.value)),
   ];
 
   const machineMap = useMemo(

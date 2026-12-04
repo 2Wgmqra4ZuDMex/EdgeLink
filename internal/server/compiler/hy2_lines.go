@@ -3,7 +3,6 @@ package compiler
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -73,7 +72,13 @@ type hy2LineRoute struct {
 	users    []string
 }
 
-func compileHY2LineRules(lines []hy2LineRoute, outbounds []domain.Outbound, routable map[string]struct{}) []map[string]any {
+func compileHY2LineRules(lines []hy2LineRoute, outbounds []domain.Outbound, routable map[string]struct{}, builtinTag string) []map[string]any {
+	enabled := make(map[string]bool, len(outbounds))
+	for _, out := range outbounds {
+		if out.Enabled {
+			enabled[out.Tag] = true
+		}
+	}
 	var rules []map[string]any
 	for _, line := range lines {
 		rule := map[string]any{
@@ -81,15 +86,10 @@ func compileHY2LineRules(lines []hy2LineRoute, outbounds []domain.Outbound, rout
 			"auth_user": line.users,
 			"action":    "reject",
 		}
-		_, available := routable[line.outbound]
-		// An explicitly disabled direct entry must not fall back to the compiler's
-		// implicit direct outbound, which remains available to existing routes.
-		if available && line.outbound == "direct" {
-			available = !slices.ContainsFunc(outbounds, func(out domain.Outbound) bool {
-				return out.Tag == "direct" && !out.Enabled
-			})
-		}
-		if available {
+		if line.outbound == domain.HY2BuiltinDirect {
+			rule["action"] = "route"
+			rule["outbound"] = builtinTag
+		} else if _, available := routable[line.outbound]; available && enabled[line.outbound] {
 			rule["action"] = "route"
 			rule["outbound"] = line.outbound
 		}

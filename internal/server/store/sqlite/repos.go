@@ -1791,7 +1791,7 @@ func validateNodeOutboundTx(ctx context.Context, tx *sql.Tx, n *domain.Node, pre
 	if conflict {
 		return fmt.Errorf("%w: 同一 HY2 入站下的节点必须全部选择出口，或全部留空", domain.ErrInvalidInput)
 	}
-	if !withOutbound || n.OutboundTag == "direct" || n.OutboundTag == previousTag {
+	if !withOutbound || n.OutboundTag == domain.HY2BuiltinDirect || n.OutboundTag == previousTag {
 		return nil
 	}
 	var exists bool
@@ -2777,7 +2777,8 @@ func resolveNodeAndRateTx(ctx context.Context, tx *sql.Tx, machineID, inboundTag
 		const lineQuery = `SELECT n.id, n.rate FROM nodes n
 			JOIN inbounds i ON i.id = n.inbound_id
 			JOIN group_nodes gn ON gn.node_id = n.id
-			WHERE i.machine_id = ? AND i.tag = ? AND n.id = ? AND gn.group_id = ?`
+			WHERE i.machine_id = ? AND i.tag = ? AND n.id = ? AND gn.group_id = ?
+			  AND i.protocol = 'hysteria2' AND n.outbound_tag <> ''`
 		err := tx.QueryRowContext(ctx, lineQuery, machineID, tag, id, groupID).Scan(&nodeID, &rate)
 		if err == nil {
 			if rate < 0 {

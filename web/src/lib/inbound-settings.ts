@@ -1,6 +1,12 @@
-const formKeys = [
-  "flow", "server_name", "handshake_server", "handshake_port", "private_key",
+const realityKeys = [
+  "server_name", "handshake_server", "handshake_port", "private_key",
   "private_key_enc", "public_key", "short_id", "short_ids", "fingerprint",
+];
+
+const handshakeKeys = ["server", "server_port"];
+
+const formKeys = [
+  "flow", ...realityKeys,
   "certificate_path", "key_path", "up_mbps", "down_mbps", "ignore_client_bandwidth",
   "obfs_type", "obfs_password", "port_hopping", "ports", "mport", "hop_interval",
   "hop-interval", "masquerade_site_id",
@@ -17,10 +23,22 @@ export function mergeInboundFormSettings(existing: Record<string, unknown>, form
   for (const key of formKeys) {
     delete result[key];
   }
+  const reality = { ...asSettings(result.reality) };
+  const realityHandshake = { ...asSettings(reality.handshake) };
+  for (const key of handshakeKeys) {
+    delete realityHandshake[key];
+  }
+  if (Object.keys(realityHandshake).length) {
+    reality.handshake = realityHandshake;
+  } else {
+    delete reality.handshake;
+  }
+  result.reality = reality;
+
   for (const [key, owned] of [
     ["obfs", ["type", "password"]],
-    ["handshake", ["server", "server_port"]],
-    ["reality", [...formKeys.slice(1, 10), "handshake"]],
+    ["handshake", handshakeKeys],
+    ["reality", realityKeys],
   ] as const) {
     const merged = { ...asSettings(result[key]) };
     for (const field of owned) {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -350,6 +351,15 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 		cfg.AutoBlacklist.Entries = nil
 	} else if !cfg.Enabled {
 		cfg.AutoBlacklist.Entries = nil
+	} else if len(cfg.AutoBlacklist.Entries) > 0 {
+		// Low-level saves also accept drafts with invalid template JSON.
+		if policy, err := readNginxBlacklistPolicy(cfg); err == nil {
+			manual := newBlacklistPrefixIndex(policy.deny)
+			cfg.AutoBlacklist.Entries = slices.DeleteFunc(cfg.AutoBlacklist.Entries, func(entry domain.NginxBlacklistEntry) bool {
+				_, prefix := blacklistAddress(entry.Address)
+				return prefix.IsValid() && manual.covering(prefix, "") != ""
+			})
+		}
 	}
 	autoRaw, err := json.Marshal(cfg.AutoBlacklist)
 	if err != nil {

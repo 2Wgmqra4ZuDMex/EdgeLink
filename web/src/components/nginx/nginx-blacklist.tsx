@@ -345,7 +345,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
             </TableRow></TableHeader>
             <TableBody>
               {view.entries.map((entry) => (
-                <TableRow key={entry.address}>
+                <TableRow key={`${entry.source}:${entry.address}`}>
                   <TableCell className="font-mono">{entry.address}</TableCell>
                   <TableCell>{entry.source === "automatic" ? "自动" : entry.source === "historical" ? "历史配置" : "手动"}{entry.actor && <div className="text-muted-foreground">{entry.actor}</div>}</TableCell>
                   <TableCell>{entry.added_at ? formatDateTime(entry.added_at) : "—"}</TableCell>

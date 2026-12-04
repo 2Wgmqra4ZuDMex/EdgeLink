@@ -11,6 +11,7 @@ import (
 
 func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, siteID, actor string) {
 	ctx := r.Context()
+	dispatched := false
 	switch r.Method {
 	case http.MethodGet:
 	case http.MethodPost, http.MethodDelete:
@@ -48,23 +49,28 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 			writeDomainError(w, err)
 			return
 		}
-		if machineID != "" {
-			s.notifyMachines(ctx, machineID)
+		if machineID != "" && s.hub != nil {
+			dispatched = s.hub.NotifyMachineStrict(ctx, machineID) == nil
 		}
 	default:
 		w.Header().Set("Allow", "GET, POST, DELETE")
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	view, err := s.store.ListNginxBlacklist(ctx, siteID, func(machineID string) domain.NginxBlacklistRuntime {
-		if s.hub == nil {
-			return domain.NginxBlacklistRuntime{}
-		}
-		return s.hub.NginxBlacklistRuntime(machineID)
-	})
+	view, err := s.store.ListNginxBlacklist(ctx, siteID)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	machine, err := s.store.GetMachine(ctx, view.MachineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	view.Sync = domain.MachineSyncStatus{State: "offline"}
+	if s.hub != nil {
+		view.Sync = s.hub.MachineSyncStatus(machine.ID, machine.DesiredVersion, machine.LastError)
+	}
+	view.Dispatched = dispatched
 	writeJSON(w, http.StatusOK, view)
 }

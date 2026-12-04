@@ -9,8 +9,6 @@ type NginxBlacklistEntry struct {
 	Note             string     `json:"note,omitempty"`
 	AddedAt          *time.Time `json:"added_at,omitempty"`
 	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
-	RemovedAt        *time.Time `json:"removed_at,omitempty"`
-	State            string     `json:"state"`
 	OtherDenies      []string   `json:"other_denies,omitempty"`
 	OutsideAllowlist bool       `json:"outside_allowlist,omitempty"`
 }
@@ -21,9 +19,17 @@ type NginxBlacklistView struct {
 	ExpirationPending int                   `json:"expiration_pending"`
 	Entries           []NginxBlacklistEntry `json:"entries"`
 	AllowOnly         bool                  `json:"allow_only"`
-	MachineUp         bool                  `json:"machine_online"`
-	SyncFailure       *NginxSyncFailure     `json:"sync_failure,omitempty"`
-	PartialApply      bool                  `json:"partial_apply,omitempty"`
+	Sync              MachineSyncStatus     `json:"machine_sync"`
+	Dispatched        bool                  `json:"dispatched,omitempty"`
+}
+
+// MachineSyncStatus describes the sync exchange for a machine. An edge report
+// of an applied version makes no assertion about individual Nginx rules.
+type MachineSyncStatus struct {
+	State           string `json:"state"`
+	ReportedVersion int64  `json:"reported_version,omitempty"`
+	Message         string `json:"message,omitempty"`
+	ConfigID        string `json:"config_id,omitempty"`
 }
 
 type NginxBlacklistChange struct {

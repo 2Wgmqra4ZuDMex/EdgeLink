@@ -1,7 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -45,7 +44,7 @@ export function NginxOptionField({ id, label, value, options, onChange, placehol
 
 function siteOptions(sites: NginxConfig[]): Option[] {
   return sites.map((site) => ({
-    label: `${site.name}${site.domains[0] ? `（${site.domains[0]}）` : ""}${site.enabled ? "" : " · 已停用"}`,
+    label: `${site.name}${site.domains[0] ? `（${site.domains[0]}）` : ""}${site.enabled ? "" : " · 配置为停用"}`,
     value: site.id,
   }));
 }
@@ -92,21 +91,19 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
     setSaving(true);
     setError("");
     try {
-      if (target.remove) {
-        await api.nginxConfigs.removeBlacklistEntry(site.id, {
+      const saved = target.remove
+        ? await api.nginxConfigs.removeBlacklistEntry(site.id, {
           address: target.remove.entry.address,
           machine_id: confirmedMachineId,
           site_version: target.remove.siteVersion,
-        });
-      } else {
-        await api.nginxConfigs.addBlacklistEntry(site.id, {
+        })
+        : await api.nginxConfigs.addBlacklistEntry(site.id, {
           address: address.trim(),
           machine_id: confirmedMachineId,
           note,
           expires_at: expiresAt?.toISOString(),
         });
-      }
-      toast.success("已保存，应用结果可在黑名单中查看。");
+      toast.success(saved.dispatched ? "已保存并下发，状态见上方" : "已保存，整机同步状态见上方");
       onSaved(site.id);
       onClose();
     } catch (err) {
@@ -174,16 +171,15 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
   );
 }
 
-function entryState(entry: NginxBlacklistEntry): string {
-  switch (entry.state) {
-    case "applied": return entry.removed_at ? "解除已应用" : "已应用";
-    case "pending": return "等待边缘确认";
-    case "failed": return "应用失败";
-    case "rolled_back": return "应用失败，Nginx 已回滚";
+function machineSyncLabel(sync: NginxBlacklistView["machine_sync"]): string {
+  switch (sync.state) {
+    case "reported": return `边缘服务器报告已应用第 ${sync.reported_version} 版配置`;
+    case "pending": return "等待边缘服务器";
+    case "offline": return "边缘服务器离线";
+    case "failed": return "边缘服务器报告应用失败";
+    case "rolled_back": return "边缘服务器报告应用失败，已回滚";
     case "compile_failed": return "中心编译失败";
     case "delivery_failed": return "中心下发失败";
-    case "site_disabled": return "站点已停用";
-    case "unknown": return "等待边缘确认";
   }
 }
 
@@ -205,7 +201,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
   const error = result?.id === selected
     ? result.error ?? (result.view && result.view.machine_id !== machineId ? "站点已迁移，请刷新配置并重新选择服务器。" : undefined)
     : undefined;
-  const failure = view?.sync_failure;
+  const sync = view?.machine_sync;
 
   useEffect(() => {
     if (!selected) return;
@@ -232,7 +228,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
     <Card>
       <CardHeader>
         <CardTitle>站点黑名单</CardTitle>
-        <CardDescription>到期由中心服务器处理。边缘服务器离线时，解除会延迟到重新连接并应用配置后。</CardDescription>
+        <CardDescription>列表显示中心服务器保存的规则。到期由中心服务器处理，离线时等待边缘服务器重新连接后下发。</CardDescription>
       </CardHeader>
       <CardContent className="flex min-w-0 flex-col gap-4">
         <div className="grid min-w-0 items-end gap-3 sm:grid-cols-[minmax(0,14rem)_minmax(0,17rem)_auto] sm:justify-start">
@@ -241,16 +237,15 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
           <Button size="sm" disabled={!selected} onClick={() => onAction({ address: "", siteId: selected })}>加入黑名单…</Button>
         </div>
         {error && <Alert variant="destructive"><AlertDescription>{error} <Button variant="link" onClick={() => setRefresh((value) => value + 1)}>重试</Button></AlertDescription></Alert>}
-        {view && !view.machine_online && <Alert><AlertDescription>边缘服务器离线，等待边缘确认。</AlertDescription></Alert>}
-        {view?.partial_apply && <Alert><AlertDescription>代理程序更新失败，Nginx 部分可能已生效。</AlertDescription></Alert>}
-        {failure && (
-          <Alert variant="destructive">
+        {sync && (
+          <Alert variant={sync.state.endsWith("failed") || sync.state === "rolled_back" ? "destructive" : "default"}>
             <AlertDescription>
-              {failure.state === "compile_failed" ? "中心编译失败。" : "中心下发失败。"}
-              {failure.message}
-              {failure.config_id && (
-                <Button type="button" size="sm" variant="link" onClick={() => onInspectConfig(failure.config_id ?? "")}>检查出错的 Nginx 配置</Button>
+              <strong>整机同步状态 · {machineSyncLabel(sync)}</strong>
+              {sync.message && <p>{sync.message}</p>}
+              {sync.config_id && (
+                <Button type="button" size="sm" variant="link" onClick={() => onInspectConfig(sync.config_id ?? "")}>检查出错的 Nginx 配置</Button>
               )}
+              <p>单条规则是否已在 Nginx 生效，要等后续版本升级边缘服务器后才能逐条显示。</p>
             </AlertDescription>
           </Alert>
         )}
@@ -264,7 +259,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
           <Table>
             <TableHeader><TableRow>
               <TableHead>IP 或网段</TableHead><TableHead>来源／操作者</TableHead><TableHead>加入时间</TableHead>
-              <TableHead>依据</TableHead><TableHead>到期时间</TableHead><TableHead>应用状态</TableHead><TableHead>操作</TableHead>
+              <TableHead>依据</TableHead><TableHead>到期时间</TableHead><TableHead>操作</TableHead>
             </TableRow></TableHeader>
             <TableBody>
               {view.entries.map((entry) => (
@@ -274,13 +269,9 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
                   <TableCell>{entry.added_at ? formatDateTime(entry.added_at) : "—"}</TableCell>
                   <TableCell className="min-w-24 max-w-56 whitespace-normal break-words">{entry.note || "—"}</TableCell>
                   <TableCell>{entry.expires_at ? formatDateTime(entry.expires_at) : entry.source === "manual" ? "长期保留" : "—"}</TableCell>
-                  <TableCell><Badge variant={entry.state.endsWith("failed") || entry.state === "rolled_back" ? "destructive" : "secondary"}>{entryState(entry)}</Badge>
-                    {(entry.state === "pending" || entry.state === "unknown") && <div className="text-xs text-muted-foreground">规则可能已经生效，中心暂时无法确认。</div>}
-                    {entry.removed_at && entry.state !== "applied" && <div className="text-xs text-muted-foreground">解除申请</div>}
-                  </TableCell>
-                  <TableCell>{!entry.removed_at && <Button variant="outline" size="xs" onClick={() => onAction({
+                  <TableCell><Button variant="outline" size="xs" onClick={() => onAction({
                     address: entry.address, siteId: selected, remove: { entry, siteVersion: view.site_version },
-                  })}>解除拉黑</Button>}</TableCell>
+                  })}>解除拉黑</Button></TableCell>
                 </TableRow>
               ))}
             </TableBody>

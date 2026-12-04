@@ -13,7 +13,7 @@ import (
 )
 
 func TestAPI_NginxBlacklistEditorRemovalAndRequiredConfirmation(t *testing.T) {
-	for _, scenario := range []string{"editor_removal_waits_for_edge", "http_requires_confirmation"} {
+	for _, scenario := range []string{"editor_removal_updates_saved_list", "http_requires_confirmation"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			srv, st, _, _ := newTestAPIServer(t, "/ops")
@@ -63,28 +63,10 @@ func TestAPI_NginxBlacklistEditorRemovalAndRequiredConfirmation(t *testing.T) {
 			if r.Code != http.StatusOK {
 				t.Fatalf("save site edit = %d, want 200", r.Code)
 			}
-			assertRemoval := func(want string, running int64) {
-				t.Helper()
-				view, err := st.ListNginxBlacklist(ctx, site.ID, func(string) domain.NginxBlacklistRuntime {
-					return domain.NginxBlacklistRuntime{Online: running > 0, RunningVersion: running}
-				})
-				if err != nil || len(view.Entries) != 1 {
-					t.Fatalf("expected removal receipt, got %+v, %v", view, err)
-				}
-				entry := view.Entries[0]
-				if entry.State != want || entry.RemovedAt == nil || entry.Actor != "operator" || entry.ExpiresAt == nil || entry.Note != "retained note" {
-					t.Fatalf("unexpected removal receipt: %+v", entry)
-				}
+			view, err := st.ListNginxBlacklist(ctx, site.ID)
+			if err != nil || len(view.Entries) != 0 {
+				t.Fatalf("removed rule still appears in saved list: %+v, %v", view, err)
 			}
-			assertRemoval("pending", 0)
-			updated, err := st.GetMachine(ctx, machine.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := st.MarkMachineAppliedVersion(ctx, machine.ID, updated.DesiredVersion, ""); err != nil {
-				t.Fatal(err)
-			}
-			assertRemoval("applied", updated.DesiredVersion)
 		})
 	}
 }
@@ -123,7 +105,7 @@ func TestAPI_NginxBlacklistAddAndRemove(t *testing.T) {
 		t.Fatalf("invalid response: %+v %v", view, err)
 	}
 	entry := view.Entries[1]
-	if entry.Address != "198.51.100.4" || entry.Source != "manual" || entry.Actor == "" || entry.Note != "reviewed request" || entry.ExpiresAt == nil || !entry.OutsideAllowlist || len(entry.OtherDenies) != 1 || entry.State != "pending" {
+	if entry.Address != "198.51.100.4" || entry.Source != "manual" || entry.Actor == "" || entry.Note != "reviewed request" || entry.ExpiresAt == nil || !entry.OutsideAllowlist || len(entry.OtherDenies) != 1 {
 		t.Fatalf("unexpected entry: %+v", entry)
 	}
 	if r := doReq(t, srv, http.MethodPost, path, addr, auth); r.Code != http.StatusConflict {
@@ -140,7 +122,7 @@ func TestAPI_NginxBlacklistAddAndRemove(t *testing.T) {
 	}
 	r = doReq(t, srv, http.MethodGet, path, nil, auth)
 	view = domain.NginxBlacklistView{}
-	if err := json.Unmarshal(r.Body.Bytes(), &view); err != nil || len(view.Entries) != 3 || view.Entries[0].RemovedAt == nil || view.Entries[1].RemovedAt == nil || view.Entries[2].Address != "203.0.113.8" || view.Entries[2].Source != "historical" {
+	if err := json.Unmarshal(r.Body.Bytes(), &view); err != nil || len(view.Entries) != 1 || view.Entries[0].Address != "203.0.113.8" || view.Entries[0].Source != "historical" {
 		t.Fatalf("unexpected legacy update response: %+v %v", view, err)
 	}
 }
@@ -227,7 +209,7 @@ func TestAPI_NginxBlacklistReviewRegressions(t *testing.T) {
 					t.Fatal(err)
 				}
 				got := request(http.MethodGet, blacklist, nil, 200)
-				if !strings.Contains(string(got), `"machine_online":false`) {
+				if !strings.Contains(string(got), `"machine_sync":{"state":"offline"}`) {
 					t.Fatal("persisted online state shown without a connection")
 				}
 				got = request(http.MethodGet, "/ops/api/machines/"+machine.ID, nil, 200)

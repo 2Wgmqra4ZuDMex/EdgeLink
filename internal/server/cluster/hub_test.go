@@ -681,68 +681,6 @@ func TestHub_StaleApplyResultAndOutOfOrderGuard(t *testing.T) {
 	}
 }
 
-func TestHub_RecoversLostBlacklistApplyResult(t *testing.T) {
-	for _, reconnect := range []bool{false, true} {
-		name := "heartbeat"
-		if reconnect {
-			name = "reconnect"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			st := openTestStore(t)
-			const token = "lost-apply-test-token"
-			machine := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token), DesiredVersion: 7, AppliedVersion: 6}
-			if err := st.CreateMachine(ctx, machine); err != nil {
-				t.Fatal(err)
-			}
-			if !reconnect {
-				if err := st.RecordMachineApplyFailure(ctx, machine.ID, 7, "old configuration failed", false); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := st.BumpMachineDesiredVersion(ctx, machine.ID); err != nil {
-					t.Fatal(err)
-				}
-			}
-			expected := int64(7)
-			if !reconnect {
-				expected = 8
-			}
-			hub := NewHub(st, compiler.NewCompiler())
-			defer hub.Close()
-			ws := startInMemoryHubServer(t, hub).dial(t, nil)
-			defer ws.Close()
-			version := int64(6)
-			if reconnect {
-				version = 7
-			}
-			sendEnvelope(t, ws, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: version})
-			if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
-				t.Fatalf("welcome: %v, %v", env, err)
-			}
-			if !reconnect {
-				if _, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil {
-					t.Fatal(err)
-				}
-				sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: expected + 1, UptimeSec: 8})
-				sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: expected, UptimeSec: 7})
-			}
-			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-				got, err := st.GetMachine(ctx, machine.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got.AppliedVersion > expected {
-					t.Fatalf("accepted unmatched version %d", got.AppliedVersion)
-				}
-				if got.AppliedVersion == expected {
-					return
-				}
-			}
-			t.Fatal("exact applied version was not recovered")
-		})
-	}
-}
-
 func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

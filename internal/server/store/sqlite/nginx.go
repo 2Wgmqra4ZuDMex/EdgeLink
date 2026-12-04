@@ -134,14 +134,8 @@ func (s *Store) CreateNginxConfigAndBump(ctx context.Context, cfg *domain.NginxC
 	if err := s.createNginxConfig(ctx, cfg, tx); err != nil {
 		return err
 	}
-	version, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID)
-	if err != nil {
+	if _, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
 		return err
-	}
-	if cfg.SupportsNginxBlacklist() && !cfg.Enabled {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO nginx_site_activation_versions (site_id, version, enabled) VALUES (?, ?, 0)`, cfg.ID, version); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }
@@ -357,10 +351,8 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 	if err != nil {
 		return translateErr(err, false)
 	}
-	var desiredVersion int64
 	if checkVersion {
-		desiredVersion, err = bumpMachineDesiredVersion(ctx, tx, cfg.MachineID)
-		if err != nil {
+		if _, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
 			return err
 		}
 		if old.MachineID != cfg.MachineID {
@@ -369,7 +361,7 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 			}
 		}
 	}
-	if err := reconcileBlacklistMetadata(ctx, tx, old, cfg, desiredVersion); err != nil {
+	if err := reconcileBlacklistMetadata(ctx, tx, cfg); err != nil {
 		return err
 	}
 	return tx.Commit()

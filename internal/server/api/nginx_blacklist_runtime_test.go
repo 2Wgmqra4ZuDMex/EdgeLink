@@ -18,7 +18,7 @@ import (
 )
 
 func TestAPI_NginxBlacklistRuntimeRegressions(t *testing.T) {
-	for _, scenario := range []string{"cold_start_rollback", "compile_failure_and_inbound_guard", "historical_remove_and_readd"} {
+	for _, scenario := range []string{"cold_start_rollback", "compile_failure_and_inbound_guard", "historical_remove_and_readd", "skipped_nginx_only_reports_whole_machine"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			srv, st, _, _ := newTestAPIServer(t, "/ops")
@@ -97,6 +97,50 @@ func TestAPI_NginxBlacklistRuntimeRegressions(t *testing.T) {
 				}
 			}
 			entry := map[string]string{"address": "198.51.100.9", "machine_id": machine.ID}
+			if scenario == "skipped_nginx_only_reports_whole_machine" {
+				send(protocol.TypeAuthHello, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: machine.DesiredVersion})
+				receive(protocol.TypeAuthWelcome)
+				added := request(http.MethodPost, base+"/blacklist", entry, 200)
+				receive(protocol.TypeSyncDesiredState)
+				var view domain.NginxBlacklistView
+				if err := json.Unmarshal(added, &view); err != nil || !view.Dispatched {
+					t.Fatalf("add was not dispatched: %s", added)
+				}
+				version, err := st.GetMachine(ctx, machine.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				send(protocol.TypeApplyResult, protocol.ApplyResultPayload{DesiredVersion: version.DesiredVersion, AppliedVersion: machine.DesiredVersion, Status: "rolled_back",
+					ErrorMessage: "fixture sing-box failure", Steps: map[string]protocol.ApplyStepResult{"nginx": {Status: "ok"}, "singbox": {Status: "failed"}}})
+				request(http.MethodDelete, base+"/blacklist", map[string]any{"address": entry["address"], "machine_id": machine.ID, "site_version": view.SiteVersion}, 200)
+				receive(protocol.TypeSyncDesiredState)
+				version, err = st.GetMachine(ctx, machine.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				send(protocol.TypeApplyResult, protocol.ApplyResultPayload{DesiredVersion: version.DesiredVersion, AppliedVersion: version.DesiredVersion, Status: "applied", Steps: map[string]protocol.ApplyStepResult{"nginx": {Status: "skipped"}}})
+				for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					body := request(http.MethodGet, base+"/blacklist", nil, 200)
+					var response struct {
+						Entries []map[string]any
+						Sync    domain.MachineSyncStatus `json:"machine_sync"`
+					}
+					if err := json.Unmarshal(body, &response); err != nil {
+						t.Fatal(err)
+					}
+					if response.Sync.State != "reported" {
+						continue
+					}
+					if response.Sync.ReportedVersion != version.DesiredVersion || len(response.Entries) != 1 || response.Entries[0]["address"] != "192.0.2.8" {
+						t.Fatalf("unexpected saved rules or machine report: %s", body)
+					}
+					if _, exists := response.Entries[0]["state"]; exists {
+						t.Fatalf("row still claims application state: %s", body)
+					}
+					return
+				}
+				t.Fatal("whole-machine report was not displayed")
+			}
 			if scenario == "compile_failure_and_inbound_guard" {
 				send(protocol.TypeAuthHello, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: machine.DesiredVersion})
 				receive(protocol.TypeAuthWelcome)

@@ -322,14 +322,10 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 }
 
 func (s *Store) GetMachine(ctx context.Context, id string) (*domain.Machine, error) {
-	return getMachine(ctx, s.readDB, id)
-}
-
-func getMachine(ctx context.Context, db dbRunner, id string) (*domain.Machine, error) {
 	if id == "" {
 		return nil, fmt.Errorf("%w: machine id is required", domain.ErrInvalidInput)
 	}
-	m, err := scanMachine(db.QueryRowContext(
+	m, err := scanMachine(s.readDB.QueryRowContext(
 		ctx,
 		`SELECT `+machineSelectCols+` FROM machines WHERE id = ?`,
 		id,
@@ -757,11 +753,7 @@ func (s *Store) GetInbound(ctx context.Context, id string) (*domain.Inbound, err
 }
 
 func (s *Store) ListInboundsByMachine(ctx context.Context, machineID string) ([]domain.Inbound, error) {
-	return listInboundsByMachine(ctx, s.readDB, machineID)
-}
-
-func listInboundsByMachine(ctx context.Context, db dbRunner, machineID string) ([]domain.Inbound, error) {
-	rows, err := db.QueryContext(
+	rows, err := s.readDB.QueryContext(
 		ctx,
 		`SELECT `+inboundSelectCols+` FROM inbounds WHERE machine_id = ? ORDER BY created_at ASC, id ASC`,
 		machineID,

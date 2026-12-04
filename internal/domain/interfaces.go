@@ -149,7 +149,6 @@ type Store interface {
 	GetNginxConfig(ctx context.Context, id string) (*NginxConfig, error)
 	ListNginxConfigs(ctx context.Context) ([]NginxConfig, error)
 	ListNginxConfigsByMachine(ctx context.Context, machineID string) ([]NginxConfig, error)
-	GetNginxCompileInputs(ctx context.Context, machineID string) (*Machine, []Inbound, []NginxConfig, error)
 	ListNginxConfigsByCertificate(ctx context.Context, certID string) ([]NginxConfig, error)
 	UpdateNginxConfig(ctx context.Context, cfg *NginxConfig) error
 	UpdateNginxConfigIfVersion(ctx context.Context, cfg *NginxConfig, protectBlacklist bool) error

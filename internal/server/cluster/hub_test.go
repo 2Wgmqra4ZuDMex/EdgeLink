@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -789,7 +788,7 @@ func TestHub_ConcurrentOrdinarySyncSendsVersionsInOrder(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce, compileOnce sync.Once
 	resume := func() { releaseOnce.Do(func() { close(release) }) }
-	hub := NewHub(st, compiler.NewCompiler(), WithCertBundleProvider(func(context.Context, string, []domain.Inbound, []domain.NginxConfig) (map[string]compiler.CertPaths, []protocol.DesiredCert, error) {
+	hub := NewHub(st, compiler.NewCompiler(), WithCertBundleProvider(func(context.Context, string) (map[string]compiler.CertPaths, []protocol.DesiredCert, error) {
 		compileOnce.Do(func() {
 			close(entered)
 			<-release
@@ -831,186 +830,6 @@ func TestHub_ConcurrentOrdinarySyncSendsVersionsInOrder(t *testing.T) {
 		if err := <-result; err != nil {
 			t.Fatal(err)
 		}
-	}
-}
-
-type outboundsPauseStore struct {
-	*sqlite.Store
-	pause   chan struct{}
-	entered chan struct{}
-	resume  chan struct{}
-}
-
-func (s *outboundsPauseStore) ListOutboundsByMachine(ctx context.Context, id string) ([]domain.Outbound, error) {
-	select {
-	case <-s.pause:
-		close(s.entered)
-		select {
-		case <-s.resume:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	default:
-	}
-	return s.Store.ListOutboundsByMachine(ctx, id)
-}
-
-func TestHub_ConcurrentNginxSaveKeepsConfigsWithTheirVersion(t *testing.T) {
-	ctx := context.Background()
-	for _, change := range []string{"blacklist", "site_edit"} {
-		t.Run(change, func(t *testing.T) {
-			store := &outboundsPauseStore{Store: openTestStore(t), pause: make(chan struct{}, 1), entered: make(chan struct{}), resume: make(chan struct{})}
-			const token = "nginx-snapshot-test"
-			m := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token)}
-			if err := store.CreateMachine(ctx, m); err != nil {
-				t.Fatal(err)
-			}
-			site := &domain.NginxConfig{MachineID: m.ID, Kind: domain.NginxKindHTTPSite, TemplateID: "http_decoy", Name: "site",
-				Domains: []string{"site.invalid"}, ListenPorts: []int{80}, Enabled: true, TemplateVarsJSON: `{"root_dir":"/srv/decoy"}`}
-			if err := store.CreateNginxConfig(ctx, site); err != nil {
-				t.Fatal(err)
-			}
-			hub := NewHub(store, compiler.NewCompiler())
-			defer hub.Close()
-			ws := startInMemoryHubServer(t, hub).dial(t, nil)
-			defer ws.Close()
-			var resumeOnce sync.Once
-			resume := func() { resumeOnce.Do(func() { close(store.resume) }) }
-			defer resume()
-			sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{MachineToken: token})
-			if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
-				t.Fatalf("auth.welcome: %v, %v", env, err)
-			}
-			readSync := func(want int64) protocol.SyncDesiredStatePayload {
-				t.Helper()
-				env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
-				if err != nil || env.Type != protocol.TypeSyncDesiredState {
-					t.Fatalf("expected sync.desired_state: %v, %v", env, err)
-				}
-				payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
-				if err != nil || payload.DesiredVersion != want || payload.Nginx == nil || len(payload.Nginx.Sites) != 1 {
-					t.Fatalf("expected version %d with one site, got version %d (%v)", want, payload.DesiredVersion, err)
-				}
-				return payload
-			}
-			original := readSync(m.DesiredVersion)
-			store.pause <- struct{}{}
-			first, second := make(chan error, 1), make(chan error, 1)
-			go func() { first <- hub.NotifyMachine(ctx, m.ID) }()
-			select {
-			case <-store.entered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("ordinary sync did not begin")
-			}
-			const deny = "192.0.2.44"
-			if change == "blacklist" {
-				if _, err := store.ChangeNginxBlacklist(ctx, site.ID, domain.NginxBlacklistChange{Address: deny}); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				site.TemplateVarsJSON = `{"root_dir":"/srv/decoy","security":{"ip_blacklist":["192.0.2.44"]}}`
-				if err := store.UpdateNginxConfigIfVersion(ctx, site, false); err != nil {
-					t.Fatal(err)
-				}
-			}
-			go func() { second <- hub.NotifyMachine(ctx, m.ID) }()
-			resume()
-			old := readSync(m.DesiredVersion)
-			if old.Nginx.Sites[0].Content != original.Nginx.Sites[0].Content {
-				t.Error("the old version contains different site rules after a concurrent write")
-			}
-			updated := readSync(m.DesiredVersion + 1)
-			if !strings.Contains(updated.Nginx.Sites[0].Content, "deny "+deny+";") {
-				t.Error("the new version is missing the deny rule")
-			}
-			for _, result := range []<-chan error{first, second} {
-				if err := <-result; err != nil {
-					t.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-type failingNginxSnapshotStore struct {
-	*sqlite.Store
-	fail        atomic.Bool
-	failVersion atomic.Bool
-}
-
-var errTestNginxSnapshot = errors.New("fixture snapshot read failed")
-
-func (s *failingNginxSnapshotStore) GetMachine(ctx context.Context, id string) (*domain.Machine, error) {
-	if s.failVersion.Load() {
-		return nil, errors.New("fixture version lookup failed")
-	}
-	return s.Store.GetMachine(ctx, id)
-}
-
-func (s *failingNginxSnapshotStore) GetNginxCompileInputs(ctx context.Context, id string) (*domain.Machine, []domain.Inbound, []domain.NginxConfig, error) {
-	if s.fail.Load() {
-		return nil, nil, nil, errTestNginxSnapshot
-	}
-	return s.Store.GetNginxCompileInputs(ctx, id)
-}
-
-func TestHub_SnapshotReadFailureShowsCompileErrorAndRecoversOnHeartbeat(t *testing.T) {
-	ctx := context.Background()
-	store := &failingNginxSnapshotStore{Store: openTestStore(t)}
-	const token = "snapshot-failure-test"
-	machine := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token), DesiredVersion: 5}
-	if err := store.CreateMachine(ctx, machine); err != nil {
-		t.Fatal(err)
-	}
-	hub := NewHub(store, compiler.NewCompiler())
-	defer hub.Close()
-	ws := startInMemoryHubServer(t, hub).dial(t, nil)
-	defer ws.Close()
-	sendEnvelope(t, ws, protocol.TypeAuthHello, machine.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: machine.DesiredVersion})
-	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
-		t.Fatalf("auth.welcome: %v, %v", env, err)
-	}
-	store.fail.Store(true)
-	if err := hub.NotifyMachine(ctx, machine.ID); !errors.Is(err, errTestNginxSnapshot) {
-		t.Fatalf("notify returned %v, want snapshot error", err)
-	}
-	if got := hub.MachineSyncStatus(machine.ID, machine.DesiredVersion); got.State != "compile_failed" {
-		t.Errorf("snapshot error on version %d displayed as %s", machine.DesiredVersion, got.State)
-	}
-	store.failVersion.Store(true)
-	if err := hub.NotifyMachine(ctx, machine.ID); !errors.Is(err, errTestNginxSnapshot) {
-		t.Fatalf("notify returned %v, want snapshot error", err)
-	}
-	store.failVersion.Store(false)
-	for _, desired := range []int64{machine.DesiredVersion, machine.DesiredVersion + 1} {
-		if got := hub.MachineSyncStatus(machine.ID, desired); got.State != "status_unavailable" || got.ReportedVersion != 0 {
-			t.Errorf("double read failure guessed a version or state: %+v", got)
-		}
-	}
-	hub.mu.RLock()
-	conn := hub.conns[machine.ID]
-	hub.mu.RUnlock()
-	conn.pushMu.Lock()
-	pushed := conn.lastPushedVersion
-	conn.pushMu.Unlock()
-	if pushed != 0 {
-		t.Fatalf("snapshot error sent version %d", pushed)
-	}
-	store.fail.Store(false)
-	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: machine.DesiredVersion - 1})
-	env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
-	if err != nil || env.Type != protocol.TypeSyncDesiredState {
-		t.Fatalf("lagging heartbeat did not send configuration: %v, %v", env, err)
-	}
-	payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
-	if err != nil || payload.DesiredVersion != machine.DesiredVersion {
-		t.Fatalf("heartbeat retry version = %d, want %d (%v)", payload.DesiredVersion, machine.DesiredVersion, err)
-	}
-	// Wait for the send path to clear the failure after queueing the frame.
-	conn.pushMu.Lock()
-	conn.pushMu.Unlock()
-	if got := hub.MachineSyncStatus(machine.ID, machine.DesiredVersion); got.State != "pending" {
-		t.Errorf("successful resend left status %s", got.State)
 	}
 }
 
@@ -1454,7 +1273,7 @@ func TestHub_CompileDesiredStateIncludesNginxAndCerts(t *testing.T) {
 	}
 	certSvc := cert.NewService(st, masterKey)
 	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
-	hub := NewHub(st, comp, WithCertBundleProvider(certSvc.BuildMachineCertsForInputs))
+	hub := NewHub(st, comp, WithCertBundleProvider(certSvc.BuildMachineCerts))
 	defer func() { _ = hub.Close() }()
 
 	m1 := &domain.Machine{
@@ -2337,7 +2156,7 @@ func TestHub_QUICMuxReconnectCertBundleAndNetTune(t *testing.T) {
 	}
 
 	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
-	hub := NewHub(st, comp, WithMasterKey(masterKey), WithCertBundleProvider(certSvc.BuildMachineCertsForInputs))
+	hub := NewHub(st, comp, WithMasterKey(masterKey), WithCertBundleProvider(certSvc.BuildMachineCerts))
 	defer func() { _ = hub.Close() }()
 
 	srv := startInMemoryHubServer(t, hub)

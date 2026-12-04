@@ -23,10 +23,6 @@ test("blacklist mutation toast describes queue submission", () => {
   assert.doesNotMatch(blacklist, /已保存并下发/);
 });
 
-test("blacklist reports when configuration status cannot be read", () => {
-  assert.match(blacklist, /case "status_unavailable": return "暂时无法读取配置状态"/);
-});
-
 test("Nginx site toggle toast confirms the configuration save", () => {
   assert.match(configurations, /已启用 \$\{cfg\.name\}，配置已保存/);
   assert.match(configurations, /已停用 \$\{cfg\.name\}，配置已保存/);

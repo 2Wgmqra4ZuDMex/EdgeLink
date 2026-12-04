@@ -42,8 +42,8 @@ var ErrMachineOffline = domain.ErrMachineOffline
 // CertPathsProvider resolves deployed certificate filesystem paths for a machine.
 type CertPathsProvider func(ctx context.Context, machineID string) (map[string]compiler.CertPaths, error)
 
-// CertBundleProvider resolves certificate paths and PEM bundles for the sites and inbounds in the frame.
-type CertBundleProvider func(ctx context.Context, machineID string, inbounds []domain.Inbound, sites []domain.NginxConfig) (map[string]compiler.CertPaths, []protocol.DesiredCert, error)
+// CertBundleProvider resolves least-privilege certificate paths and PEM bundles for a machine.
+type CertBundleProvider func(ctx context.Context, machineID string) (map[string]compiler.CertPaths, []protocol.DesiredCert, error)
 
 // HubOption configures a cluster Hub.
 type HubOption func(*Hub)
@@ -813,7 +813,7 @@ func (h *Hub) MachineSyncStatus(machineID string, desired int64) domain.MachineS
 	}
 	ac.runtimeMu.Lock()
 	defer ac.runtimeMu.Unlock()
-	if ac.centerFailure != nil && (ac.centerFailureVersion == desired || ac.centerFailure.State == "status_unavailable") {
+	if ac.centerFailure != nil && ac.centerFailureVersion == desired {
 		return *ac.centerFailure
 	}
 	if ac.edgeFailure != nil && ac.edgeFailureVersion == desired {
@@ -1234,12 +1234,16 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 	if strings.TrimSpace(machineID) == "" {
 		return nil, fmt.Errorf("%w: machineID must not be empty", domain.ErrInvalidInput)
 	}
-	machine, inbounds, nginxCfgs, err := h.store.GetNginxCompileInputs(ctx, machineID)
+	machine, err := h.store.GetMachine(ctx, machineID)
 	if err != nil {
 		return nil, err
 	}
 	if version != nil {
 		*version = machine.DesiredVersion
+	}
+	inbounds, err := h.store.ListInboundsByMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
 	}
 	outbounds, err := h.store.ListOutboundsByMachine(ctx, machineID)
 	if err != nil {
@@ -1249,12 +1253,17 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 	if err != nil {
 		return nil, err
 	}
+	nginxCfgs, err := h.store.ListNginxConfigsByMachine(ctx, machineID)
+	if err != nil {
+		return nil, err
+	}
+
 	var (
 		certPaths    map[string]compiler.CertPaths
 		desiredCerts []protocol.DesiredCert
 	)
 	if h.certBundleProvider != nil {
-		certPaths, desiredCerts, err = h.certBundleProvider(ctx, machineID, inbounds, nginxCfgs)
+		certPaths, desiredCerts, err = h.certBundleProvider(ctx, machineID)
 		if err != nil {
 			return nil, err
 		}
@@ -1299,8 +1308,7 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 		inboundsByID[in.ID] = in
 	}
 	for _, tun := range tunnels {
-		// This machine's inbounds are already covered by the snapshot.
-		if !tun.Enabled || tun.TargetMachineID == machineID || strings.TrimSpace(tun.TargetInboundID) == "" {
+		if !tun.Enabled || strings.TrimSpace(tun.TargetInboundID) == "" {
 			continue
 		}
 		if _, exists := inboundsByID[tun.TargetInboundID]; exists {
@@ -1504,16 +1512,6 @@ func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64,
 	var version int64
 	desired, err := h.compileDesiredState(ctx, ac.machineID, &version)
 	if err != nil {
-		if version == 0 {
-			// Snapshot failure can leave the version unknown. Read it only to
-			// attribute the error shown in the UI.
-			machine, lookupErr := h.store.GetMachine(ctx, ac.machineID)
-			if lookupErr != nil {
-				ac.setCenterFailure(&domain.MachineSyncStatus{State: "status_unavailable"}, 0)
-				return 0, err
-			}
-			version = machine.DesiredVersion
-		}
 		failure := domain.MachineSyncStatus{State: "compile_failed", Message: "整机配置编译失败，请检查该边缘服务器的配置。"}
 		var configErr *compiler.NginxConfigCompileError
 		if errors.As(err, &configErr) {
@@ -1551,7 +1549,7 @@ func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64,
 func (ac *agentConn) setCenterFailure(failure *domain.MachineSyncStatus, version int64) {
 	ac.runtimeMu.Lock()
 	defer ac.runtimeMu.Unlock()
-	if ac.centerFailureVersion <= version || (failure != nil && failure.State == "status_unavailable") {
+	if ac.centerFailureVersion <= version {
 		ac.centerFailure = failure
 		ac.centerFailureVersion = version
 	}

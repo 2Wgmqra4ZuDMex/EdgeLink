@@ -514,7 +514,7 @@ func newE2EEnvWithConfig(t *testing.T, cfg e2eEnvConfig) *e2eEnv {
 	}
 
 	certSvc := cert.NewService(st, masterKey, certOpts...)
-	hubOpts = append(hubOpts, cluster.WithCertBundleProvider(certSvc.BuildMachineCertsForInputs))
+	hubOpts = append(hubOpts, cluster.WithCertBundleProvider(certSvc.BuildMachineCerts))
 	comp := compiler.NewCompiler(compiler.WithDecryptKey(masterKey))
 	hub := cluster.NewHub(st, comp, hubOpts...)
 	certSvc.SetNotifier(hub.NotifyMachineStrict)

@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"edgelink/internal/domain"
+	"edgelink/internal/server/compiler"
 )
 
 func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, siteID, actor string) {
@@ -34,6 +35,15 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 			}
 			if !site.SupportsNginxAutoBlacklist() {
 				writeJSONError(w, http.StatusBadRequest, "此站点不支持自动拉黑")
+				return
+			}
+			rootProxy, err := compiler.NginxSiteHasRootProxy(ctx, *site, s.store.ListInboundsByMachine)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			if rootProxy {
+				writeJSONError(w, http.StatusBadRequest, "代理占用 /，此站点不支持自动拉黑")
 				return
 			}
 			if s.hub == nil || s.hub.NginxAutoBlacklistStatus(site.MachineID) != "ready" {
@@ -113,6 +123,21 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 	}
 	if !view.AutoSupported {
 		view.AutoStatus = "unsupported"
+	} else {
+		site, err := s.store.GetNginxConfig(ctx, siteID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		rootProxy, err := compiler.NginxSiteHasRootProxy(ctx, *site, s.store.ListInboundsByMachine)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if rootProxy {
+			view.AutoStatus = "unsupported"
+			view.AutoUnsupportedReason = "代理占用 /，没有可拦截的伪装网页"
+		}
 	}
 	view.Dispatched = dispatched
 	writeJSON(w, http.StatusOK, view)

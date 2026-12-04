@@ -72,31 +72,23 @@ func ReadAutoBlacklistLog(binding AutoBlacklistLogBinding, allowedDirs []string,
 	} else {
 		return nil, nil
 	}
-	return countAutoBlacklistLog(data, start > 0, binding.Since, now), nil
+	return countAutoBlacklistLog(data, binding.Since, now), nil
 }
 
-func countAutoBlacklistLog(data []byte, truncated bool, since, now time.Time) []protocol.NginxAutoBlacklistLogCount {
+func countAutoBlacklistLog(data []byte, since, now time.Time) []protocol.NginxAutoBlacklistLogCount {
 	cutoff := now.Add(-10 * time.Minute)
 	if since.After(cutoff) {
 		cutoff = since
 	}
-	lines := scanLinesReverse(data, MaxAccessLogLinesCap+1)
-	if len(lines) > MaxAccessLogLinesCap {
-		lines = lines[:MaxAccessLogLinesCap]
-		truncated = true
+	type tally struct {
+		requests int
+		classes  map[string]struct{}
 	}
-	counts := make(map[string]map[string]int)
-	beforeWindow := false
-	for _, line := range lines {
+	counts := make(map[string]tally)
+	// The bounded tail can undercount, but every complete match is still evidence.
+	for _, line := range scanLinesReverse(data, MaxAccessLogLinesCap) {
 		entry, ok := parseAccessLogLine(line)
-		if !ok || entry.ts.After(now) {
-			continue
-		}
-		if entry.ts.Before(cutoff) {
-			beforeWindow = true
-			continue
-		}
-		if entry.status != 444 {
+		if !ok || entry.status != 444 || entry.ts.After(now) || entry.ts.Before(cutoff) {
 			continue
 		}
 		class := autoBlacklistPathClass(entry.path)
@@ -105,17 +97,17 @@ func countAutoBlacklistLog(data []byte, truncated bool, since, now time.Time) []
 			continue
 		}
 		address := ip.Unmap().String()
-		if counts[address] == nil {
-			counts[address] = make(map[string]int)
+		count := counts[address]
+		if count.classes == nil {
+			count.classes = make(map[string]struct{})
 		}
-		counts[address][class]++
-	}
-	if truncated && !beforeWindow {
-		return nil
+		count.requests++
+		count.classes[class] = struct{}{}
+		counts[address] = count
 	}
 	result := make([]protocol.NginxAutoBlacklistLogCount, 0, len(counts))
-	for address, classes := range counts {
-		result = append(result, protocol.NginxAutoBlacklistLogCount{IP: address, Classes: classes})
+	for address, count := range counts {
+		result = append(result, protocol.NginxAutoBlacklistLogCount{IP: address, Requests: count.requests, PathClasses: len(count.classes)})
 	}
 	slices.SortFunc(result, func(a, b protocol.NginxAutoBlacklistLogCount) int { return strings.Compare(a.IP, b.IP) })
 	return result

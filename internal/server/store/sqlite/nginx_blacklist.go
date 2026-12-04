@@ -421,7 +421,7 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 			addr, err := netip.ParseAddr(entry.Address)
 			return err == nil && prefix.Contains(addr)
 		})
-		if len(blacklistAddresses(policy.deny))+len(cfg.AutoBlacklist.Entries) >= maxNginxBlacklistEntries {
+		if len(blacklistAddresses(policy.deny)) >= maxNginxBlacklistEntries {
 			return "", nginxBlacklistLimitError()
 		}
 		policy.deny = append(policy.deny, address)

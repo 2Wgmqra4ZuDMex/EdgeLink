@@ -292,6 +292,7 @@ func migrateThrough(ctx context.Context, db *sql.DB, lastVersion int) error {
 			version: 12,
 			name:    "nginx_auto_blacklist_v12",
 			apply: func(ctx context.Context, tx *sql.Tx) error {
+				// Some older schemas recorded the initial migration without the Nginx table.
 				if _, err := tx.ExecContext(ctx, nginxConfigSchemaSQL); err != nil {
 					return err
 				}

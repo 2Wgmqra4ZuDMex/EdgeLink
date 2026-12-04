@@ -10,6 +10,21 @@ import (
 	"edgelink/internal/pkg/protocol"
 )
 
+func TestAutoBlacklistLogKeepsMatchesOnBusySite(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 30, 0, 0, time.UTC)
+	stamp := now.Add(-time.Minute).Format("02/Jan/2006:15:04:05 -0700")
+	line := func(path string, status int) string {
+		return fmt.Sprintf("192.0.2.9 - - [%s] \"GET %s HTTP/1.1\" %d 0 \"-\" \"local-test\"\n", stamp, path, status)
+	}
+	data := []byte(strings.Repeat(line("/regular", 200), MaxAccessLogLinesCap) +
+		strings.Repeat(line("/.env", 444), 5) + strings.Repeat(line("/.git/config", 444), 5))
+	got := countAutoBlacklistLog(data, now.Add(-time.Hour), now)
+	want := []protocol.NginxAutoBlacklistLogCount{{IP: "192.0.2.9", Requests: 10, PathClasses: 2}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("busy site discarded valid matches: got %+v, want %+v", got, want)
+	}
+}
+
 func TestAutoBlacklistLogCountsOnlyBoundSensitive444(t *testing.T) {
 	now := time.Date(2026, 12, 4, 10, 30, 0, 0, time.UTC)
 	since := now.Add(-5 * time.Minute)
@@ -30,13 +45,10 @@ func TestAutoBlacklistLogCountsOnlyBoundSensitive444(t *testing.T) {
 	}
 	data := []byte(log.String())
 	want := []protocol.NginxAutoBlacklistLogCount{
-		{IP: "192.0.2.2", Classes: map[string]int{"environment": 2, "git": 1}},
-		{IP: "192.0.2.3", Classes: map[string]int{"wordpress": 2}},
+		{IP: "192.0.2.2", Requests: 3, PathClasses: 2},
+		{IP: "192.0.2.3", Requests: 2, PathClasses: 1},
 	}
-	if got := countAutoBlacklistLog(data, false, since, now); !reflect.DeepEqual(got, want) {
+	if got := countAutoBlacklistLog(data, since, now); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
-	}
-	if got := countAutoBlacklistLog(data, true, since.Add(-time.Minute), now); got != nil {
-		t.Fatalf("incomplete log window returned evidence: %+v", got)
 	}
 }

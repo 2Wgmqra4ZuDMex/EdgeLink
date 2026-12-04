@@ -138,10 +138,11 @@ type NginxAutoBlacklistLog struct {
 
 const NginxAutoBlacklistLogAction = "nginx_auto_blacklist_log"
 
-// NginxAutoBlacklistLogCount reports only matched 444 responses, by path class.
+// NginxAutoBlacklistLogCount reports matched 444 responses and distinct path classes.
 type NginxAutoBlacklistLogCount struct {
-	IP      string         `json:"ip"`
-	Classes map[string]int `json:"classes"`
+	IP          string `json:"ip"`
+	Requests    int    `json:"requests"`
+	PathClasses int    `json:"path_classes"`
 }
 
 // DesiredDNS describes local recursive DNS configuration for an edge node.

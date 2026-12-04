@@ -1158,6 +1158,7 @@ export interface NginxBlacklistView {
   auto_enabled: boolean;
   auto_log_enabled: boolean;
   auto_status: "ready" | "offline" | "unsupported" | "upgrade_required";
+  auto_unsupported_reason?: string;
   auto_allowlist: string[];
   dispatched?: boolean;
   machine_sync: {

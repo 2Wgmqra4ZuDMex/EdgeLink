@@ -188,14 +188,14 @@ function AutoBlacklistSettings({ view, onSave, saving }: {
 }) {
   const [draft, setDraft] = useState<string>();
   const status = view.auto_status;
-  const hint = status === "unsupported" ? "不支持 · 此站点有自定义配置或原始片段"
+  const hint = status === "unsupported" ? `不支持 · ${view.auto_unsupported_reason ?? "此站点有自定义配置或原始片段"}`
     : status === "upgrade_required" ? "需要升级边缘"
     : status === "offline" ? "边缘服务器离线" : "";
 
   return (
     <div className="space-y-3">
       <Field orientation="horizontal">
-        <Switch id="auto-blacklist-enabled" checked={view.auto_enabled}
+        <Switch id="auto-blacklist-enabled" checked={view.auto_enabled && status !== "unsupported"}
           disabled={saving || status === "unsupported" || (!view.auto_enabled && status !== "ready")}
           onCheckedChange={(enabled) => { void onSave({ auto_enabled: enabled }); }} />
         <FieldLabel htmlFor="auto-blacklist-enabled">自动拉黑</FieldLabel>

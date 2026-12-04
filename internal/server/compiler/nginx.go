@@ -100,6 +100,40 @@ func NginxConfigReferencesInbound(cfg domain.NginxConfig, inboundID string) (boo
 	return false, nil
 }
 
+// NginxSiteHasRootProxy checks the same explicit and inbound-derived paths used by the compiler.
+func NginxSiteHasRootProxy(ctx context.Context, cfg domain.NginxConfig, listInbounds func(context.Context, string) ([]domain.Inbound, error)) (bool, error) {
+	if cfg.TemplateID != NginxTemplateHTTPProxyTransport {
+		return false, nil
+	}
+	var vars HTTPProxyTransportVars
+	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
+		return false, err
+	}
+	var inboundsByID map[string]domain.Inbound
+	for _, route := range vars.Routes {
+		if isHTTPRootRoute(route) {
+			return true, nil
+		}
+		if route.Path != "" || strings.TrimSpace(route.InboundID) == "" {
+			continue
+		}
+		if inboundsByID == nil {
+			inbounds, err := listInbounds(ctx, cfg.MachineID)
+			if err != nil {
+				return false, err
+			}
+			inboundsByID = indexInboundsByID(inbounds)
+		}
+		resolved, err := resolveHTTPTransportRoute(route, inboundsByID)
+		if err == nil && isHTTPRootRoute(resolved) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isHTTPRootRoute(route HTTPTransportRoute) bool { return route.Path == "/" }
+
 // HTTPSecurityPolicy configures rate limiting, connection limits, IP access control,
 // bot/sensitive-path blocking, and access logging for compiled HTTP sites.
 type HTTPSecurityPolicy struct {
@@ -721,8 +755,9 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 	}
 
 	var b strings.Builder
+	hasRootRoute := slices.ContainsFunc(opts.routes, isHTTPRootRoute)
 	autoVariable := ""
-	if len(opts.autoEntries) > 0 && !slices.ContainsFunc(opts.routes, func(route HTTPTransportRoute) bool { return route.Path == "/" }) {
+	if len(opts.autoEntries) > 0 && !hasRootRoute {
 		// Keep even the longest valid filename within Nginx's default variable hash bucket.
 		slugHash := sha256.Sum256([]byte(opts.siteSlug))
 		autoVariable = "$edgelink_auto_block_" + hex.EncodeToString(slugHash[:8])
@@ -795,14 +830,10 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			}
 		}
 
-		hasRootRoute := false
 		for _, tr := range opts.tunnelRoutes {
 			writeNginxTunnelLocation(&b, tr)
 		}
 		for _, r := range opts.routes {
-			if r.Path == "/" {
-				hasRootRoute = true
-			}
 			writeHTTPTransportLocation(&b, r)
 		}
 		if !hasRootRoute {
@@ -830,14 +861,10 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			if opts.security != nil {
 				writeHTTPSecurityDirectives(&b, opts.siteSlug, zoneSuffix, opts.security)
 			}
-			hasRootRoute := false
 			for _, tr := range opts.tunnelRoutes {
 				writeNginxTunnelLocation(&b, tr)
 			}
 			for _, r := range opts.routes {
-				if r.Path == "/" {
-					hasRootRoute = true
-				}
 				writeHTTPTransportLocation(&b, r)
 			}
 			if !hasRootRoute {

@@ -8,6 +8,7 @@ import (
 
 	"edgelink/internal/domain"
 	"edgelink/internal/pkg/protocol"
+	"edgelink/internal/server/compiler"
 )
 
 type NginxAutoBlacklistPeer interface {
@@ -50,6 +51,10 @@ func sweepNginxAutoBlacklist(ctx context.Context, store domain.Store, peer Nginx
 				if !site.Enabled || !site.SupportsNginxAutoBlacklist() || !site.NginxAutoBlacklistLogEnabled() || scanCtx.Err() != nil {
 					continue
 				}
+				rootProxy, err := compiler.NginxSiteHasRootProxy(scanCtx, site, store.ListInboundsByMachine)
+				if err != nil || rootProxy {
+					continue
+				}
 				queryCtx, cancel := context.WithTimeout(scanCtx, 3*time.Second)
 				ack, err := peer.SendControlAction(queryCtx, id, protocol.NginxAutoBlacklistLogAction, map[string]string{
 					"site_id": site.ID, "log_key": site.NginxAutoLogKey(),
@@ -90,14 +95,7 @@ func sweepNginxAutoBlacklist(ctx context.Context, store domain.Store, peer Nginx
 func nginxAutoBlacklistCandidates(counts []protocol.NginxAutoBlacklistLogCount) []string {
 	var addresses []string
 	for _, count := range counts {
-		requests, classes := 0, 0
-		for _, n := range count.Classes {
-			if n > 0 {
-				requests += n
-				classes++
-			}
-		}
-		if requests >= 10 && classes >= 2 {
+		if count.Requests >= 10 && count.PathClasses >= 2 {
 			addresses = append(addresses, count.IP)
 		}
 	}

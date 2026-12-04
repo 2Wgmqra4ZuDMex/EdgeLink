@@ -39,19 +39,20 @@ type NginxBlacklistEntry struct {
 }
 
 type NginxBlacklistView struct {
-	MachineID         string                `json:"machine_id"`
-	SiteVersion       int64                 `json:"site_version"`
-	ExpirationPending int                   `json:"expiration_pending"`
-	Entries           []NginxBlacklistEntry `json:"entries"`
-	AllowOnly         bool                  `json:"allow_only"`
-	Sync              MachineSyncStatus     `json:"machine_sync"`
-	Dispatched        bool                  `json:"dispatched,omitempty"`
-	ManualSupported   bool                  `json:"manual_supported"`
-	AutoEnabled       bool                  `json:"auto_enabled"`
-	AutoSupported     bool                  `json:"-"`
-	AutoLogEnabled    bool                  `json:"auto_log_enabled"`
-	AutoStatus        string                `json:"auto_status"`
-	AutoAllowlist     []string              `json:"auto_allowlist"`
+	MachineID             string                `json:"machine_id"`
+	SiteVersion           int64                 `json:"site_version"`
+	ExpirationPending     int                   `json:"expiration_pending"`
+	Entries               []NginxBlacklistEntry `json:"entries"`
+	AllowOnly             bool                  `json:"allow_only"`
+	Sync                  MachineSyncStatus     `json:"machine_sync"`
+	Dispatched            bool                  `json:"dispatched,omitempty"`
+	ManualSupported       bool                  `json:"manual_supported"`
+	AutoEnabled           bool                  `json:"auto_enabled"`
+	AutoSupported         bool                  `json:"-"`
+	AutoLogEnabled        bool                  `json:"auto_log_enabled"`
+	AutoStatus            string                `json:"auto_status"`
+	AutoUnsupportedReason string                `json:"auto_unsupported_reason,omitempty"`
+	AutoAllowlist         []string              `json:"auto_allowlist"`
 }
 
 // MachineSyncStatus describes the sync exchange for a machine. An edge report

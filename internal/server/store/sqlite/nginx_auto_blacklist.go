@@ -157,7 +157,6 @@ func (s *Store) SweepNginxAutoBlacklist(ctx context.Context, machineID string, n
 		}
 		allow := newBlacklistPrefixIndex(append(slices.Clone(auto.Allowlist), policy.allow...))
 		manual := newBlacklistPrefixIndex(policy.deny)
-		manualCount := len(blacklistAddresses(policy.deny))
 		auto.Entries = slices.DeleteFunc(auto.Entries, func(entry domain.NginxBlacklistEntry) bool {
 			addr, err := netip.ParseAddr(entry.Address)
 			_, prefix := blacklistAddress(entry.Address)
@@ -169,7 +168,7 @@ func (s *Store) SweepNginxAutoBlacklist(ctx context.Context, machineID string, n
 		if site.Enabled && site.SupportsNginxAutoBlacklist() && report.SiteVersion == site.Version {
 			expires := now.Add(time.Hour)
 			for _, address := range report.Addresses {
-				if remaining == 0 || len(auto.Entries)+manualCount >= maxNginxBlacklistEntries {
+				if remaining == 0 {
 					break
 				}
 				addr, err := netip.ParseAddr(address)

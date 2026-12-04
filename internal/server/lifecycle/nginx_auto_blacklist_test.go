@@ -36,9 +36,9 @@ func (p *autoBlacklistTestPeer) NotifyMachine(context.Context, string) error {
 
 func TestNginxAutoBlacklistThreshold(t *testing.T) {
 	counts := []protocol.NginxAutoBlacklistLogCount{
-		{IP: "192.0.2.9", Classes: map[string]int{"git": 5, "environment": 4}},
-		{IP: "192.0.2.10", Classes: map[string]int{"git": 5, "environment": 5}},
-		{IP: "192.0.2.11", Classes: map[string]int{"git": 20}},
+		{IP: "192.0.2.9", Requests: 9, PathClasses: 2},
+		{IP: "192.0.2.10", Requests: 10, PathClasses: 2},
+		{IP: "192.0.2.11", Requests: 20, PathClasses: 1},
 	}
 	if got := nginxAutoBlacklistCandidates(counts); !reflect.DeepEqual(got, []string{"192.0.2.10"}) {
 		t.Fatalf("got %v, want only the IP with ten hits in two classes", got)
@@ -103,7 +103,7 @@ func TestNginxAutoBlacklistSweepBatchesByMachine(t *testing.T) {
 	for i, addresses := range [][]string{{"192.0.2.1", "192.0.2.2", "198.51.100.1", "203.0.113.1"}, {"203.0.113.2", "203.0.113.3", "203.0.113.4"}} {
 		for _, addr := range addresses {
 			peer.logs[sites[i].ID] = append(peer.logs[sites[i].ID], protocol.NginxAutoBlacklistLogCount{
-				IP: addr, Classes: map[string]int{"git": 5, "environment": 5},
+				IP: addr, Requests: 10, PathClasses: 2,
 			})
 		}
 	}
@@ -142,5 +142,37 @@ func TestNginxAutoBlacklistSweepBatchesByMachine(t *testing.T) {
 	sweepNginxAutoBlacklist(ctx, st, peer, logger, now.Add(2*time.Hour))
 	if peer.queries != queries || peer.notifications != 2 {
 		t.Fatal("old edge should not receive automatic blacklist requests")
+	}
+}
+
+func TestNginxAutoBlacklistSkipsRootProxyQuery(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	machine := &domain.Machine{Name: "edge", TokenHash: "edge"}
+	if err := st.CreateMachine(ctx, machine); err != nil {
+		t.Fatal(err)
+	}
+	inbound := &domain.Inbound{MachineID: machine.ID, Tag: "ws", Protocol: domain.ProtocolVLESS, Listen: "127.0.0.1",
+		ListenPort: 10001, TransportJSON: `{"type":"ws","path":"/"}`}
+	if err := st.CreateInbound(ctx, inbound); err != nil {
+		t.Fatal(err)
+	}
+	site := domain.NginxConfig{MachineID: machine.ID, Kind: domain.NginxKindHTTPSite, Name: "root proxy", Enabled: true,
+		TemplateID: "http_proxy_transport", TemplateVarsJSON: `{"routes":[{"inbound_id":"` + inbound.ID + `"}],"security":{"access_log_enabled":true}}`}
+	if err := st.CreateNginxConfig(ctx, &site); err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	if _, err := st.SetNginxAutoBlacklist(ctx, site.ID, machine.ID, site.Version, &on, nil); err != nil {
+		t.Fatal(err)
+	}
+	peer := &autoBlacklistTestPeer{status: "ready"}
+	sweepNginxAutoBlacklist(ctx, st, peer, log.New(io.Discard, "", 0), time.Now())
+	if peer.queries != 0 || peer.notifications != 0 {
+		t.Fatalf("root proxy caused %d log queries and %d notifications", peer.queries, peer.notifications)
 	}
 }

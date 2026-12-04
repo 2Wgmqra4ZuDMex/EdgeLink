@@ -38,6 +38,7 @@ func TestAPI_NginxAutoBlacklistBlocksUnsupportedAndOldEdge(t *testing.T) {
 		{"old edge", "upgrade_required", "http_decoy", `{}`, "", http.StatusConflict},
 		{"snippet", "unsupported", "http_decoy", `{"include_snippets":["external.conf"]}`, "", http.StatusBadRequest},
 		{"raw", "unsupported", "raw", `{}`, "server {}", http.StatusBadRequest},
+		{"root proxy", "unsupported", "http_proxy_transport", `{"routes":[{"transport":"ws","path":"/","backend":"127.0.0.1:10001"}]}`, "", http.StatusBadRequest},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			site := domain.NginxConfig{Name: scenario.name, MachineID: machine.ID, Kind: domain.NginxKindHTTPSite,

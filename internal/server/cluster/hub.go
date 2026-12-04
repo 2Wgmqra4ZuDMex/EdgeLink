@@ -234,7 +234,6 @@ type agentConn struct {
 	lastHeartbeatResyncAt      time.Time
 	heartbeatResyncStreak      int
 	runtimeMu                  sync.Mutex
-	reportedVersion            int64
 	confirmedVersion           int64
 	heartbeatVersion           int64
 	centerFailure              *domain.MachineSyncStatus
@@ -488,9 +487,6 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	// Register connection and ensure stale disconnects cannot clobber newer sessions.
 	// Hold the push lock before registration so peer refreshes cannot precede auth.welcome.
 	ac.pushMu.Lock()
-	if hello.AppliedVersion > 0 && hello.AppliedVersion <= machine.DesiredVersion {
-		ac.reportedVersion = hello.AppliedVersion
-	}
 	h.updateMachineMeta(machine)
 	h.registerConn(machine.ID, ac)
 	defer h.unregisterConn(machine.ID, ac.connID)
@@ -506,7 +502,7 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 		machine = latest
 	}
 
-	needFullSync := hello.AppliedVersion != machine.DesiredVersion || machine.LastError != ""
+	needFullSync := hello.AppliedVersion < machine.DesiredVersion
 	if !needFullSync {
 		opCtx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 		tunnels, tErr := h.store.ListReverseTunnelsByMachine(opCtx, machine.ID)
@@ -830,10 +826,11 @@ func (h *Hub) persistAuthHelloMachineState(machineID string, hello protocol.Auth
 }
 
 // MachineSyncStatus reports the current connection's whole-machine exchange.
-// Failures for the target version take priority. A matching heartbeat without
-// an apply receipt is a separate observation and does not update applied state.
+// Failures for the target version on this connection take priority, followed
+// by an apply receipt and then a matching heartbeat. The handshake version is
+// only used to decide whether to send configuration.
 // Even a success from the edge cannot certify an individual Nginx rule.
-func (h *Hub) MachineSyncStatus(machineID string, desired int64, lastError string) domain.MachineSyncStatus {
+func (h *Hub) MachineSyncStatus(machineID string, desired int64) domain.MachineSyncStatus {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	ac := h.conns[machineID]
@@ -848,20 +845,13 @@ func (h *Hub) MachineSyncStatus(machineID string, desired int64, lastError strin
 	if ac.edgeFailure != nil && ac.edgeFailureVersion == desired {
 		return *ac.edgeFailure
 	}
-	if lastError != "" && ac.edgeFailure == nil {
-		if rollbackFailed(lastError) {
-			return domain.MachineSyncStatus{State: "rollback_failed", ReportedVersion: ac.reportedVersion}
-		}
-		return domain.MachineSyncStatus{State: "failed", ReportedVersion: ac.reportedVersion}
+	if desired > 0 && ac.confirmedVersion == desired {
+		return domain.MachineSyncStatus{State: "reported", ReportedVersion: desired}
 	}
-	if lastError == "" && desired > 0 && ac.heartbeatVersion == desired && ac.confirmedVersion != desired {
+	if desired > 0 && ac.heartbeatVersion == desired {
 		return domain.MachineSyncStatus{State: "heartbeat_reported", ReportedVersion: desired}
 	}
-	state := "pending"
-	if ac.reportedVersion > 0 && ac.reportedVersion == desired && lastError == "" {
-		state = "reported"
-	}
-	return domain.MachineSyncStatus{State: state, ReportedVersion: ac.reportedVersion}
+	return domain.MachineSyncStatus{State: "pending", ReportedVersion: ac.confirmedVersion}
 }
 
 func rollbackFailed(message string) bool {
@@ -935,7 +925,6 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 				return
 			}
 			ac.runtimeMu.Lock()
-			ac.reportedVersion = max(ac.reportedVersion, version)
 			ac.confirmedVersion = max(ac.confirmedVersion, version)
 			if ac.edgeFailureVersion <= version {
 				ac.edgeFailure = nil
@@ -952,12 +941,13 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			return
 		}
 		ac.runtimeMu.Lock()
-		if payload.DesiredVersion > 0 && (payload.DesiredVersion <= ac.reportedVersion || payload.DesiredVersion < ac.edgeFailureVersion) {
+		if payload.DesiredVersion > 0 && (payload.DesiredVersion < ac.confirmedVersion || payload.DesiredVersion < ac.edgeFailureVersion) {
 			ac.runtimeMu.Unlock()
 			return
 		}
-		if payload.AppliedVersion > 0 && payload.AppliedVersion < payload.DesiredVersion {
-			ac.reportedVersion = payload.AppliedVersion
+		reportedVersion := ac.confirmedVersion
+		if payload.AppliedVersion > 0 && payload.AppliedVersion <= payload.DesiredVersion {
+			reportedVersion = payload.AppliedVersion
 		}
 		// Legacy edges also use top-level rolled_back for partial applies.
 		// A successful Nginx restore is distinguishable only in its step error.
@@ -975,7 +965,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		if rollbackFailed(payload.ErrorMessage) {
 			state = "rollback_failed"
 		}
-		ac.edgeFailure = &domain.MachineSyncStatus{State: state, ReportedVersion: ac.reportedVersion}
+		ac.edgeFailure = &domain.MachineSyncStatus{State: state, ReportedVersion: reportedVersion}
 		ac.edgeFailureVersion = payload.DesiredVersion
 		ac.runtimeMu.Unlock()
 		ac.recordPush(payload.DesiredVersion, time.Now().UTC())

@@ -12,7 +12,8 @@ test("Nginx failure notices only claim rollback from explicit evidence", () => {
 });
 
 test("blacklist distinguishes a matching heartbeat from an apply receipt", () => {
-  assert.match(blacklist, /case "heartbeat_reported": return `边缘服务器心跳报告第 \$\{sync\.reported_version\} 版配置（尚未收到应用回执）`/);
+  assert.match(blacklist, /case "heartbeat_reported": return `边缘服务器心跳报告第 \$\{sync\.reported_version\} 版配置（本次连接尚未收到应用回执）`/);
+  assert.match(blacklist, /case "pending": return "等待边缘服务器的新报告"/);
   assert.match(blacklist, /case "reported": return `边缘服务器报告已应用第 \$\{sync\.reported_version\} 版配置`/);
   assert.match(blacklist, /单条规则是否已在 Nginx 生效，要等后续版本升级边缘服务器后才能逐条显示。/);
 });

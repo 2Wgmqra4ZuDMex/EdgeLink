@@ -725,7 +725,7 @@ func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T)
 	if err != nil || p1.DesiredVersion != 2 {
 		t.Fatalf("expected DesiredVersion=2 in resync, got %+v err=%v", p1, err)
 	}
-	if status := hub.MachineSyncStatus(m.ID, 2, ""); status.State != "pending" {
+	if status := hub.MachineSyncStatus(m.ID, 2); status.State != "pending" {
 		t.Fatalf("legacy heartbeat without a version should stay pending: %+v", status)
 	}
 
@@ -777,6 +777,50 @@ func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T)
 	}
 }
 
+func TestHub_ReconnectSkipsFullSyncForNewerVersionOrStoredError(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		ahead     int64
+		lastError string
+	}{
+		{name: "edge_version_ahead", ahead: 1},
+		{name: "same_version_with_stored_error", lastError: "previous apply failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := openTestStore(t)
+			const token = "reconnect-test-token"
+			machine := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token)}
+			if err := store.CreateMachine(ctx, machine); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.MarkMachineAppliedVersion(ctx, machine.ID, machine.DesiredVersion, test.lastError); err != nil {
+				t.Fatal(err)
+			}
+			hub := NewHub(store, compiler.NewCompiler())
+			defer hub.Close()
+			ws := startInMemoryHubServer(t, hub).dial(t, nil)
+			defer ws.Close()
+			sendEnvelope(t, ws, protocol.TypeAuthHello, machine.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: machine.DesiredVersion + test.ahead})
+			env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+			if err != nil || env.Type != protocol.TypeAuthWelcome {
+				t.Fatalf("auth.welcome: %v, %v", env, err)
+			}
+			welcome, err := protocol.DecodePayload[protocol.AuthWelcomePayload](env)
+			if err != nil || welcome.NeedFullSync {
+				t.Errorf("unexpected request for initial full sync: %+v, %v", welcome, err)
+			}
+			if got := hub.MachineSyncStatus(machine.ID, machine.DesiredVersion); got.State != "pending" || got.ReportedVersion != 0 {
+				t.Errorf("expected to wait for a new report: %+v", got)
+			}
+			var timeout net.Error
+			if env, err := readEnvelopeTimeout(t, ws, 150*time.Millisecond); !errors.As(err, &timeout) || !timeout.Timeout() || env != nil {
+				t.Errorf("unexpected configuration after auth.welcome: %v, %v", env, err)
+			}
+		})
+	}
+}
+
 func TestHub_MatchingHeartbeatsOnlyUpdateMachineSyncDisplay(t *testing.T) {
 	for _, scenario := range []struct {
 		name       string
@@ -809,11 +853,15 @@ func testMatchingHeartbeat(t *testing.T, result, wantState string, wantTarget bo
 	}
 	hub := NewHub(st, compiler.NewCompiler())
 	defer hub.Close()
-	ws := startInMemoryHubServer(t, hub).dial(t, nil)
+	srv := startInMemoryHubServer(t, hub)
+	ws := srv.dial(t, nil)
 	defer ws.Close()
 	sendEnvelope(t, ws, protocol.TypeAuthHello, machine.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: initial})
 	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
 		t.Fatalf("auth.welcome: %v, %v", env, err)
+	}
+	if got := hub.MachineSyncStatus(machine.ID, initial); got.State != "pending" || got.ReportedVersion != 0 {
+		t.Errorf("a matching handshake is not an apply receipt: %+v", got)
 	}
 	desired, err := st.BumpMachineDesiredVersion(ctx, machine.ID)
 	if err != nil {
@@ -866,9 +914,20 @@ func testMatchingHeartbeat(t *testing.T, result, wantState string, wantTarget bo
 	if result == "applied" {
 		wantPersisted = desired
 	}
-	status := hub.MachineSyncStatus(machine.ID, desired, machine.LastError)
+	status := hub.MachineSyncStatus(machine.ID, desired)
 	if status.State != wantState || status.ReportedVersion != wantReported || machine.AppliedVersion != wantPersisted {
 		t.Errorf("want state=%s reported=%d persisted=%d, got status=%+v persisted=%d", wantState, wantReported, wantPersisted, status, machine.AppliedVersion)
+	}
+	if result == "" {
+		ws2 := srv.dial(t, nil)
+		defer ws2.Close()
+		sendEnvelope(t, ws2, protocol.TypeAuthHello, machine.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: desired})
+		if env, err := readEnvelopeTimeout(t, ws2, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+			t.Fatalf("reconnect auth.welcome: %v, %v", env, err)
+		}
+		if got := hub.MachineSyncStatus(machine.ID, desired); got.State != "pending" || got.ReportedVersion != 0 {
+			t.Errorf("previous connection's heartbeat survived reconnect: %+v", got)
+		}
 	}
 }
 
@@ -2008,6 +2067,11 @@ func TestHub_QUICMuxReconnectCertBundleAndNetTune(t *testing.T) {
 		t.Fatalf("expected quic_mux DesiredTunnel with CertPath/KeyPath, got %+v", syncPayload.Tunnels)
 	}
 
+	// A failure belongs to this connection's sync, even if hello reported the same version.
+	const applyError = "fixture reconnect apply failed"
+	sendEnvelope(t, wsEntry, protocol.TypeApplyResult, entryM.ID, protocol.ApplyResultPayload{
+		DesiredVersion: entryM.DesiredVersion, AppliedVersion: entryM.DesiredVersion, Status: "rolled_back", ErrorMessage: applyError,
+	})
 	// Send heartbeat with NetTune* telemetry and verify persistence in telemetry_json.
 	sendEnvelope(t, wsEntry, protocol.TypeHeartbeatTelemetry, entryM.ID, protocol.HeartbeatTelemetryPayload{
 		UptimeSec:      100,
@@ -2024,6 +2088,9 @@ func TestHub_QUICMuxReconnectCertBundleAndNetTune(t *testing.T) {
 		mGot, _ := st.GetMachine(ctx, entryM.ID)
 		if mGot != nil && strings.Contains(mGot.TelemetryJSON, `"net_tune_cc":"bbr"`) &&
 			strings.Contains(mGot.TelemetryJSON, `"net_tune_rmem_max":16777216`) {
+			if got := hub.MachineSyncStatus(entryM.ID, entryM.DesiredVersion); mGot.LastError != applyError || got.State != "failed" {
+				t.Errorf("same-version failure lost after reconnect or heartbeat: %+v, last error=%q", got, mGot.LastError)
+			}
 			persisted = true
 			break
 		}

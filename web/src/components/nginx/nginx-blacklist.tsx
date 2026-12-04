@@ -174,8 +174,8 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
 function machineSyncLabel(sync: NginxBlacklistView["machine_sync"]): string {
   switch (sync.state) {
     case "reported": return `边缘服务器报告已应用第 ${sync.reported_version} 版配置`;
-    case "heartbeat_reported": return `边缘服务器心跳报告第 ${sync.reported_version} 版配置（尚未收到应用回执）`;
-    case "pending": return "等待边缘服务器";
+    case "heartbeat_reported": return `边缘服务器心跳报告第 ${sync.reported_version} 版配置（本次连接尚未收到应用回执）`;
+    case "pending": return "等待边缘服务器的新报告";
     case "offline": return "边缘服务器离线";
     case "failed": return "边缘服务器报告应用失败";
     case "rolled_back": return "边缘服务器报告应用失败，Nginx 已回滚";

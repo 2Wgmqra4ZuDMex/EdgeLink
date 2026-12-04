@@ -69,7 +69,7 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 	}
 	view.Sync = domain.MachineSyncStatus{State: "offline"}
 	if s.hub != nil {
-		view.Sync = s.hub.MachineSyncStatus(machine.ID, machine.DesiredVersion, machine.LastError)
+		view.Sync = s.hub.MachineSyncStatus(machine.ID, machine.DesiredVersion)
 	}
 	view.Dispatched = dispatched
 	writeJSON(w, http.StatusOK, view)

@@ -845,10 +845,11 @@ func TestHostManager_ReloadPolicyNoneAndReloadMethod(t *testing.T) {
 	}
 	mgr.aliveProbe = func(context.Context) bool { return true }
 
-	out, err := mgr.Apply(context.Background(), &protocol.DesiredNginx{
+	desired := &protocol.DesiredNginx{
 		Sites:        []protocol.DesiredNginxFile{makeNginxFile("site.conf", "server { listen 80; }")},
 		ReloadPolicy: "none",
-	}, false)
+	}
+	out, err := mgr.Apply(context.Background(), desired, false)
 	if err != nil {
 		t.Fatalf("Apply with ReloadPolicy=none failed: %v", err)
 	}
@@ -859,6 +860,11 @@ func TestHostManager_ReloadPolicyNoneAndReloadMethod(t *testing.T) {
 		if strings.Contains(c, "-s reload") {
 			t.Fatalf("unexpected reload when ReloadPolicy=none: %v", cmds)
 		}
+	}
+	desired.ReloadPolicy = "reload"
+	out, err = mgr.Apply(t.Context(), desired, false)
+	if err != nil || !out.Reloaded || out.Skipped {
+		t.Fatalf("expected reload after staging the same configuration: %+v (err=%v)", out, err)
 	}
 
 	cmds = nil

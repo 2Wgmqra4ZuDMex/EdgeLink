@@ -265,7 +265,6 @@ func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNginx,
 	}
 
 	if desired != nil && strings.EqualFold(strings.TrimSpace(desired.ReloadPolicy), "none") {
-		m.lastSHA = desiredSHA
 		return ApplyOutcome{
 			Changed:       changed,
 			Reloaded:      false,

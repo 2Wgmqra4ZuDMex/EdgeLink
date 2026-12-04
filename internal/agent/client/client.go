@@ -61,7 +61,7 @@ type LocalState struct {
 	SingboxConfig  json.RawMessage                 `json:"singbox_config,omitempty"`
 	PendingTraffic []protocol.TrafficReportPayload `json:"pending_traffic,omitempty"`
 
-	// Populated when Nginx reloads a certificate ahead of the applied version.
+	// Digest of the delivered certificates referenced by the Nginx config.
 	NginxCertsSHA256 string `json:"nginx_certs_sha256,omitempty"`
 }
 
@@ -881,16 +881,20 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
+	var nextNginxSHA, nginxCertsSHA string
 	if c.nginx != nil {
 		desiredNginxSHA := nginx.HashDesiredNginx(payload.Nginx)
+		nginxCertsSHA = c.hashNginxCerts(payload.Nginx, payload.Certs)
 		c.stateMu.Lock()
 		curNginxSHA := c.state.NginxSHA256
 		curNginxCertsSHA := c.state.NginxCertsSHA256
 		c.stateMu.Unlock()
+		nextNginxSHA = curNginxSHA
+		nginxCertsChanged := nginxCertsSHA != "" && nginxCertsSHA != curNginxCertsSHA
 		if curNginxCertsSHA == "" {
-			curNginxCertsSHA = curCertsSHA
+			// Older state only has the full-frame digest.
+			nginxCertsChanged = nginxCertsSHA != "" && certsChanged
 		}
-		nginxCertsChanged := certsSHA != "" && certsSHA != curNginxCertsSHA
 
 		nginxUnchanged := desiredNginxSHA == curNginxSHA && !nginxCertsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
 		if nginxUnchanged {
@@ -921,17 +925,16 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 				})
 				return
 			}
-			nextNginxSHA := outcome.SHA256
+			nextNginxSHA = outcome.SHA256
 			if nextNginxSHA == "" && outcome.Skipped && desiredNginxSHA != "" {
 				nextNginxSHA = desiredNginxSHA
 			}
-			// Later steps do not roll back Nginx. Keep the full-frame certificate
-			// digest separate so sing-box can still retry a failed reload.
-			if rememberCerts := nginxCertsChanged && outcome.Reloaded; nextNginxSHA != curNginxSHA || rememberCerts {
+			// A reload survives later failures. Disk-only writes wait for full success.
+			if outcome.Reloaded && (nextNginxSHA != curNginxSHA || nginxCertsChanged) {
 				c.stateMu.Lock()
 				c.state.NginxSHA256 = nextNginxSHA
-				if rememberCerts {
-					c.state.NginxCertsSHA256 = certsSHA
+				if nginxCertsSHA != "" {
+					c.state.NginxCertsSHA256 = nginxCertsSHA
 				}
 				if err := c.persistStateLocked(); err != nil {
 					c.logf("client: persist Nginx digests: %v", err)
@@ -1111,7 +1114,10 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	if payload.Singbox == nil {
 		c.stateMu.Lock()
 		c.state.AppliedVersion = payload.DesiredVersion
-		c.state.NginxCertsSHA256 = ""
+		if c.nginx != nil {
+			c.state.NginxSHA256 = nextNginxSHA
+			c.state.NginxCertsSHA256 = nginxCertsSHA
+		}
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
 		}
@@ -1180,7 +1186,10 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 
 		c.stateMu.Lock()
 		c.state.AppliedVersion = payload.DesiredVersion
-		c.state.NginxCertsSHA256 = ""
+		if c.nginx != nil {
+			c.state.NginxSHA256 = nextNginxSHA
+			c.state.NginxCertsSHA256 = nginxCertsSHA
+		}
 		if c.dnsMgr != nil {
 			c.state.DNSSHA256 = nextDNSSHA
 		}
@@ -1230,7 +1239,10 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	c.stateMu.Lock()
 	c.state.AppliedVersion = payload.DesiredVersion
 	c.state.SingboxSHA256 = desiredSHA
-	c.state.NginxCertsSHA256 = ""
+	if c.nginx != nil {
+		c.state.NginxSHA256 = nextNginxSHA
+		c.state.NginxCertsSHA256 = nginxCertsSHA
+	}
 	if c.dnsMgr != nil {
 		c.state.DNSSHA256 = nextDNSSHA
 	}
@@ -1585,6 +1597,28 @@ func (c *Client) persistStateLocked() error {
 
 	data = append(data, '\n')
 	return writeAtomicFile(c.statePath, data, 0o600, 0o700)
+}
+
+func (c *Client) hashNginxCerts(desired *protocol.DesiredNginx, certs []protocol.DesiredCert) string {
+	if desired == nil || len(certs) == 0 {
+		return ""
+	}
+	paths := nginx.CertificatePaths(desired)
+	usesPath := func(rawPath string) bool {
+		if rawPath == "" {
+			return false
+		}
+		_, configured := paths[path.Clean(filepath.ToSlash(strings.TrimSpace(rawPath)))]
+		_, deployed := paths[path.Clean(filepath.ToSlash(resolveCertTargetPath(rawPath, c.certDir)))]
+		return configured || deployed
+	}
+	var referenced []protocol.DesiredCert
+	for _, cert := range certs {
+		if usesPath(cert.PathCert) || usesPath(cert.PathKey) {
+			referenced = append(referenced, cert)
+		}
+	}
+	return hashDesiredCerts(referenced)
 }
 
 func hashDesiredCerts(certs []protocol.DesiredCert) string {

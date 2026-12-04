@@ -1366,11 +1366,12 @@ func TestClient_NginxApplyRollbackCertReloadAndControl(t *testing.T) {
 	// 2. Push v1 with Certs + DesiredNginx + Singbox.
 	cfgBytes := []byte(`{"inbounds":[{"tag":"vless-in"}]}`)
 	cfgSHA := shaHex(cfgBytes)
+	siteContent := fmt.Sprintf("server { listen 443 ssl; ssl_certificate %q; ssl_certificate_key %q; }", filepath.ToSlash(certPath), filepath.ToSlash(keyPath))
 	desiredNginx := &protocol.DesiredNginx{
 		Sites: []protocol.DesiredNginxFile{{
 			Name:    "site.conf",
-			Content: "server { listen 443 ssl; }",
-			SHA256:  shaHex([]byte("server { listen 443 ssl; }")),
+			Content: siteContent,
+			SHA256:  shaHex([]byte(siteContent)),
 		}},
 		ReloadPolicy: "reload",
 	}
@@ -1760,12 +1761,16 @@ fi
 }
 
 func TestClient_NginxCertificateReconcileAfterSingboxFailure(t *testing.T) {
-	for _, restore := range []bool{true, false} {
-		name := "RetrySingboxWithNewCert"
-		if restore {
-			name = "RestoreOldCertAndReloadNginx"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		restore   bool
+		unrelated bool
+	}{
+		{name: "RestoreOldCertAndReloadNginx", restore: true},
+		{name: "RetrySingboxWithNewCert"},
+		{name: "RestoreSingboxOnlyCertWithoutReload", restore: true, unrelated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			newClient := func(drv *mockDriver, ng *mockNginxManager) *Client {
 				t.Helper()
@@ -1787,40 +1792,86 @@ func TestClient_NginxCertificateReconcileAfterSingboxFailure(t *testing.T) {
 			oldCert := protocol.DesiredCert{ID: "site-cert", PathCert: certPath, CertPEM: "old cert"}
 			newCert := oldCert
 			newCert.CertPEM = "new cert"
+			oldCerts, newCerts := []protocol.DesiredCert{oldCert}, []protocol.DesiredCert{newCert}
+			if tc.unrelated {
+				proxyCert := protocol.DesiredCert{ID: "proxy-cert", PathCert: filepath.Join(dir, "proxy.pem"), CertPEM: "old proxy cert"}
+				oldCerts = append(oldCerts, proxyCert)
+				proxyCert.CertPEM = "new proxy cert"
+				newCerts = []protocol.DesiredCert{oldCert, proxyCert}
+			}
+			siteContent := fmt.Sprintf("server {\n ssl_certificate %q;\n}\n# ssl_certificate %q;", filepath.ToSlash(certPath), filepath.ToSlash(filepath.Join(dir, "proxy.pem")))
 			frame := protocol.SyncDesiredStatePayload{
 				DesiredVersion: 1,
-				Nginx:          &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{Name: "site.conf", Content: "server {}"}}},
-				Certs:          []protocol.DesiredCert{oldCert},
+				Nginx:          &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{Name: "site.conf", Content: siteContent}}},
+				Certs:          oldCerts,
 				Singbox:        &protocol.DesiredSingbox{ConfigJSON: json.RawMessage(`{"inbounds":[]}`)},
 			}
 			if res := applyNginxTestFrame(t, cl, frame); res.Status != "applied" {
 				t.Fatalf("baseline: %+v", res)
 			}
 			drv.reloadErr = errors.New("sing-box certificate reload failed")
-			frame.DesiredVersion, frame.Certs = 2, []protocol.DesiredCert{newCert}
+			frame.DesiredVersion, frame.Certs = 2, newCerts
 			if res := applyNginxTestFrame(t, cl, frame); res.Status != "rolled_back" || res.AppliedVersion != 1 ||
-				res.Steps["nginx"].Status != "reloaded" || res.Steps["singbox"].Status != "failed" {
+				res.Steps["singbox"].Status != "failed" {
 				t.Fatalf("partial apply: %+v", res)
 			}
 
-			if restore {
+			if tc.restore {
 				cl = newClient(drv, ng)
 				if err := cl.loadState(); err != nil {
 					t.Fatal(err)
 				}
-				frame.Certs = []protocol.DesiredCert{oldCert}
+				frame.Certs = oldCerts
 			}
 			frame.DesiredVersion = 3
 			drv.reloadErr = nil
 			res := applyNginxTestFrame(t, cl, frame)
 			wantNginx, wantSingbox := "skipped", "reloaded"
-			if restore {
+			if tc.restore {
 				wantNginx, wantSingbox = "reloaded", "skipped"
+			}
+			if tc.unrelated {
+				wantNginx = "skipped"
 			}
 			if res.Status != "applied" || res.AppliedVersion != 3 || res.Steps["nginx"].Status != wantNginx || res.Steps["singbox"].Status != wantSingbox {
 				t.Fatalf("want Nginx=%s and sing-box=%s, got %+v", wantNginx, wantSingbox, res)
 			}
 		})
+	}
+}
+
+func TestClient_NginxStagedConfigKeepsSavedDigestOnFailure(t *testing.T) {
+	drv := &mockDriver{}
+	ng := &mockNginxManager{alive: true, applyFn: func(_ context.Context, d *protocol.DesiredNginx, _ bool) (nginx.ApplyOutcome, error) {
+		return nginx.ApplyOutcome{Changed: true, Reloaded: d.ReloadPolicy == "reload", SHA256: nginx.HashDesiredNginx(d)}, nil
+	}}
+	cl, err := NewClient(Config{
+		ServerURL: "http://127.0.0.1:1", MachineToken: "test-machine", DataDir: t.TempDir(), Nginx: ng,
+	}, drv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.setActiveConn(nil, make(chan []byte, 1))
+	frame := protocol.SyncDesiredStatePayload{DesiredVersion: 1, Nginx: &protocol.DesiredNginx{
+		ReloadPolicy: "reload", Sites: []protocol.DesiredNginxFile{{Name: "site.conf", Content: "server { deny all; }"}},
+	}}
+	if res := applyNginxTestFrame(t, cl, frame); res.Status != "applied" {
+		t.Fatalf("baseline: %+v", res)
+	}
+	drv.applyErr = errors.New("sing-box apply failed")
+	frame.DesiredVersion++
+	frame.Nginx = &protocol.DesiredNginx{
+		ReloadPolicy: "none", Sites: []protocol.DesiredNginxFile{{Name: "site.conf", Content: "server {}"}},
+	}
+	frame.Singbox = &protocol.DesiredSingbox{ConfigJSON: json.RawMessage(`{"inbounds":[]}`)}
+	if res := applyNginxTestFrame(t, cl, frame); res.Status != "rolled_back" || res.AppliedVersion != 1 {
+		t.Fatalf("staged frame: %+v", res)
+	}
+	drv.applyErr = nil
+	frame.DesiredVersion++
+	frame.Nginx.ReloadPolicy = "reload"
+	if res := applyNginxTestFrame(t, cl, frame); res.Status != "applied" || res.Steps["nginx"].Status != "ok" || ng.applyCalls != 3 {
+		t.Fatalf("staged configuration must be reloaded: result=%+v nginx applies=%d", res, ng.applyCalls)
 	}
 }
 

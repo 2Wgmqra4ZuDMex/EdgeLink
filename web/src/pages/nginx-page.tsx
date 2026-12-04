@@ -253,7 +253,7 @@ export function NginxPage() {
     try {
       await api.nginxConfigs.update(cfg.id, { enabled: nextEnabled });
       toast.success(
-        nextEnabled ? `已启用 ${cfg.name}` : `已停用 ${cfg.name}`,
+        nextEnabled ? `已启用 ${cfg.name}，配置已保存` : `已停用 ${cfg.name}，配置已保存`,
       );
       await loadData();
     } catch (err) {
@@ -581,7 +581,7 @@ export function NginxPage() {
             <Alert variant="destructive">
               <AlertTriangleIcon />
               <AlertTitle>
-                边缘服务器「{selectedMachine.name}」配置下发 / nginx -t 异常（已回滚保护）
+                边缘服务器「{selectedMachine.name}」报告配置应用异常
               </AlertTitle>
               <AlertDescription className="font-mono text-xs break-all whitespace-pre-wrap">
                 {selectedMachine.last_error}

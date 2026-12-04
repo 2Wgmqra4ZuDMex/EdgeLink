@@ -18,7 +18,7 @@ import (
 )
 
 func TestAPI_NginxBlacklistRuntimeRegressions(t *testing.T) {
-	for _, scenario := range []string{"cold_start_rollback", "compile_failure_and_inbound_guard", "historical_remove_and_readd", "skipped_nginx_only_reports_whole_machine"} {
+	for _, scenario := range []string{"cold_start_rollback", "legacy_rollback_without_steps", "partial_apply_without_rollback_proof", "nginx_rollback_failed", "compile_failure_and_inbound_guard", "historical_remove_and_readd", "skipped_nginx_only_reports_whole_machine"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			srv, st, _, _ := newTestAPIServer(t, "/ops")
@@ -169,16 +169,32 @@ func TestAPI_NginxBlacklistRuntimeRegressions(t *testing.T) {
 			send(protocol.TypeAuthHello, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: current.DesiredVersion - 1})
 			receive(protocol.TypeAuthWelcome)
 			receive(protocol.TypeSyncDesiredState)
-			send(protocol.TypeApplyResult, protocol.ApplyResultPayload{DesiredVersion: current.DesiredVersion, AppliedVersion: current.DesiredVersion - 1,
+			result := protocol.ApplyResultPayload{DesiredVersion: current.DesiredVersion, AppliedVersion: current.DesiredVersion - 1,
 				Status: "rolled_back", ErrorMessage: "fixture apply failure",
-				Steps: map[string]protocol.ApplyStepResult{"nginx": {Status: "rolled_back", Error: "nginx apply failed (rolled back): fixture"}}})
+				Steps: map[string]protocol.ApplyStepResult{"nginx": {Status: "rolled_back", Error: "nginx apply failed (rolled back): fixture"}}}
+			wantState := "rolled_back"
+			switch scenario {
+			case "legacy_rollback_without_steps":
+				result.Steps = nil
+				wantState = "failed"
+			case "partial_apply_without_rollback_proof":
+				result.Steps = map[string]protocol.ApplyStepResult{"nginx": {Status: "ok"}, "singbox": {Status: "failed"}}
+				wantState = "failed"
+			case "nginx_rollback_failed":
+				result.Steps["nginx"] = protocol.ApplyStepResult{Status: "rolled_back", Error: "nginx apply failed (fixture); rollback failed: fixture"}
+				wantState = "rollback_failed"
+			}
+			send(protocol.TypeApplyResult, result)
 			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-				got := string(request(http.MethodGet, base+"/blacklist", nil, 200))
 				record, err := st.GetMachine(ctx, machine.ID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if strings.Contains(got, `"state":"rolled_back"`) && record.LastError == "fixture apply failure" && record.AppliedVersion == current.DesiredVersion {
+				if record.LastError == result.ErrorMessage {
+					got := string(request(http.MethodGet, base+"/blacklist", nil, 200))
+					if !strings.Contains(got, `"state":"`+wantState+`"`) || record.AppliedVersion != current.DesiredVersion {
+						t.Fatalf("want %s with historical version preserved, got %s (persisted version %d)", wantState, got, record.AppliedVersion)
+					}
 					return
 				}
 			}

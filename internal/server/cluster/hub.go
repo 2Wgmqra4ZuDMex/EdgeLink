@@ -235,6 +235,7 @@ type agentConn struct {
 	heartbeatResyncStreak      int
 	runtimeMu                  sync.Mutex
 	reportedVersion            int64
+	confirmedVersion           int64
 	centerFailure              *domain.MachineSyncStatus
 	centerFailureVersion       int64
 	edgeFailure                *domain.MachineSyncStatus
@@ -269,10 +270,18 @@ func (c *agentConn) shouldResyncOnHeartbeat(desiredVer, appliedVer int64, now ti
 	c.pushMu.Lock()
 	defer c.pushMu.Unlock()
 
-	if desiredVer <= 0 || appliedVer >= desiredVer {
-		c.heartbeatResyncStreak = 0
-		c.lastHeartbeatResyncDesired = 0
+	if desiredVer <= 0 || appliedVer > desiredVer {
 		return false
+	}
+	if appliedVer == desiredVer {
+		// A heartbeat can reveal a lost apply.result. Ask for a fresh result
+		// under the same cooldown as a lagging edge, without persisting success.
+		c.runtimeMu.Lock()
+		needsResult := c.reportedVersion < desiredVer || (c.lastPushedVersion == desiredVer && c.confirmedVersion < desiredVer)
+		c.runtimeMu.Unlock()
+		if !needsResult {
+			return false
+		}
 	}
 
 	if desiredVer != c.lastHeartbeatResyncDesired {
@@ -845,6 +854,9 @@ func (h *Hub) MachineSyncStatus(machineID string, desired int64, lastError strin
 		return *ac.edgeFailure
 	}
 	if lastError != "" && ac.edgeFailure == nil {
+		if rollbackFailed(lastError) {
+			return domain.MachineSyncStatus{State: "rollback_failed", ReportedVersion: ac.reportedVersion}
+		}
 		return domain.MachineSyncStatus{State: "failed", ReportedVersion: ac.reportedVersion}
 	}
 	state := "pending"
@@ -852,6 +864,10 @@ func (h *Hub) MachineSyncStatus(machineID string, desired int64, lastError strin
 		state = "reported"
 	}
 	return domain.MachineSyncStatus{State: state, ReportedVersion: ac.reportedVersion}
+}
+
+func rollbackFailed(message string) bool {
+	return strings.Contains(strings.ToLower(message), "rollback failed")
 }
 
 func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *protocol.Envelope) {
@@ -885,11 +901,11 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		}
 		cancel()
 
-		if desiredVer > 0 && payload.AppliedVersion < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
+		if ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
 			h.spawnTracked(func() {
 				pushCtx, pushCancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 				defer pushCancel()
-				_ = h.NotifyMachine(pushCtx, machineID)
+				_ = h.pushDesiredStateToConn(pushCtx, ac)
 			})
 		}
 
@@ -915,6 +931,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			}
 			ac.runtimeMu.Lock()
 			ac.reportedVersion = max(ac.reportedVersion, version)
+			ac.confirmedVersion = max(ac.confirmedVersion, version)
 			if ac.edgeFailureVersion <= version {
 				ac.edgeFailure = nil
 			}
@@ -937,9 +954,21 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		if payload.AppliedVersion > 0 && payload.AppliedVersion < payload.DesiredVersion {
 			ac.reportedVersion = payload.AppliedVersion
 		}
+		// Legacy edges also use top-level rolled_back for partial applies.
+		// A successful Nginx restore is distinguishable only in its step error.
 		state := "failed"
-		if strings.EqualFold(strings.TrimSpace(payload.Status), "rolled_back") {
+		nginx := payload.Steps["nginx"]
+		if strings.EqualFold(nginx.Status, "rolled_back") && strings.HasPrefix(nginx.Error, "nginx apply failed (rolled back):") {
 			state = "rolled_back"
+		}
+		for _, step := range payload.Steps {
+			if rollbackFailed(step.Error) {
+				state = "rollback_failed"
+				break
+			}
+		}
+		if rollbackFailed(payload.ErrorMessage) {
+			state = "rollback_failed"
 		}
 		ac.edgeFailure = &domain.MachineSyncStatus{State: state, ReportedVersion: ac.reportedVersion}
 		ac.edgeFailureVersion = payload.DesiredVersion

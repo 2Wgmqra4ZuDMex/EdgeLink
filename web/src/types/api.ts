@@ -1156,7 +1156,7 @@ export interface NginxBlacklistView {
   allow_only: boolean;
   dispatched?: boolean;
   machine_sync: {
-    state: "reported" | "pending" | "offline" | "failed" | "rolled_back" | "compile_failed" | "delivery_failed";
+    state: "reported" | "pending" | "offline" | "failed" | "rolled_back" | "rollback_failed" | "compile_failed" | "delivery_failed";
     reported_version?: number;
     message?: string;
     config_id?: string;

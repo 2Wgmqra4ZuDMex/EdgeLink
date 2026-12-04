@@ -103,7 +103,7 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
           note,
           expires_at: expiresAt?.toISOString(),
         });
-      toast.success(saved.dispatched ? "已保存并下发，状态见上方" : "已保存，整机同步状态见上方");
+      toast.success(saved.dispatched ? "已保存，已提交下发，状态见上方" : "已保存，整机同步状态见上方");
       onSaved(site.id);
       onClose();
     } catch (err) {
@@ -177,7 +177,8 @@ function machineSyncLabel(sync: NginxBlacklistView["machine_sync"]): string {
     case "pending": return "等待边缘服务器";
     case "offline": return "边缘服务器离线";
     case "failed": return "边缘服务器报告应用失败";
-    case "rolled_back": return "边缘服务器报告应用失败，已回滚";
+    case "rolled_back": return "边缘服务器报告应用失败，Nginx 已回滚";
+    case "rollback_failed": return "边缘服务器报告应用失败，回滚也失败";
     case "compile_failed": return "中心编译失败";
     case "delivery_failed": return "中心下发失败";
   }

@@ -92,7 +92,7 @@ type HostManager struct {
 	logDir            string
 
 	applyMu sync.Mutex
-	lastSHA string
+	lastSHA *string // Nil until the first reconciliation; an empty digest also represents no managed config.
 }
 
 var _ Manager = (*HostManager)(nil)
@@ -190,7 +190,7 @@ func HashDesiredNginx(desired *protocol.DesiredNginx) string {
 }
 
 // Apply atomically reconciles desired Nginx configs onto the host under ApplyLock.
-func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNginx, forceReload bool) (ApplyOutcome, error) {
+func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNginx, forceReload bool) (_ ApplyOutcome, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -205,22 +205,32 @@ func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNginx,
 	if err := validateDesiredNginx(desired); err != nil {
 		return ApplyOutcome{}, err
 	}
+	firstApply := m.lastSHA == nil
+	if firstApply {
+		m.lastSHA = new(string)
+	}
+	defer func() {
+		var rollbackErr *RollbackError
+		if errors.As(err, &rollbackErr) && rollbackErr.RollbackErr != nil {
+			*m.lastSHA = ""
+		}
+	}()
 
 	// Pure-proxy skip or delete-last-config cleanup when desired has zero configs.
 	if isDesiredEmpty(desired) {
 		if !m.hasManagedArtifacts() {
-			m.lastSHA = ""
+			*m.lastSHA = ""
 			return ApplyOutcome{Skipped: true, SHA256: ""}, nil
 		}
 		return m.applyDeleteAll(ctx, desired)
 	}
 
 	desiredSHA := HashDesiredNginx(desired)
-	if !forceReload && m.lastSHA == desiredSHA && desiredSHA != "" && m.IsAlive(ctx) && m.managedFilesMatchDisk(desired) {
+	wasAlive := m.IsAlive(ctx)
+	if !forceReload && (firstApply || *m.lastSHA == desiredSHA) && wasAlive && m.managedFilesMatchDisk(desired) {
+		*m.lastSHA = desiredSHA
 		return ApplyOutcome{Skipped: true, SHA256: desiredSHA}, nil
 	}
-
-	wasAlive := m.IsAlive(ctx)
 
 	autoInstalled, err := m.ensureInstalled(ctx, len(desired.Streams) > 0)
 	if err != nil {
@@ -265,7 +275,7 @@ func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNginx,
 	}
 
 	if desired != nil && strings.EqualFold(strings.TrimSpace(desired.ReloadPolicy), "none") {
-		m.lastSHA = desiredSHA
+		*m.lastSHA = desiredSHA
 		return ApplyOutcome{
 			Changed:       changed,
 			Reloaded:      false,
@@ -284,7 +294,7 @@ func (m *HostManager) Apply(ctx context.Context, desired *protocol.DesiredNginx,
 		return ApplyOutcome{RolledBack: true}, &RollbackError{Cause: err, RollbackErr: rbErr}
 	}
 
-	m.lastSHA = desiredSHA
+	*m.lastSHA = desiredSHA
 	return ApplyOutcome{
 		Changed:       changed,
 		Reloaded:      true,
@@ -328,7 +338,7 @@ func (m *HostManager) applyDeleteAll(ctx context.Context, desired *protocol.Desi
 		}
 	}
 
-	m.lastSHA = ""
+	*m.lastSHA = ""
 	return ApplyOutcome{
 		Changed:  true,
 		Reloaded: reloaded,

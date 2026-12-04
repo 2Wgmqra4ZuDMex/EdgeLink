@@ -894,7 +894,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			}
 		} else {
 			nginxStart := time.Now()
-			outcome, err := c.nginx.Apply(ctx, payload.Nginx, certsChanged || !nginxSHAKnown)
+			outcome, err := c.nginx.Apply(ctx, payload.Nginx, certsChanged)
 			dur := time.Since(nginxStart).Milliseconds()
 			if err != nil {
 				var rollbackErr *nginx.RollbackError

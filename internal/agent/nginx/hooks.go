@@ -92,6 +92,10 @@ func (m *HostManager) httpBridgePath() string {
 	return filepath.Join(m.cfg.ConfDDir, httpBridgeFilename)
 }
 
+func (m *HostManager) httpBridgeContent() string {
+	return fmt.Sprintf("# Managed by EdgeLink Agent - DO NOT EDIT\ninclude %s;\n", m.httpIncludeTarget())
+}
+
 func isNginxTempFile(name string) bool {
 	return strings.HasPrefix(name, ".edgelink-nginx-") && strings.HasSuffix(name, ".tmp")
 }
@@ -178,21 +182,19 @@ func (m *HostManager) managedFilesMatchDisk(desired *protocol.DesiredNginx) bool
 	}
 
 	mainBytes, mainErr := os.ReadFile(m.cfg.MainConfigPath)
+	if mainErr != nil {
+		return false
+	}
 	mainStr := string(mainBytes)
 
-	if len(desired.Sites) > 0 {
-		hasBridge := false
-		if b, err := os.ReadFile(m.httpBridgePath()); err == nil && strings.Contains(string(b), m.httpIncludeTarget()) {
-			hasBridge = true
-		}
-		if !hasBridge && (mainErr != nil || !hasActiveInclude(mainStr, m.httpIncludeTarget())) {
+	if len(desired.Sites) > 0 && !hasActiveInclude(mainStr, m.httpIncludeTarget()) {
+		bridge, err := os.ReadFile(m.httpBridgePath())
+		if err != nil || string(bridge) != m.httpBridgeContent() || !m.shouldUseConfDBridge(mainStr) {
 			return false
 		}
 	}
-	if len(desired.Streams) > 0 {
-		if mainErr != nil || !hasActiveInclude(mainStr, m.streamIncludeTarget()) {
-			return false
-		}
+	if len(desired.Streams) > 0 && !hasActiveInclude(mainStr, m.streamIncludeTarget()) {
+		return false
 	}
 	return true
 }
@@ -460,7 +462,7 @@ func (m *HostManager) ensureIncludeHooks(desired *protocol.DesiredNginx) (bool, 
 	if sitesCount > 0 {
 		if !hasActiveInclude(mainContent, httpTarget) {
 			if m.shouldUseConfDBridge(mainContent) {
-				wantBridge := fmt.Sprintf("# Managed by EdgeLink Agent - DO NOT EDIT\ninclude %s;\n", httpTarget)
+				wantBridge := m.httpBridgeContent()
 				if curBridge, rerr := os.ReadFile(bridgePath); rerr != nil || string(curBridge) != wantBridge {
 					if werr := writeAtomicFile(bridgePath, []byte(wantBridge), 0o644, 0o755); werr != nil {
 						return changed, werr
@@ -639,19 +641,15 @@ func forEachNginxStatement(conf string, fn func(tokens []nginxToken) bool) {
 }
 
 func (m *HostManager) shouldUseConfDBridge(mainContent string) bool {
-	info, err := os.Stat(m.cfg.ConfDDir)
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	confDSlash := strings.TrimRight(filepath.ToSlash(m.cfg.ConfDDir), "/")
 	found := false
 	forEachNginxStatement(mainContent, func(tokens []nginxToken) bool {
 		if len(tokens) >= 2 && !tokens[0].quoted && tokens[0].val == "include" {
-			inc := filepath.ToSlash(tokens[1].val)
-			if strings.Contains(inc, confDSlash+"/") || strings.Contains(inc, "conf.d/") {
-				found = true
-				return true
+			pattern := filepath.FromSlash(tokens[1].val)
+			if !filepath.IsAbs(pattern) {
+				pattern = filepath.Join(filepath.Dir(m.cfg.MainConfigPath), pattern)
 			}
+			found, _ = filepath.Match(pattern, m.httpBridgePath())
+			return found
 		}
 		return false
 	})

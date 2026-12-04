@@ -1689,6 +1689,117 @@ func applyNginxTestFrame(t *testing.T, cl *Client, frame protocol.SyncDesiredSta
 	}
 }
 
+func TestClient_NginxColdStartKeepsUnchangedProxyRunning(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux Nginx and systemctl command shims")
+	}
+	for _, tc := range []struct {
+		name        string
+		invalidHost bool
+		staleDigest bool
+		removeRule  bool
+		disableLast bool
+	}{
+		{name: "NoReload"},
+		{name: "InvalidHostConfig", invalidHost: true},
+		{name: "CorrectStaleDigest", staleDigest: true},
+		{name: "LegacyRemoveBlacklistRule", removeRule: true},
+		{name: "LegacyDisableLastSite", disableLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			managed := filepath.Join(dir, "managed")
+			write := func(path, content string, mode os.FileMode) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			nginxBin := filepath.Join(dir, "nginx")
+			commandLog := filepath.Join(dir, "nginx.log")
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("NGINX_TEST_COMMAND_LOG", commandLog)
+			write(filepath.Join(dir, "systemctl"), "#!/bin/sh\ntest \"$*\" = 'is-active --quiet nginx'\n", 0o755)
+			write(nginxBin, `#!/bin/sh
+printf '%s\n' "$*" >> "$NGINX_TEST_COMMAND_LOG"
+if [ "$3" = -t ] && grep -q invalid_host_directive "$2"; then
+	echo invalid_host_directive >&2
+	exit 1
+fi
+`, 0o755)
+			mainConf := filepath.Join(dir, "nginx.conf")
+			mainContent := fmt.Sprintf("events {}\nhttp {\n# BEGIN EDGELINK MANAGED HTTP\ninclude %s/http/*.conf;\n# END EDGELINK MANAGED HTTP\n}\n", managed)
+			if tc.invalidHost {
+				mainContent += "invalid_host_directive;\n"
+			}
+			write(mainConf, mainContent, 0o644)
+			const siteName = "site.conf"
+			allowed := &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{Name: siteName, Content: "server {}\n"}}}
+			blocked := &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{Name: siteName, Content: "server { deny 192.0.2.1; }\n"}}}
+			active, desired, saved := allowed, allowed, allowed
+			switch {
+			case tc.staleDigest:
+				active, desired = blocked, blocked
+			case tc.removeRule:
+				active = blocked
+			case tc.disableLast:
+				desired, saved = nil, nil
+			}
+			sitePath := filepath.Join(managed, "http", siteName)
+			write(sitePath, active.Sites[0].Content, 0o644)
+			onDisk := LocalState{AppliedVersion: 1, NginxSHA256: nginx.HashDesiredNginx(saved)}
+			raw, err := json.Marshal(onDisk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(dir, "state.json")
+			write(statePath, string(raw), 0o600)
+
+			drv, fw, tunnels := &mockDriver{}, &mockFirewallMgr{}, &mockTunnelManager{}
+			no := false
+			cl, err := NewClient(Config{
+				ServerURL: "http://127.0.0.1:1", MachineToken: "test-machine", StatePath: statePath,
+				Nginx:    nginx.NewHostManager(nginx.Config{NginxBin: nginxBin, MainConfigPath: mainConf, ManagedDir: managed, AutoInstall: &no}),
+				Firewall: fw, Tunnel: tunnels,
+			}, drv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cl.loadState(); err != nil {
+				t.Fatal(err)
+			}
+			cl.setActiveConn(nil, make(chan []byte, 1))
+			res := applyNginxTestFrame(t, cl, protocol.SyncDesiredStatePayload{
+				DesiredVersion: 2, Nginx: desired, Singbox: &protocol.DesiredSingbox{ConfigJSON: json.RawMessage(`{"inbounds":[]}`)},
+				PortHops: []protocol.DesiredPortHop{{TargetPort: 8443}}, Tunnels: []protocol.DesiredTunnel{{ID: "test-tunnel"}},
+			})
+			if res.Status != "applied" || res.AppliedVersion != 2 || drv.applyCalls != 1 || len(fw.calls) != 1 || tunnels.reconcileCalls != 1 {
+				t.Fatalf("proxy apply: %+v, sing-box=%d port hops=%d tunnels=%d", res, drv.applyCalls, len(fw.calls), tunnels.reconcileCalls)
+			}
+			commands, cmdErr := os.ReadFile(commandLog)
+			if tc.removeRule || tc.disableLast {
+				data, err := os.ReadFile(sitePath)
+				if res.Steps["nginx"].Status != "ok" || cmdErr != nil || !strings.Contains(string(commands), " -s reload") ||
+					(tc.removeRule && (err != nil || string(data) != allowed.Sites[0].Content)) || (tc.disableLast && !os.IsNotExist(err)) {
+					t.Fatalf("expected stale Nginx to be reconciled: result=%+v, commands=%q, site=%q (err=%v)", res, commands, data, err)
+				}
+			} else if res.Steps["nginx"].Status != "skipped" || !os.IsNotExist(cmdErr) {
+				t.Fatalf("matching Nginx must skip validation and reload: result=%+v commands=%q (err=%v)", res, commands, cmdErr)
+			}
+			data, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, &onDisk); err != nil || onDisk.NginxSHA256 != nginx.HashDesiredNginx(desired) {
+				t.Fatalf("expected disk digest to match desired Nginx: %+v (err=%v)", onDisk, err)
+			}
+		})
+	}
+}
+
 func TestClient_NginxOnlyMachineAndClearSHA(t *testing.T) {
 	hub := newMockHub(t)
 	dir := t.TempDir()

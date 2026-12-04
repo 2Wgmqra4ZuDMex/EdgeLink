@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,148 @@ import (
 	"edgelink/internal/pkg/crypto"
 	"edgelink/internal/pkg/protocol"
 )
+
+type pausedMachineSaveBody struct {
+	io.Reader
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (b *pausedMachineSaveBody) Read(p []byte) (int, error) {
+	if b.started != nil {
+		close(b.started)
+		b.started = nil
+		<-b.resume
+	}
+	return b.Reader.Read(p)
+}
+
+func TestAPI_MachineSaveConcurrentWithNginxChanges(t *testing.T) {
+	for _, scenario := range []string{"one_blacklist_entry", "two_blacklist_entries", "site_edit"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			srv, st, _, _ := newTestAPIServer(t, "/ops")
+			admin, _ := bootstrapAndLogin(t, srv)
+			auth := map[string]string{"Authorization": "Bearer " + admin}
+			const token = "machine-save-test-token"
+			machine := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token)}
+			if err := st.CreateMachine(ctx, machine); err != nil {
+				t.Fatal(err)
+			}
+			site := &domain.NginxConfig{MachineID: machine.ID, Kind: domain.NginxKindHTTPSite, TemplateID: "http_decoy", Name: "site",
+				Domains: []string{"site.invalid"}, ListenPorts: []int{80}, Enabled: true, TemplateVarsJSON: `{"root_dir":"/srv/decoy"}`}
+			if err := st.CreateNginxConfig(ctx, site); err != nil {
+				t.Fatal(err)
+			}
+			ts := httptest.NewServer(srv)
+			defer ts.Close()
+			ws, _, err := websocket.DefaultDialer.Dial(toWSURL(ts.URL, "/agent/ws"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Close()
+			readFrame := func(want string) *protocol.Envelope {
+				t.Helper()
+				_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, raw, err := ws.ReadMessage()
+				if err != nil {
+					t.Fatalf("expected %s: %v", want, err)
+				}
+				env, err := protocol.DecodeEnvelope(raw)
+				if err != nil || env.Type != want {
+					t.Fatalf("expected %s: %v, %v", want, env, err)
+				}
+				return env
+			}
+			send := func(kind string, payload any) {
+				t.Helper()
+				env, err := protocol.NewEnvelope(kind, machine.ID, payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := ws.WriteJSON(env); err != nil {
+					t.Fatal(err)
+				}
+			}
+			version := machine.DesiredVersion
+			send(protocol.TypeAuthHello, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: version})
+			readFrame(protocol.TypeAuthWelcome)
+			body := &pausedMachineSaveBody{Reader: strings.NewReader(`{"dns_mode":"unbound_local"}`), started: make(chan struct{}), resume: make(chan struct{})}
+			started := body.started
+			req := httptest.NewRequest(http.MethodPut, "/ops/api/machines/"+machine.ID, body)
+			req.Header.Set("Authorization", auth["Authorization"])
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { srv.ServeHTTP(rec, req); close(done) }()
+			defer func() {
+				if body.resume != nil {
+					close(body.resume)
+					<-done
+				}
+			}()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("machine save did not reach the request body")
+			}
+			expectNext := func() protocol.SyncDesiredStatePayload {
+				t.Helper()
+				version++
+				payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](readFrame(protocol.TypeSyncDesiredState))
+				if err != nil || payload.DesiredVersion != version {
+					t.Fatalf("want dispatched version %d, got %d, %v", version, payload.DesiredVersion, err)
+				}
+				return payload
+			}
+			base := "/ops/api/nginx-configs/" + site.ID
+			if scenario == "site_edit" {
+				if r := doReq(t, srv, http.MethodPut, base, map[string]string{"name": "updated site"}, auth); r.Code != 200 {
+					t.Fatalf("site save returned %d: %s", r.Code, r.Body)
+				}
+				expectNext()
+			} else {
+				addresses := []string{"192.0.2.1"}
+				if scenario == "two_blacklist_entries" {
+					addresses = append(addresses, "192.0.2.2")
+				}
+				for _, addr := range addresses {
+					if r := doReq(t, srv, http.MethodPost, base+"/blacklist", map[string]string{"address": addr, "machine_id": machine.ID}, auth); r.Code != 200 {
+						t.Fatalf("blacklist save returned %d: %s", r.Code, r.Body)
+					}
+					expectNext()
+				}
+			}
+			send(protocol.TypeApplyResult, protocol.ApplyResultPayload{Status: "applied", DesiredVersion: version, AppliedVersion: version})
+			for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+				stored, err := st.GetMachine(ctx, machine.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stored.AppliedVersion == version {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("latest apply result was not persisted")
+				}
+			}
+			acked := version
+			close(body.resume)
+			<-done
+			body.resume = nil
+			var saved domain.Machine
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &saved) != nil || saved.AppliedVersion != acked || saved.DesiredVersion != acked+1 {
+				t.Errorf("expected saved version %d, applied %d, got HTTP %d and versions %d/%d", acked+1, acked, rec.Code, saved.DesiredVersion, saved.AppliedVersion)
+			}
+			if payload := expectNext(); payload.DNS == nil || payload.DNS.Mode != "unbound_local" {
+				t.Fatalf("machine save did not dispatch its DNS change: %+v", payload.DNS)
+			}
+			stored, err := st.GetMachine(ctx, machine.ID)
+			if err != nil || stored.DesiredVersion != version || stored.AppliedVersion != acked {
+				t.Fatalf("expected stored version %d, applied %d: %+v, %v", version, acked, stored, err)
+			}
+		})
+	}
+}
 
 func TestAPI_NginxBlacklistRuntimeRegressions(t *testing.T) {
 	for _, scenario := range []string{"cold_start_rollback", "legacy_rollback_without_steps", "partial_apply_without_rollback_proof", "nginx_rollback_failed", "compile_failure_and_inbound_guard", "historical_remove_and_readd", "skipped_nginx_only_reports_whole_machine"} {

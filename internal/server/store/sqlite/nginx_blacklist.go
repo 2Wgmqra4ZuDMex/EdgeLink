@@ -343,6 +343,11 @@ func (s *Store) ChangeNginxBlacklist(ctx context.Context, siteID string, change 
 	if err != nil {
 		return "", err
 	}
+	if machineID != "" {
+		if err := bumpNginxDesiredVersion(ctx, tx, machineID); err != nil {
+			return "", err
+		}
+	}
 	return machineID, tx.Commit()
 }
 
@@ -383,9 +388,6 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 		return "", err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE nginx_configs SET template_vars_json = ?, version = version + 1, updated_at = ? WHERE id = ?`, vars, toUnixNano(now), siteID); err != nil {
-		return "", err
-	}
-	if err := bumpNginxDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
 		return "", err
 	}
 	if change.Remove {
@@ -436,14 +438,19 @@ func (s *Store) ExpireNginxBlacklist(ctx context.Context, now time.Time) ([]stri
 			return nil, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
 	out := make([]string, 0, len(machines))
 	for id := range machines {
 		out = append(out, id)
 	}
 	slices.Sort(out)
+	for _, machineID := range out {
+		if err := bumpNginxDesiredVersion(ctx, tx, machineID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

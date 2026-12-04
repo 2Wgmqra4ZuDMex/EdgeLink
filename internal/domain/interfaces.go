@@ -23,7 +23,9 @@ type Store interface {
 	GetMachineByTokenHash(ctx context.Context, tokenHash string) (*Machine, error)
 	ListMachines(ctx context.Context) ([]Machine, error)
 	UpdateMachine(ctx context.Context, m *Machine) error
+	UpdateMachineConfiguration(ctx context.Context, m *Machine) error
 	DeleteMachine(ctx context.Context, id string) error
+	UpdateMachineCapabilitiesAndStatus(ctx context.Context, id, capabilitiesJSON string, status MachineStatus, lastSeenAt time.Time) error
 	UpdateMachineStatusAndTelemetry(ctx context.Context, id string, status MachineStatus, telemetryJSON string, lastSeenAt time.Time, lastError string) error
 	BumpMachineDesiredVersion(ctx context.Context, id string) (int64, error)
 	BumpAllMachinesDesiredVersion(ctx context.Context) error

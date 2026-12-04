@@ -203,10 +203,6 @@ type statusUpdaterStore interface {
 	UpdateMachineStatus(ctx context.Context, id string, status domain.MachineStatus, lastSeenAt time.Time) error
 }
 
-type capabilitiesUpdaterStore interface {
-	UpdateMachineCapabilitiesAndStatus(ctx context.Context, id, capabilitiesJSON string, status domain.MachineStatus, lastSeenAt time.Time) error
-}
-
 type detailedTrafficStore interface {
 	RecordTrafficBatchDetailed(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []domain.TrafficUsageRecord) (bool, []string, error)
 }
@@ -807,21 +803,8 @@ func (h *Hub) persistAuthHelloMachineState(machineID string, hello protocol.Auth
 	}
 
 	now := time.Now().UTC()
-	if cu, ok := h.store.(capabilitiesUpdaterStore); ok {
-		if err := cu.UpdateMachineCapabilitiesAndStatus(ctx, machineID, string(capBytes), domain.MachineStatusOnline, now); err == nil {
-			return
-		}
-	}
-
-	m, err := h.store.GetMachine(ctx, machineID)
-	if err != nil || m == nil {
-		return
-	}
-	m.CapabilitiesJSON = string(capBytes)
-	m.Status = domain.MachineStatusOnline
-	m.LastSeenAt = &now
-	if err := h.store.UpdateMachine(ctx, m); err != nil {
-		_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOnline, m.TelemetryJSON, now, m.LastError)
+	if err := h.store.UpdateMachineCapabilitiesAndStatus(ctx, machineID, string(capBytes), domain.MachineStatusOnline, now); err != nil {
+		h.logger.Printf("hub: record auth capabilities for %s: %v", machineID, err)
 	}
 }
 

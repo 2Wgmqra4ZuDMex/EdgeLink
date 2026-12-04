@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +33,84 @@ func (n *recordingNotifier) snapshot() []string {
 	out := make([]string, len(n.calls))
 	copy(out, n.calls)
 	return out
+}
+
+type desiredVersionNotifier struct {
+	store    *sqlite.Store
+	versions []int64
+}
+
+func (n *desiredVersionNotifier) NotifyMachine(ctx context.Context, machineID string) error {
+	machine, err := n.store.GetMachine(ctx, machineID)
+	if err != nil {
+		return err
+	}
+	n.versions = append(n.versions, machine.DesiredVersion)
+	return nil
+}
+
+func TestSchedulerTick_BatchesBlacklistExpiryVersionsPerMachine(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		userExpiry bool
+		want       []int64
+	}{
+		{name: "blacklist_only", want: []int64{4}},
+		{name: "with_user_expiry", userExpiry: true, want: []int64{4, 5}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, err := sqlite.Open(filepath.Join(t.TempDir(), "blacklist-expiry.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken("expiry-test-token")}
+			must(st.CreateMachine(ctx, m))
+			expires := time.Now().UTC().Add(time.Hour)
+			for index, addr := range []string{"192.0.2.1", "192.0.2.2"} {
+				site := &domain.NginxConfig{MachineID: m.ID, Kind: domain.NginxKindHTTPSite, TemplateID: "http_decoy",
+					Name: addr, Domains: []string{[]string{"a.invalid", "b.invalid"}[index]}, ListenPorts: []int{80}, Enabled: true,
+					TemplateVarsJSON: `{"root_dir":"/srv/decoy"}`}
+				must(st.CreateNginxConfig(ctx, site))
+				_, err := st.ChangeNginxBlacklist(ctx, site.ID, domain.NginxBlacklistChange{Address: addr, ExpiresAt: &expires})
+				must(err)
+			}
+			if scenario.userExpiry {
+				in := &domain.Inbound{MachineID: m.ID, Tag: "in", Protocol: domain.ProtocolVLESS, ListenPort: 443, Enabled: true}
+				must(st.CreateInbound(ctx, in))
+				node := &domain.Node{Name: "node", InboundID: in.ID, ServerAddr: "example.com", ServerPort: 443, Visible: true}
+				must(st.CreateNode(ctx, node))
+				group := &domain.UserGroup{Name: "users"}
+				must(st.CreateUserGroup(ctx, group))
+				must(st.SetGroupNodes(ctx, group.ID, []string{node.ID}))
+				must(st.CreateUser(ctx, &domain.User{Username: "expiring", GroupID: group.ID, ExpiredAt: &expires}))
+			}
+			notifier := &desiredVersionNotifier{store: st}
+			scheduler := lifecycle.NewScheduler(st, notifier)
+			_, _, err = scheduler.Tick(ctx, expires.Add(time.Second))
+			must(err)
+			if !slices.Equal(notifier.versions, scenario.want) {
+				t.Errorf("notified versions = %v, want %v", notifier.versions, scenario.want)
+			}
+			stored, err := st.GetMachine(ctx, m.ID)
+			must(err)
+			if stored.DesiredVersion != scenario.want[len(scenario.want)-1] {
+				t.Errorf("stored version = %d, want %d", stored.DesiredVersion, scenario.want[len(scenario.want)-1])
+			}
+			_, _, err = scheduler.Tick(ctx, expires.Add(2*time.Second))
+			must(err)
+			if len(notifier.versions) != len(scenario.want) {
+				t.Errorf("repeat tick sent a notification: %v", notifier.versions)
+			}
+		})
+	}
 }
 
 func TestResolveAndValidateTimezone(t *testing.T) {

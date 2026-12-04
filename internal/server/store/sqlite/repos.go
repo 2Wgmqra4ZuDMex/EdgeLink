@@ -375,7 +375,7 @@ func (s *Store) ListMachines(ctx context.Context) ([]domain.Machine, error) {
 	return out, nil
 }
 
-func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
+func normalizeMachineUpdate(m *domain.Machine) error {
 	if m == nil || m.ID == "" || strings.TrimSpace(m.Name) == "" || strings.TrimSpace(m.TokenHash) == "" {
 		return fmt.Errorf("%w: machine id, name, and token_hash are required", domain.ErrInvalidInput)
 	}
@@ -401,12 +401,19 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 		m.Status = domain.MachineStatusOffline
 	}
 	m.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
+	if err := normalizeMachineUpdate(m); err != nil {
+		return err
+	}
 
 	const q = `
 		UPDATE machines SET
 			name = ?, region = ?, public_ip = ?, network_mode = ?, edge_443_mode = ?,
 			dns_mode = ?, dns_settings_json = ?, net_tune_profile = ?, ops_ssh_enabled = ?, token_hash = ?, status = ?,
-			capabilities_json = ?, desired_version = ?, applied_version = ?, last_error = ?,
+			capabilities_json = ?, last_error = ?,
 			last_seen_at = ?, telemetry_json = ?, updated_at = ?
 		WHERE id = ?`
 	res, err := s.writeDB.ExecContext(
@@ -423,8 +430,6 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 		m.TokenHash,
 		string(m.Status),
 		m.CapabilitiesJSON,
-		m.DesiredVersion,
-		m.AppliedVersion,
 		m.LastError,
 		nullTimeToInt64(m.LastSeenAt),
 		m.TelemetryJSON,
@@ -435,6 +440,28 @@ func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
 		return translateErr(err, false)
 	}
 	return checkRowsAffected(res)
+}
+
+// UpdateMachineConfiguration saves administrator-controlled settings and
+// allocates their version without writing back a snapshot of edge state.
+func (s *Store) UpdateMachineConfiguration(ctx context.Context, m *domain.Machine) error {
+	if err := normalizeMachineUpdate(m); err != nil {
+		return err
+	}
+	row := s.writeDB.QueryRowContext(ctx, `UPDATE machines SET
+		name = ?, region = ?, public_ip = ?, network_mode = ?, edge_443_mode = ?,
+		dns_mode = ?, dns_settings_json = ?, net_tune_profile = ?, ops_ssh_enabled = ?,
+		desired_version = desired_version + 1, updated_at = ?
+		WHERE id = ? RETURNING `+machineSelectCols,
+		m.Name, m.Region, m.PublicIP, string(m.NetworkMode), string(m.Edge443Mode),
+		string(m.DNSMode), m.DNSSettingsJSON, string(m.NetTuneProfile), boolToInt(m.OpsSSHEnabled),
+		toUnixNano(m.UpdatedAt), m.ID)
+	updated, err := scanMachine(row)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	*m = *updated
+	return nil
 }
 
 func (s *Store) DeleteMachine(ctx context.Context, id string) error {

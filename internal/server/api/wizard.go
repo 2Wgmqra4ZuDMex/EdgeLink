@@ -35,7 +35,37 @@ const (
 	wizardTemplateNatReverseLanding    = "nat_reverse_landing"
 )
 
-var wizardCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+// Special-purpose prefixes unsuitable for an automatically selected QUIC entry.
+var wizardQUICSpecialPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("100:0:0:1::/64"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("5f00::/16"),
+}
+
+// IANA marks these subprefixes of 2001::/23 as globally reachable.
+var wizardQUICGlobalIPv6Exceptions = []netip.Prefix{
+	netip.MustParsePrefix("2001:1::1/128"),
+	netip.MustParsePrefix("2001:1::2/128"),
+	netip.MustParsePrefix("2001:1::3/128"),
+	netip.MustParsePrefix("2001:3::/32"),
+	netip.MustParsePrefix("2001:4:112::/48"),
+	netip.MustParsePrefix("2001:20::/28"),
+	netip.MustParsePrefix("2001:30::/28"),
+}
 
 var (
 	wizardDNSLabelRe        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -1617,7 +1647,7 @@ func (s *Server) planNatReverseLanding(ctx context.Context, req wizardRequest, h
 		if endpoint == "" {
 			ip, parseErr := netip.ParseAddr(strings.TrimSpace(entryMach.PublicIP))
 			ip = ip.Unmap()
-			if parseErr != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() || wizardCGNATPrefix.Contains(ip) {
+			if parseErr != nil || !isWizardQUICPublicIP(ip) {
 				return fmt.Errorf("%w: 入口边缘服务器的公网地址无法自动用于 QUIC 回连，请填写直连域名或完整端点", domain.ErrInvalidInput)
 			}
 			entryHost = ip.String()
@@ -2559,6 +2589,15 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 // ============================================================================
 // Helpers: RFC 6125 Matching, Inbound Builders, Collision & Origin Helpers
 // ============================================================================
+
+func isWizardQUICPublicIP(ip netip.Addr) bool {
+	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	contains := func(prefix netip.Prefix) bool { return prefix.Contains(ip) }
+	return !slices.ContainsFunc(wizardQUICSpecialPrefixes, contains) ||
+		slices.ContainsFunc(wizardQUICGlobalIPv6Exceptions, contains)
+}
 
 func (s *Server) selectWizardTunnelCertificate(ctx context.Context, endpoint string) (*string, error) {
 	_, address, ok := strings.Cut(endpoint, "://")

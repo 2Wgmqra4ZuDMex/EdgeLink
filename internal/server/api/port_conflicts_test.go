@@ -3001,7 +3001,7 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 	ap := srv.AdminPath()
 	ctx := context.Background()
 
-	entryMach := createNATTestMachine(t, srv, authHdr, "Entry-WizParity", "203.0.113.71", "public")
+	entryMach := createNATTestMachine(t, srv, authHdr, "Entry-WizParity", "1.1.1.1", "public")
 	targetMach := createNATTestMachine(t, srv, authHdr, "Target-WizParity", "", "nat_reverse")
 	reportSalamanderReady(t, srv, st, entryMach, targetMach)
 
@@ -3025,7 +3025,7 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 		"entry_machine_id":      entryMach.ID,
 		"target_machine_id":     targetMach.ID,
 		"transport":             "quic_mux",
-		"entry_listen_endpoint": "quic://203.0.113.71:51820",
+		"entry_listen_endpoint": "quic://1.1.1.1:51820",
 		"entry_local_port":      18701,
 		"target_inbound_id":     targetInb.ID,
 		"obfs_type":             "salamander",
@@ -3045,7 +3045,7 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 		"tunnel": map[string]any{
 			"name":                  "wiz-quic-col",
 			"transport":             "quic_mux",
-			"entry_listen_endpoint": "quic://203.0.113.71:51820",
+			"entry_listen_endpoint": "quic://1.1.1.1:51820",
 			"entry_local_port":      18702,
 		},
 		"entry_forward": map[string]any{
@@ -3070,7 +3070,7 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 		"tunnel": map[string]any{
 			"name":                  "wiz-wg-col",
 			"transport":             "wireguard",
-			"entry_listen_endpoint": "203.0.113.71:51820",
+			"entry_listen_endpoint": "1.1.1.1:51820",
 			"entry_local_port":      18703,
 		},
 		"entry_forward": map[string]any{
@@ -3104,8 +3104,8 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 	}
 	var wgAutoResp wizardProvisionResponse
 	mustUnmarshalPortConflictJSON(t, wgAutoRec.Body.Bytes(), &wgAutoResp)
-	if wgAutoResp.ReverseTunnel == nil || wgAutoResp.ReverseTunnel.EntryListenEndpoint != "203.0.113.71:51821" {
-		t.Fatalf("auto-allocated wireguard endpoint = %+v, want 203.0.113.71:51821", wgAutoResp.ReverseTunnel)
+	if wgAutoResp.ReverseTunnel == nil || wgAutoResp.ReverseTunnel.EntryListenEndpoint != "1.1.1.1:51821" {
+		t.Fatalf("auto-allocated wireguard endpoint = %+v, want 1.1.1.1:51821", wgAutoResp.ReverseTunnel)
 	}
 
 	// 4. Add Hysteria2 inbound with port_hopping 29443-29445 on Entry, then test quic_mux vs port_hopping (409) & auto-alloc (skips to 29446).
@@ -3145,7 +3145,7 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 		"tunnel": map[string]any{
 			"name":                  "wiz-quic-hop-col",
 			"transport":             "quic_mux",
-			"entry_listen_endpoint": "quic://203.0.113.71:29444",
+			"entry_listen_endpoint": "quic://1.1.1.1:29444",
 			"entry_local_port":      18705,
 		},
 		"entry_forward": map[string]any{
@@ -3178,8 +3178,8 @@ func TestPortConflicts_WizardNatReverseQUICAndWireGuardParity(t *testing.T) {
 	}
 	var quicAutoResp wizardProvisionResponse
 	mustUnmarshalPortConflictJSON(t, quicAutoRec.Body.Bytes(), &quicAutoResp)
-	if quicAutoResp.ReverseTunnel == nil || quicAutoResp.ReverseTunnel.EntryListenEndpoint != "quic://203.0.113.71:29446" {
-		t.Fatalf("auto-allocated quic_mux endpoint = %+v, want quic://203.0.113.71:29446", quicAutoResp.ReverseTunnel)
+	if quicAutoResp.ReverseTunnel == nil || quicAutoResp.ReverseTunnel.EntryListenEndpoint != "quic://1.1.1.1:29446" {
+		t.Fatalf("auto-allocated quic_mux endpoint = %+v, want quic://1.1.1.1:29446", quicAutoResp.ReverseTunnel)
 	}
 
 	entryTunnels, err := st.ListReverseTunnelsByMachine(ctx, entryMach.ID)

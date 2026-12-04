@@ -30,7 +30,7 @@ func TestWizardQUICReservesForwardPortAndWarnsWithoutTrustedCertificate(t *testi
 	srv, _, _, token := newNATTestEnv(t, nil)
 	auth := map[string]string{"Authorization": "Bearer " + token}
 	path := srv.AdminPath() + "/api/wizard/"
-	entry := createNATTestMachine(t, srv, auth, "Entry-Wizard-QUIC", "203.0.113.71", "public")
+	entry := createNATTestMachine(t, srv, auth, "Entry-Wizard-QUIC", "1.1.1.1", "public")
 	ctx := context.Background()
 	issued, err := cert.GenerateSelfSigned([]string{"*.example.com"}, 30)
 	if err != nil {
@@ -57,7 +57,7 @@ func TestWizardQUICReservesForwardPortAndWarnsWithoutTrustedCertificate(t *testi
 	}
 	request["tunnel"] = map[string]any{"transport": "quic_mux", "entry_local_port": 29443}
 	out := preview(t)
-	if out.ReverseTunnel.EntryListenEndpoint != "quic://203.0.113.71:29444" || len(out.Warnings) == 0 || out.ReverseTunnel.CertificateID != nil {
+	if out.ReverseTunnel.EntryListenEndpoint != "quic://1.1.1.1:29444" || len(out.Warnings) == 0 || out.ReverseTunnel.CertificateID != nil {
 		t.Fatalf("expected reserved port and self-signed warning, got endpoint %s and %d warnings", out.ReverseTunnel.EntryListenEndpoint, len(out.Warnings))
 	}
 	for _, endpoint := range []string{"quic://example.com:29444", "quic://a.b.example.com:29444"} {
@@ -87,13 +87,13 @@ func TestWizardQUICUsesDirectEntryAddress(t *testing.T) {
 	srv, _, _, token := newNATTestEnv(t, nil)
 	auth := map[string]string{"Authorization": "Bearer " + token}
 	endpoint := srv.AdminPath() + "/api/wizard/preview"
-	entry := createNATTestMachine(t, srv, auth, "Direct-Entry", "203.0.113.71", "public")
+	entry := createNATTestMachine(t, srv, auth, "Direct-Entry", "8.8.8.8", "public")
 	noIP := createNATTestMachine(t, srv, auth, "Entry-Without-IP", "", "public")
 	for _, tc := range []struct {
 		name, machine, input, want string
 		code                       int
 	}{
-		{"separate subscription hostname", entry.ID, "", "quic://203.0.113.71:29443", http.StatusOK},
+		{"separate subscription hostname", entry.ID, "", "quic://8.8.8.8:29443", http.StatusOK},
 		{"explicit direct hostname", entry.ID, "entry.example.com", "quic://entry.example.com:29443", http.StatusOK},
 		{"explicit endpoint without public IP", noIP.ID, "quic://entry.example.com:52443", "quic://entry.example.com:52443", http.StatusOK},
 		{"reject subscription fallback", noIP.ID, "", "", http.StatusBadRequest},
@@ -134,13 +134,30 @@ func TestWizardQUICValidatesAutomaticallySelectedPublicIP(t *testing.T) {
 		{name: "link local", publicIP: "fe80::1"},
 		{name: "unspecified", publicIP: "0.0.0.0"},
 		{name: "CGNAT", publicIP: "100.127.255.254"},
+		{name: "this network IPv4", publicIP: "0.0.0.1"},
+		{name: "IPv4 protocol assignments", publicIP: "192.0.0.8"},
+		{name: "TEST-NET-1", publicIP: "192.0.2.1"},
+		{name: "TEST-NET-2", publicIP: "198.51.100.1"},
+		{name: "TEST-NET-3", publicIP: "203.0.113.71"},
+		{name: "IPv4-mapped TEST-NET-3", publicIP: "::ffff:203.0.113.71"},
+		{name: "IPv4 benchmarking", publicIP: "198.19.255.254"},
+		{name: "IPv4 reserved", publicIP: "240.0.0.1"},
+		{name: "IPv6 documentation", publicIP: "2001:db8::1"},
+		{name: "additional IPv6 documentation", publicIP: "3fff::1"},
+		{name: "IPv6 discard only", publicIP: "100::1"},
+		{name: "IPv6 benchmarking", publicIP: "2001:2::1"},
+		{name: "deprecated ORCHID", publicIP: "2001:10::1"},
+		{name: "unassigned IPv6 protocol space", publicIP: "2001:1ff::1"},
+		{name: "local IPv6 translation", publicIP: "64:ff9b:1::1"},
 		{name: "multicast", publicIP: "ff02::1"},
 		{name: "broadcast", publicIP: "255.255.255.255"},
 		{name: "hostname in machine address", publicIP: "entry.example.com"},
 		{name: "public IPv4", publicIP: "8.8.8.8", want: "quic://8.8.8.8:29443"},
-		{name: "public IPv6", publicIP: "2606:4700::1111", want: "quic://[2606:4700::1111]:29443"},
+		{name: "public IPv6", publicIP: "2606:4700:4700::1111", want: "quic://[2606:4700:4700::1111]:29443"},
+		{name: "global exception within IPv6 protocol space", publicIP: "2001:3::1", want: "quic://[2001:3::1]:29443"},
 		{name: "manual hostname", publicIP: "192.168.11.23", input: "entry.example.com", want: "quic://entry.example.com:29443"},
 		{name: "manual private endpoint", publicIP: "192.168.11.23", input: "quic://192.168.11.24:52443", want: "quic://192.168.11.24:52443"},
+		{name: "manual reserved endpoint", publicIP: "203.0.113.71", input: "quic://192.0.2.1:52443", want: "quic://192.0.2.1:52443"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := createNATTestMachine(t, srv, auth, tc.name, tc.publicIP, "public")

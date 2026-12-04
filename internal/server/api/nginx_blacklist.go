@@ -15,9 +15,11 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 	case http.MethodGet:
 	case http.MethodPost, http.MethodDelete:
 		var request struct {
-			Address   string     `json:"address"`
-			Note      string     `json:"note"`
-			ExpiresAt *time.Time `json:"expires_at"`
+			MachineID   string     `json:"machine_id"`
+			SiteVersion *int64     `json:"site_version"`
+			Address     string     `json:"address"`
+			Note        string     `json:"note"`
+			ExpiresAt   *time.Time `json:"expires_at"`
 		}
 		if err := decodeJSONBody(r, &request); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -29,6 +31,7 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 			return
 		}
 		machineID, err := s.store.ChangeNginxBlacklist(ctx, siteID, domain.NginxBlacklistChange{
+			MachineID: request.MachineID, SiteVersion: request.SiteVersion,
 			Address: request.Address, Actor: actor, Note: note, ExpiresAt: request.ExpiresAt,
 			Remove: r.Method == http.MethodDelete,
 		})
@@ -49,5 +52,6 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 		writeDomainError(w, err)
 		return
 	}
+	view.MachineUp = s.hub != nil && s.hub.IsMachineConnected(view.MachineID)
 	writeJSON(w, http.StatusOK, view)
 }

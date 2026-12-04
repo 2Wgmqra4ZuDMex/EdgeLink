@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +14,48 @@ import (
 
 	"edgelink/internal/domain"
 )
+
+const maxNginxBlacklistEntries = 200
+
+// UnmarshalJSON follows the compiler's struct decoding order, including case
+// aliases, successive security objects and an explicit null resetting the policy.
+type nginxPolicyFields map[string]json.RawMessage
+
+func (fields *nginxPolicyFields) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		*fields = nil
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return domain.ErrInvalidInput
+	}
+	if *fields == nil {
+		*fields = make(nginxPolicyFields)
+	}
+	for decoder.More() {
+		name, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+		key := name.(string)
+		switch folded := strings.ToLower(key); folded {
+		case "ip_blacklist", "ip_whitelist", "access_log_enabled", "rate_limit_rps", "rate_limit_burst", "max_conns_per_ip", "block_bad_bots", "block_sensitive_paths":
+			key = folded
+			// Null is ignored by the compiler for scalar fields.
+			if folded != "ip_blacklist" && folded != "ip_whitelist" && bytes.Equal(value, []byte("null")) {
+				continue
+			}
+		}
+		(*fields)[key] = value
+	}
+	_, err := decoder.Token()
+	return err
+}
 
 func applyMigrationV9NginxBlacklist(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `
@@ -56,10 +99,14 @@ func readNginxBlacklistPolicy(cfg *domain.NginxConfig) (nginxBlacklistPolicy, er
 		if err := json.Unmarshal([]byte(raw), &p.vars); err != nil {
 			return p, domain.ErrInvalidInput
 		}
-	}
-	if raw := p.vars["security"]; len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &p.security); err != nil {
+		var typed struct {
+			Security nginxPolicyFields `json:"security"`
+		}
+		if err := json.Unmarshal([]byte(raw), &typed); err != nil {
 			return p, domain.ErrInvalidInput
+		}
+		if typed.Security != nil {
+			p.security = typed.Security
 		}
 	}
 	for field, dest := range map[string]*[]string{"ip_blacklist": &p.deny, "ip_whitelist": &p.allow} {
@@ -73,6 +120,11 @@ func readNginxBlacklistPolicy(cfg *domain.NginxConfig) (nginxBlacklistPolicy, er
 }
 
 func (p nginxBlacklistPolicy) encode() (string, error) {
+	for key := range p.vars {
+		if strings.EqualFold(key, "security") {
+			delete(p.vars, key)
+		}
+	}
 	if len(p.deny) == 0 {
 		delete(p.security, "ip_blacklist")
 	} else {
@@ -101,6 +153,99 @@ func blacklistAddress(raw string) (string, netip.Prefix) {
 	return "", netip.Prefix{}
 }
 
+func blacklistAddresses(values []string) map[string]bool {
+	addresses := make(map[string]bool, len(values))
+	for _, raw := range values {
+		if address, _ := blacklistAddress(raw); address != "" {
+			addresses[address] = true
+		}
+	}
+	return addresses
+}
+
+func nginxBlacklistLimitError() error {
+	return fmt.Errorf("%w: 每个站点最多 %d 条黑名单，请先解除现有条目", domain.ErrConflict, maxNginxBlacklistEntries)
+}
+
+type blacklistPrefixIndex struct {
+	exact    map[netip.Prefix][]string
+	children map[netip.Prefix]string
+}
+
+func newBlacklistPrefixIndex(values []string) blacklistPrefixIndex {
+	index := blacklistPrefixIndex{make(map[netip.Prefix][]string), make(map[netip.Prefix]string)}
+	for _, raw := range values {
+		address, prefix := blacklistAddress(raw)
+		if !prefix.IsValid() || slices.Contains(index.exact[prefix], address) {
+			continue
+		}
+		index.exact[prefix] = append(index.exact[prefix], address)
+		for bits := prefix.Bits() - 1; bits >= 0; bits-- {
+			parent := netip.PrefixFrom(prefix.Addr(), bits).Masked()
+			if index.children[parent] != "" {
+				break // Earlier insertions also indexed every ancestor of this parent.
+			}
+			index.children[parent] = address
+		}
+	}
+	return index
+}
+
+func (index blacklistPrefixIndex) covering(prefix netip.Prefix, exclude string) string {
+	for bits := prefix.Bits(); bits >= 0; bits-- {
+		for _, value := range index.exact[netip.PrefixFrom(prefix.Addr(), bits).Masked()] {
+			if value != exclude {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+func (index blacklistPrefixIndex) overlap(prefix netip.Prefix, exclude string) string {
+	if value := index.covering(prefix, exclude); value != "" {
+		return value
+	}
+	return index.children[prefix]
+}
+
+func checkBlacklistReplacement(ctx context.Context, tx *sql.Tx, old, next *domain.NginxConfig, protect bool) error {
+	before, err := readNginxBlacklistPolicy(old)
+	if err != nil {
+		return err
+	}
+	after, err := readNginxBlacklistPolicy(next)
+	if err != nil {
+		return err
+	}
+	oldAddresses, newAddresses := blacklistAddresses(before.deny), blacklistAddresses(after.deny)
+	if len(newAddresses) > maxNginxBlacklistEntries {
+		for address := range newAddresses {
+			if !oldAddresses[address] {
+				return nginxBlacklistLimitError()
+			}
+		}
+	}
+	if !protect {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT address FROM nginx_blacklist_entries WHERE site_id = ?`, old.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var address string
+		if err := rows.Scan(&address); err != nil {
+			return err
+		}
+		if oldAddresses[address] != newAddresses[address] {
+			return fmt.Errorf("%w: 此次保存会修改已有黑名单，请刷新后用站点编辑器或黑名单重试", domain.ErrConflict)
+		}
+	}
+	return rows.Err()
+}
+
 func readBlacklistSite(ctx context.Context, tx *sql.Tx, siteID string) (*domain.NginxConfig, error) {
 	cfg, err := scanNginxConfig(tx.QueryRowContext(ctx, `SELECT `+nginxConfigSelectCols+` FROM nginx_configs WHERE id = ?`, siteID))
 	if err != nil {
@@ -123,6 +268,7 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 	if err != nil {
 		return view, err
 	}
+	view.MachineID, view.SiteVersion = cfg.MachineID, cfg.Version
 	policy, err := readNginxBlacklistPolicy(cfg)
 	if err != nil {
 		return view, err
@@ -139,10 +285,11 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 	}
 	view.MachineUp = online == string(domain.MachineStatusOnline)
 	view.AllowOnly = len(policy.allow) > 0
+	now := time.Now().UTC()
 	rows, err := tx.QueryContext(ctx, `SELECT address, actor, note, added_at, expires_at, removed_at, desired_version
 		FROM nginx_blacklist_entries WHERE site_id = ? AND
 		(removed_at IS NULL OR desired_version > ? OR removed_at >= ?) ORDER BY removed_at DESC, address`,
-		siteID, applied, toUnixNano(time.Now().Add(-24*time.Hour)))
+		siteID, applied, toUnixNano(now.Add(-24*time.Hour)))
 	if err != nil {
 		return view, err
 	}
@@ -183,6 +330,8 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 	if err := rows.Err(); err != nil {
 		return view, err
 	}
+	deny := newBlacklistPrefixIndex(policy.deny)
+	allow := newBlacklistPrefixIndex(policy.allow)
 	seen := make(map[string]bool)
 	for _, raw := range policy.deny {
 		address, prefix := blacklistAddress(raw)
@@ -191,24 +340,21 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 		}
 		seen[address] = true
 		entry, exists := metadata[address]
+		if entry.ExpiresAt != nil && !entry.ExpiresAt.After(now) {
+			view.ExpirationPending++
+		}
 		if !exists {
 			entry = domain.NginxBlacklistEntry{Address: address, Source: "historical", State: "unknown"}
 			if !cfg.Enabled {
 				entry.State = "site_disabled"
-			} else if desired > 0 && applied >= desired {
+			} else if desired > 0 && applied == desired {
 				entry.State = "applied"
 			}
 		}
-		for _, other := range policy.deny {
-			otherAddress, otherPrefix := blacklistAddress(other)
-			if otherAddress != address && otherPrefix.IsValid() && prefix.Overlaps(otherPrefix) && !slices.Contains(entry.OtherDenies, otherAddress) {
-				entry.OtherDenies = append(entry.OtherDenies, otherAddress)
-			}
+		if overlap := deny.overlap(prefix, address); overlap != "" {
+			entry.OtherDenies = []string{overlap}
 		}
-		entry.OutsideAllowlist = view.AllowOnly && !slices.ContainsFunc(policy.allow, func(raw string) bool {
-			_, allow := blacklistAddress(raw)
-			return allow.IsValid() && allow.Bits() <= prefix.Bits() && allow.Contains(prefix.Addr())
-		})
+		entry.OutsideAllowlist = view.AllowOnly && allow.covering(prefix, "") == ""
 		view.Entries = append(view.Entries, entry)
 	}
 	return view, nil
@@ -242,6 +388,10 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 	if err != nil {
 		return "", err
 	}
+	if (change.MachineID != "" && cfg.MachineID != change.MachineID) ||
+		(change.SiteVersion != nil && cfg.Version != *change.SiteVersion) {
+		return "", fmt.Errorf("%w: 站点或黑名单已变化，请刷新后重新确认", domain.ErrConflict)
+	}
 	policy, err := readNginxBlacklistPolicy(cfg)
 	if err != nil {
 		return "", err
@@ -260,6 +410,9 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 		if exists {
 			return "", fmt.Errorf("%w: address is already on the blacklist", domain.ErrConflict)
 		}
+		if len(blacklistAddresses(policy.deny)) >= maxNginxBlacklistEntries {
+			return "", nginxBlacklistLimitError()
+		}
 		policy.deny = append(policy.deny, address)
 	}
 	vars, err := policy.encode()
@@ -269,10 +422,9 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 	if _, err := tx.ExecContext(ctx, `UPDATE nginx_configs SET template_vars_json = ?, version = version + 1, updated_at = ? WHERE id = ?`, vars, toUnixNano(now), siteID); err != nil {
 		return "", err
 	}
-	var version int64
-	err = tx.QueryRowContext(ctx, `UPDATE machines SET desired_version = desired_version + 1, updated_at = ? WHERE id = ? RETURNING desired_version`, toUnixNano(now), cfg.MachineID).Scan(&version)
+	version, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID)
 	if err != nil {
-		return "", translateErr(err, false)
+		return "", err
 	}
 	if change.Remove {
 		_, err = tx.ExecContext(ctx, `INSERT INTO nginx_blacklist_entries (site_id, address, removed_at, desired_version)
@@ -377,7 +529,7 @@ func reconcileBlacklistMetadata(ctx context.Context, tx *sql.Tx, cfg *domain.Ngi
 	}
 	if moved || reenabled {
 		_, err = tx.ExecContext(ctx, `UPDATE nginx_blacklist_entries SET desired_version =
-			(SELECT desired_version + 1 FROM machines WHERE id = ?) WHERE site_id = ? AND removed_at IS NULL`, cfg.MachineID, cfg.ID)
+			(SELECT MAX(desired_version, applied_version) + 1 FROM machines WHERE id = ?) WHERE site_id = ? AND removed_at IS NULL`, cfg.MachineID, cfg.ID)
 	}
 	return err
 }

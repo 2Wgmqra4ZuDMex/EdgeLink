@@ -1151,6 +1151,9 @@ export interface NginxBlacklistEntry {
 }
 
 export interface NginxBlacklistView {
+  machine_id: string;
+  site_version: number;
+  expiration_pending: number;
   entries: NginxBlacklistEntry[];
   allow_only: boolean;
   machine_online: boolean;

@@ -225,10 +225,6 @@ export function NginxPage() {
     () => new Map(machines.map((m) => [m.id, m])),
     [machines],
   );
-  const machineMapRef = useRef(machineMap);
-  useEffect(() => {
-    machineMapRef.current = machineMap;
-  }, [machineMap]);
 
   const certMap = useMemo(
     () => new Map(certificates.map((c) => [c.id, c])),
@@ -376,13 +372,6 @@ export function NginxPage() {
       setLogLoading(false);
       return;
     }
-    const targetMachine = machineMapRef.current.get(analyticsMachineId);
-    if (targetMachine && targetMachine.status !== "online") {
-      setLogSummary(null);
-      setLogError("当前边缘服务器离线，无法远程读取 Nginx 访问日志");
-      setLogLoading(false);
-      return;
-    }
     setLogLoading(true);
     setLogError(null);
     try {
@@ -394,6 +383,8 @@ export function NginxPage() {
         return;
       }
       setLogSummary(summary);
+      setMachines((items) => items.map((machine) => machine.id === analyticsMachineId && machine.status !== "online"
+        ? { ...machine, status: "online" } : machine));
     } catch (err) {
       if (reqSeq !== logRequestSeqRef.current) {
         return;
@@ -459,8 +450,8 @@ export function NginxPage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {pageTab === "configs" ? (
+        {pageTab === "configs" && (
+          <div className="flex flex-wrap items-center gap-2">
             <Select
               items={machineItems}
               value={machineFilter}
@@ -489,7 +480,6 @@ export function NginxPage() {
                 </SelectGroup>
               </SelectContent>
             </Select>
-          ) : null}
 
           <Button variant="outline" size="sm" onClick={() => void loadData()}>
             <RefreshCwIcon data-icon="inline-start" />
@@ -507,7 +497,8 @@ export function NginxPage() {
             <PlusIcon data-icon="inline-start" />
             新增 Nginx 配置
           </Button>
-        </div>
+          </div>
+        )}
       </div>
 
       <Tabs
@@ -1121,7 +1112,7 @@ export function NginxPage() {
       </Tabs>
 
       {blacklistTarget && (
-        <NginxBlacklistDialog target={blacklistTarget} machineName={analyticsMachine?.name ?? "所选边缘服务器"}
+        <NginxBlacklistDialog target={blacklistTarget} machineId={analyticsMachineId} machineName={analyticsMachine?.name ?? "所选边缘服务器"}
           sites={blacklistTarget.siteId ? blacklistSites : enabledBlacklistSites} onClose={() => setBlacklistTarget(null)}
           onSaved={(siteId) => {
             setTargetBlacklistSiteId(siteId);

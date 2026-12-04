@@ -54,17 +54,19 @@ export type BlacklistTarget = {
   address: string;
   siteId?: string;
   evidence?: string;
-  remove?: NginxBlacklistEntry;
+  remove?: { entry: NginxBlacklistEntry; siteVersion: number };
 };
 
-export function NginxBlacklistDialog({ target, machineName, sites, onClose, onSaved }: {
+export function NginxBlacklistDialog({ target, machineId, machineName, sites, onClose, onSaved }: {
   target: BlacklistTarget;
   machineName: string;
+  machineId: string;
   sites: NginxConfig[];
   onClose: () => void;
   onSaved: (siteId: string) => void;
 }) {
   const [siteId, setSiteId] = useState(target.siteId ?? (sites.length === 1 ? sites[0].id : ""));
+  const [confirmedMachineId] = useState(machineId);
   const [address, setAddress] = useState(target.address);
   const [note, setNote] = useState(target.evidence ?? "");
   const [duration, setDuration] = useState("permanent");
@@ -72,7 +74,7 @@ export function NginxBlacklistDialog({ target, machineName, sites, onClose, onSa
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const site = sites.find((item) => item.id === siteId);
-  const removal = target.remove;
+  const removal = target.remove?.entry;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -90,11 +92,16 @@ export function NginxBlacklistDialog({ target, machineName, sites, onClose, onSa
     setSaving(true);
     setError("");
     try {
-      if (removal) {
-        await api.nginxConfigs.removeBlacklistEntry(site.id, removal.address);
+      if (target.remove) {
+        await api.nginxConfigs.removeBlacklistEntry(site.id, {
+          address: target.remove.entry.address,
+          machine_id: confirmedMachineId,
+          site_version: target.remove.siteVersion,
+        });
       } else {
         await api.nginxConfigs.addBlacklistEntry(site.id, {
           address: address.trim(),
+          machine_id: confirmedMachineId,
           note,
           expires_at: expiresAt?.toISOString(),
         });
@@ -148,7 +155,7 @@ export function NginxBlacklistDialog({ target, machineName, sites, onClose, onSa
           {(removal?.other_denies?.length || removal?.outside_allowlist) ? (
             <Alert>
               <AlertDescription className="break-words">
-                {removal.other_denies?.length ? <p>解除后仍可能命中其他黑名单条目：{removal.other_denies.join("、")}。</p> : null}
+                {removal.other_denies?.length ? <p>解除后仍可能命中其他黑名单条目，例如 {removal.other_denies.join("、")}。</p> : null}
                 {removal.outside_allowlist && <p>此站点仅允许白名单地址，解除后部分或全部地址仍可能无法访问。</p>}
               </AlertDescription>
             </Alert>
@@ -191,8 +198,10 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
   const selected = sites.some((site) => site.id === siteId) ? siteId : (sites[0]?.id ?? "");
   const [result, setResult] = useState<{ id: string; view?: NginxBlacklistView; error?: string }>();
   const [refresh, setRefresh] = useState(0);
-  const view = result?.id === selected ? result.view : undefined;
-  const error = result?.id === selected ? result.error : undefined;
+  const view = result?.id === selected && result.view?.machine_id === machineId ? result.view : undefined;
+  const error = result?.id === selected
+    ? result.error ?? (result.view && result.view.machine_id !== machineId ? "站点已迁移，请刷新配置并重新选择服务器。" : undefined)
+    : undefined;
 
   useEffect(() => {
     if (!selected) return;
@@ -229,6 +238,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
         </div>
         {error && <Alert variant="destructive"><AlertDescription>{error} <Button variant="link" onClick={() => setRefresh((value) => value + 1)}>重试</Button></AlertDescription></Alert>}
         {view && !view.machine_online && <Alert><AlertDescription>边缘服务器离线。列表反映中心服务器保存的配置和上次应用结果。</AlertDescription></Alert>}
+        {view && view.expiration_pending > 0 && <Alert><AlertDescription>有 {view.expiration_pending} 条已到期，等待中心服务器处理。</AlertDescription></Alert>}
         {view?.allow_only && <p className="text-sm text-muted-foreground">该站点仅允许白名单地址访问。</p>}
         {!view?.entries.length ? (
           <p role="status" className="text-sm text-muted-foreground">
@@ -251,7 +261,9 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
                   <TableCell><Badge variant={entry.state === "failed" || entry.state === "rolled_back" ? "destructive" : "secondary"}>{entryState(entry, view.machine_online)}</Badge>
                     {entry.removed_at && entry.state !== "applied" && <div className="text-xs text-muted-foreground">解除申请</div>}
                   </TableCell>
-                  <TableCell>{!entry.removed_at && <Button variant="outline" size="xs" onClick={() => onAction({ address: entry.address, siteId: selected, remove: entry })}>解除拉黑</Button>}</TableCell>
+                  <TableCell>{!entry.removed_at && <Button variant="outline" size="xs" onClick={() => onAction({
+                    address: entry.address, siteId: selected, remove: { entry, siteVersion: view.site_version },
+                  })}>解除拉黑</Button>}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

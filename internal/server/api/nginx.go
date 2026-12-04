@@ -215,11 +215,10 @@ func (s *Server) handleCreateNginxConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if err := s.store.CreateNginxConfig(ctx, candidate); err != nil {
+	if err := s.store.CreateNginxConfigAndBump(ctx, candidate); err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	_, _ = s.store.BumpMachineDesiredVersion(ctx, candidate.MachineID)
 	s.notifyMachines(ctx, candidate.MachineID)
 	writeJSON(w, http.StatusCreated, candidate)
 }
@@ -319,14 +318,12 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if err := s.store.UpdateNginxConfigIfVersion(ctx, cur); err != nil {
+	if err := s.store.UpdateNginxConfigIfVersion(ctx, cur, req.ConfigVersion == nil); err != nil {
 		writeDomainError(w, err)
 		return
 	}
 
-	_, _ = s.store.BumpMachineDesiredVersion(ctx, cur.MachineID)
 	if oldMachineID != cur.MachineID {
-		_, _ = s.store.BumpMachineDesiredVersion(ctx, oldMachineID)
 		s.notifyMachines(ctx, oldMachineID, cur.MachineID)
 	} else {
 		s.notifyMachines(ctx, cur.MachineID)
@@ -336,17 +333,12 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 
 func (s *Server) handleDeleteNginxConfig(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	cur, err := s.store.GetNginxConfig(ctx, id)
+	machineID, err := s.store.DeleteNginxConfigAndBump(ctx, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	if err := s.store.DeleteNginxConfig(ctx, id); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	_, _ = s.store.BumpMachineDesiredVersion(ctx, cur.MachineID)
-	s.notifyMachines(ctx, cur.MachineID)
+	s.notifyMachines(ctx, machineID)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 

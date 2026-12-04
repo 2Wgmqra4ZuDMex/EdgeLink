@@ -697,13 +697,13 @@ export const api = {
   nginxConfigs: {
     blacklist: (id: string, signal?: AbortSignal) =>
       request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, { signal }),
-    addBlacklistEntry: (id: string, payload: { address: string; note: string; expires_at?: string }) =>
+    addBlacklistEntry: (id: string, payload: { address: string; machine_id: string; note: string; expires_at?: string }) =>
       request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, {
         method: "POST", body: JSON.stringify(payload),
       }),
-    removeBlacklistEntry: (id: string, address: string) =>
+    removeBlacklistEntry: (id: string, payload: { address: string; machine_id: string; site_version: number }) =>
       request<NginxBlacklistView>(`/nginx-configs/${encodeURIComponent(id)}/blacklist`, {
-        method: "DELETE", body: JSON.stringify({ address }),
+        method: "DELETE", body: JSON.stringify(payload),
       }),
     list: (params?: { machine_id?: string; kind?: NginxKind }) => {
       const search = new URLSearchParams();

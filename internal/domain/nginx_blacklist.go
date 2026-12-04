@@ -16,17 +16,22 @@ type NginxBlacklistEntry struct {
 }
 
 type NginxBlacklistView struct {
-	Entries   []NginxBlacklistEntry `json:"entries"`
-	AllowOnly bool                  `json:"allow_only"`
-	MachineUp bool                  `json:"machine_online"`
+	MachineID         string                `json:"machine_id"`
+	SiteVersion       int64                 `json:"site_version"`
+	ExpirationPending int                   `json:"expiration_pending"`
+	Entries           []NginxBlacklistEntry `json:"entries"`
+	AllowOnly         bool                  `json:"allow_only"`
+	MachineUp         bool                  `json:"machine_online"`
 }
 
 type NginxBlacklistChange struct {
-	Address   string
-	Actor     string
-	Note      string
-	ExpiresAt *time.Time
-	Remove    bool
+	MachineID   string
+	SiteVersion *int64
+	Address     string
+	Actor       string
+	Note        string
+	ExpiresAt   *time.Time
+	Remove      bool
 }
 
 func (c NginxConfig) SupportsNginxBlacklist() bool {

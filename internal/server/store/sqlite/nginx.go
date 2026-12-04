@@ -112,6 +112,35 @@ func collectNginxConfigs(rows *sql.Rows) ([]domain.NginxConfig, error) {
 }
 
 func (s *Store) CreateNginxConfig(ctx context.Context, cfg *domain.NginxConfig) error {
+	return s.createNginxConfig(ctx, cfg, s.writeDB)
+}
+
+func (s *Store) CreateNginxConfigAndBump(ctx context.Context, cfg *domain.NginxConfig) error {
+	if cfg == nil {
+		return domain.ErrInvalidInput
+	}
+	policy, err := readNginxBlacklistPolicy(cfg)
+	if err != nil {
+		return err
+	}
+	if len(blacklistAddresses(policy.deny)) > maxNginxBlacklistEntries {
+		return nginxBlacklistLimitError()
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.createNginxConfig(ctx, cfg, tx); err != nil {
+		return err
+	}
+	if _, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) createNginxConfig(ctx context.Context, cfg *domain.NginxConfig, db dbRunner) error {
 	if cfg == nil {
 		return fmt.Errorf("%w: nginx config is required", domain.ErrInvalidInput)
 	}
@@ -157,7 +186,7 @@ func (s *Store) CreateNginxConfig(ctx context.Context, cfg *domain.NginxConfig) 
 		return err
 	}
 
-	_, err = s.writeDB.ExecContext(
+	_, err = db.ExecContext(
 		ctx,
 		`INSERT INTO nginx_configs (`+nginxConfigSelectCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		cfg.ID,
@@ -245,14 +274,14 @@ func (s *Store) ListNginxConfigsByCertificate(ctx context.Context, certID string
 }
 
 func (s *Store) UpdateNginxConfig(ctx context.Context, cfg *domain.NginxConfig) error {
-	return s.updateNginxConfig(ctx, cfg, false)
+	return s.updateNginxConfig(ctx, cfg, false, false)
 }
 
-func (s *Store) UpdateNginxConfigIfVersion(ctx context.Context, cfg *domain.NginxConfig) error {
-	return s.updateNginxConfig(ctx, cfg, true)
+func (s *Store) UpdateNginxConfigIfVersion(ctx context.Context, cfg *domain.NginxConfig, protectBlacklist bool) error {
+	return s.updateNginxConfig(ctx, cfg, true, protectBlacklist)
 }
 
-func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, checkVersion bool) error {
+func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, checkVersion, protectBlacklist bool) error {
 	if cfg == nil {
 		return fmt.Errorf("%w: nginx config is required", domain.ErrInvalidInput)
 	}
@@ -288,15 +317,17 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 		return err
 	}
 	defer tx.Rollback()
-	var oldVersion int64
-	var oldMachineID string
-	var oldEnabled bool
-	err = tx.QueryRowContext(ctx, `SELECT version, machine_id, enabled FROM nginx_configs WHERE id = ?`, cfg.ID).Scan(&oldVersion, &oldMachineID, &oldEnabled)
+	old, err := scanNginxConfig(tx.QueryRowContext(ctx, `SELECT `+nginxConfigSelectCols+` FROM nginx_configs WHERE id = ?`, cfg.ID))
 	if err != nil {
 		return translateErr(err, false)
 	}
-	if checkVersion && oldVersion != cfg.Version {
+	if checkVersion && old.Version != cfg.Version {
 		return fmt.Errorf("%w: the site changed while editing; reload it and retry", domain.ErrConflict)
+	}
+	if checkVersion {
+		if err := checkBlacklistReplacement(ctx, tx, old, cfg, protectBlacklist); err != nil {
+			return err
+		}
 	}
 	err = tx.QueryRowContext(
 		ctx,
@@ -320,8 +351,15 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 	if err != nil {
 		return translateErr(err, false)
 	}
-	if err := reconcileBlacklistMetadata(ctx, tx, cfg, oldMachineID != cfg.MachineID, !oldEnabled && cfg.Enabled); err != nil {
+	moved := old.MachineID != cfg.MachineID
+	if err := reconcileBlacklistMetadata(ctx, tx, cfg, moved, !old.Enabled && cfg.Enabled); err != nil {
 		return err
+	}
+	if checkVersion {
+		if _, err := tx.ExecContext(ctx, `UPDATE machines SET desired_version = MAX(desired_version, applied_version) + 1, updated_at = ? WHERE id IN (?, ?)`,
+			toUnixNano(cfg.UpdatedAt), cfg.MachineID, old.MachineID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -336,4 +374,20 @@ func (s *Store) DeleteNginxConfig(ctx context.Context, id string) error {
 		return translateErr(err, true)
 	}
 	return checkRowsAffected(res)
+}
+
+func (s *Store) DeleteNginxConfigAndBump(ctx context.Context, id string) (string, error) {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var machineID string
+	if err := tx.QueryRowContext(ctx, `DELETE FROM nginx_configs WHERE id = ? RETURNING machine_id`, id).Scan(&machineID); err != nil {
+		return "", translateErr(err, true)
+	}
+	if _, err := bumpMachineDesiredVersion(ctx, tx, machineID); err != nil {
+		return "", err
+	}
+	return machineID, tx.Commit()
 }

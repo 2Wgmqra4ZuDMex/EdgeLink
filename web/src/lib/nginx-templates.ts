@@ -269,6 +269,25 @@ export function parseHTTPSecurityPolicy(
   });
 }
 
+function parseSiteSecurityPolicy(vars: Record<string, unknown>): HTTPSecurityPolicy | undefined {
+  let fields: Record<string, unknown> = Object.create(null);
+  for (const [key, value] of Object.entries(vars)) {
+    if (key.toLowerCase() !== "security") continue;
+    if (value === null) {
+      fields = Object.create(null);
+      continue;
+    }
+    if (typeof value !== "object" || Array.isArray(value)) continue;
+    for (const [name, field] of Object.entries(value)) {
+      const canonical = name.toLowerCase();
+      if (field !== null || canonical === "ip_blacklist" || canonical === "ip_whitelist") {
+        fields[canonical] = field;
+      }
+    }
+  }
+  return parseHTTPSecurityPolicy(fields);
+}
+
 export function parseHTTPDecoyVars(
   rawJson: string | null | undefined,
 ): HTTPDecoyVars {
@@ -283,7 +302,7 @@ export function parseHTTPDecoyVars(
     http2: raw.http2 !== false,
     include_snippets: asStringArray(raw.include_snippets),
   };
-  const security = parseHTTPSecurityPolicy(raw.security);
+  const security = parseSiteSecurityPolicy(raw);
   if (security) {
     out.security = security;
   }
@@ -352,7 +371,7 @@ export function parseHTTPProxyTransportVars(
     http2: raw.http2 !== false,
     include_snippets: asStringArray(raw.include_snippets),
   };
-  const security = parseHTTPSecurityPolicy(raw.security);
+  const security = parseSiteSecurityPolicy(raw);
   if (security) {
     out.security = security;
   }

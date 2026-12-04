@@ -199,6 +199,10 @@ type telemetryUpdaterStore interface {
 	UpdateMachineTelemetry(ctx context.Context, id string, status domain.MachineStatus, telemetryJSON string, lastSeenAt time.Time) (int64, error)
 }
 
+type appliedVersionConfirmer interface {
+	ConfirmMachineAppliedVersion(context.Context, string, int64, bool) error
+}
+
 type statusUpdaterStore interface {
 	UpdateMachineStatus(ctx context.Context, id string, status domain.MachineStatus, lastSeenAt time.Time) error
 }
@@ -495,7 +499,12 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 		machine = latest
 	}
 
+	h.recoverAppliedVersion(machine.ID, machine.DesiredVersion, hello.AppliedVersion)
 	needFullSync := hello.AppliedVersion < machine.DesiredVersion
+	if hello.AppliedVersion == machine.DesiredVersion && machine.AppliedVersion < machine.DesiredVersion && machine.LastError != "" {
+		// Ask for an explicit result when a previous failure makes the passive report ambiguous.
+		needFullSync = true
+	}
 	if !needFullSync {
 		opCtx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 		tunnels, tErr := h.store.ListReverseTunnelsByMachine(opCtx, machine.ID)
@@ -818,6 +827,19 @@ func (h *Hub) persistAuthHelloMachineState(machineID string, hello protocol.Auth
 	}
 }
 
+func (h *Hub) recoverAppliedVersion(machineID string, desired, applied int64) {
+	if desired == 0 || desired != applied {
+		return
+	}
+	if store, ok := h.store.(appliedVersionConfirmer); ok {
+		ctx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
+		defer cancel()
+		if err := store.ConfirmMachineAppliedVersion(ctx, machineID, applied, true); err != nil {
+			h.logger.Printf("hub: recover applied version for %s: %v", machineID, err)
+		}
+	}
+}
+
 func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *protocol.Envelope) {
 	switch env.Type {
 	case protocol.TypeHeartbeatTelemetry:
@@ -844,6 +866,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			}
 			_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOnline, string(telBytes), now, lastErr)
 		}
+		h.recoverAppliedVersion(machineID, desiredVer, payload.AppliedVersion)
 		if len(payload.Tunnels) > 0 {
 			h.persistTunnelTelemetry(ctx, machineID, payload.Tunnels, now)
 		}
@@ -870,7 +893,16 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			if appliedVer == 0 {
 				appliedVer = payload.DesiredVersion
 			}
-			if err := h.store.MarkMachineAppliedVersion(ctx, machineID, appliedVer, ""); err != nil {
+			if payload.DesiredVersion != 0 && appliedVer != payload.DesiredVersion {
+				return
+			}
+			var err error
+			if store, ok := h.store.(appliedVersionConfirmer); ok {
+				err = store.ConfirmMachineAppliedVersion(ctx, machineID, appliedVer, false)
+			} else {
+				err = h.store.MarkMachineAppliedVersion(ctx, machineID, appliedVer, "")
+			}
+			if err != nil {
 				h.logger.Printf("hub: MarkMachineAppliedVersion(%s) failed: %v", machineID, err)
 			}
 		} else {
@@ -1445,9 +1477,23 @@ func (h *Hub) pushDesiredStateToConn(ctx context.Context, ac *agentConn) error {
 }
 
 func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64, error) {
-	desired, err := h.CompileDesiredState(ctx, ac.machineID)
-	if err != nil {
-		return 0, err
+	var desired *protocol.SyncDesiredStatePayload
+	for attempt := 0; ; attempt++ {
+		var err error
+		desired, err = h.CompileDesiredState(ctx, ac.machineID)
+		if err != nil {
+			return 0, err
+		}
+		machine, err := h.store.GetMachine(ctx, ac.machineID)
+		if err != nil {
+			return 0, err
+		}
+		if machine.DesiredVersion == desired.DesiredVersion {
+			break
+		}
+		if attempt == 2 {
+			return 0, fmt.Errorf("%w: desired state changed during compilation", domain.ErrConflict)
+		}
 	}
 	if desired.DesiredVersion > 0 && ac.lastPushedVersion > 0 && desired.DesiredVersion < ac.lastPushedVersion {
 		return 0, nil
@@ -1457,7 +1503,7 @@ func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64,
 		h.mu.RUnlock()
 		return 0, ErrMachineOffline
 	}
-	err = h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired)
+	err := h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired)
 	h.mu.RUnlock()
 	if err != nil {
 		return 0, err
@@ -1625,6 +1671,13 @@ func (h *Hub) DisconnectMachine(machineID string) {
 	if ok && ac != nil {
 		ac.close()
 	}
+}
+
+// IsMachineConnected uses the current hub's authenticated sessions.
+func (h *Hub) IsMachineConnected(id string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.conns[id] != nil
 }
 
 // ConnectedMachineIDs returns a sorted slice of machine IDs with active WS sessions.

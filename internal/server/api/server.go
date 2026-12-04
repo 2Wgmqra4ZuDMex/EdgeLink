@@ -1218,6 +1218,17 @@ func (s *Server) handleListMachines(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []domain.Machine{}
 	}
+	if s.hub != nil {
+		connected := make(map[string]bool)
+		for _, id := range s.hub.ConnectedMachineIDs() {
+			connected[id] = true
+		}
+		for i := range items {
+			if !connected[items[i].ID] {
+				items[i].Status = domain.MachineStatusOffline
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, items)
 }
 
@@ -1226,6 +1237,9 @@ func (s *Server) handleGetMachine(w http.ResponseWriter, r *http.Request, id str
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	if s.hub != nil && !s.hub.IsMachineConnected(id) {
+		m.Status = domain.MachineStatusOffline
 	}
 	writeJSON(w, http.StatusOK, m)
 }
@@ -1423,12 +1437,9 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 
-	if err := s.store.UpdateMachine(ctx, cur); err != nil {
+	if err := s.store.UpdateMachineConfiguration(ctx, cur); err != nil {
 		writeDomainError(w, err)
 		return
-	}
-	if newVer, err := s.store.BumpMachineDesiredVersion(ctx, cur.ID); err == nil {
-		cur.DesiredVersion = newVer
 	}
 	s.notifyMachines(ctx, cur.ID)
 	writeJSON(w, http.StatusOK, cur)

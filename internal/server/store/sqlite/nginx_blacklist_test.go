@@ -102,7 +102,7 @@ func TestNginxBlacklistConcurrentEditsAndOfflineExpiration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := st.UpdateNginxConfigIfVersion(ctx, site); !errors.Is(err, domain.ErrConflict) {
+	if err := st.UpdateNginxConfigIfVersion(ctx, site, true); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("stale legacy edit should conflict, got %v", err)
 	}
 	view, err = st.ListNginxBlacklist(ctx, site.ID)

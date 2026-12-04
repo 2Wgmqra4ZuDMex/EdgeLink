@@ -1234,16 +1234,12 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 	if strings.TrimSpace(machineID) == "" {
 		return nil, fmt.Errorf("%w: machineID must not be empty", domain.ErrInvalidInput)
 	}
-	machine, nginxCfgs, err := h.store.GetMachineAndNginxConfigs(ctx, machineID)
+	machine, inbounds, nginxCfgs, err := h.store.GetNginxCompileInputs(ctx, machineID)
 	if err != nil {
 		return nil, err
 	}
 	if version != nil {
 		*version = machine.DesiredVersion
-	}
-	inbounds, err := h.store.ListInboundsByMachine(ctx, machineID)
-	if err != nil {
-		return nil, err
 	}
 	outbounds, err := h.store.ListOutboundsByMachine(ctx, machineID)
 	if err != nil {
@@ -1507,6 +1503,15 @@ func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64,
 	var version int64
 	desired, err := h.compileDesiredState(ctx, ac.machineID, &version)
 	if err != nil {
+		if version == 0 {
+			// Snapshot failure can leave the version unknown. Read it only to
+			// attribute the error shown in the UI.
+			machine, lookupErr := h.store.GetMachine(ctx, ac.machineID)
+			if lookupErr != nil {
+				return 0, err
+			}
+			version = machine.DesiredVersion
+		}
 		failure := domain.MachineSyncStatus{State: "compile_failed", Message: "整机配置编译失败，请检查该边缘服务器的配置。"}
 		var configErr *compiler.NginxConfigCompileError
 		if errors.As(err, &configErr) {

@@ -268,26 +268,30 @@ func listNginxConfigsByMachine(ctx context.Context, db dbRunner, machineID strin
 	return out, translateErr(err, false)
 }
 
-// GetMachineAndNginxConfigs reads the machine version and managed sites from
-// the same SQLite snapshot, matching the transaction used for site mutations.
-func (s *Store) GetMachineAndNginxConfigs(ctx context.Context, machineID string) (*domain.Machine, []domain.NginxConfig, error) {
+// GetNginxCompileInputs reads the machine version, its inbounds, and managed
+// sites from one snapshot so deleting a site and its inbound cannot split them.
+func (s *Store) GetNginxCompileInputs(ctx context.Context, machineID string) (*domain.Machine, []domain.Inbound, []domain.NginxConfig, error) {
 	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer tx.Rollback()
 	machine, err := getMachine(ctx, tx, machineID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	inbounds, err := listInboundsByMachine(ctx, tx, machineID)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	configs, err := listNginxConfigsByMachine(ctx, tx, machineID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return machine, configs, nil
+	return machine, inbounds, configs, nil
 }
 
 func (s *Store) ListNginxConfigsByCertificate(ctx context.Context, certID string) ([]domain.NginxConfig, error) {

@@ -757,7 +757,11 @@ func (s *Store) GetInbound(ctx context.Context, id string) (*domain.Inbound, err
 }
 
 func (s *Store) ListInboundsByMachine(ctx context.Context, machineID string) ([]domain.Inbound, error) {
-	rows, err := s.readDB.QueryContext(
+	return listInboundsByMachine(ctx, s.readDB, machineID)
+}
+
+func listInboundsByMachine(ctx context.Context, db dbRunner, machineID string) ([]domain.Inbound, error) {
+	rows, err := db.QueryContext(
 		ctx,
 		`SELECT `+inboundSelectCols+` FROM inbounds WHERE machine_id = ? ORDER BY created_at ASC, id ASC`,
 		machineID,

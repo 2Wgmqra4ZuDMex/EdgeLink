@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -833,14 +834,14 @@ func TestHub_ConcurrentOrdinarySyncSendsVersionsInOrder(t *testing.T) {
 	}
 }
 
-type inboundsPauseStore struct {
+type outboundsPauseStore struct {
 	*sqlite.Store
 	pause   chan struct{}
 	entered chan struct{}
 	resume  chan struct{}
 }
 
-func (s *inboundsPauseStore) ListInboundsByMachine(ctx context.Context, id string) ([]domain.Inbound, error) {
+func (s *outboundsPauseStore) ListOutboundsByMachine(ctx context.Context, id string) ([]domain.Outbound, error) {
 	select {
 	case <-s.pause:
 		close(s.entered)
@@ -851,14 +852,14 @@ func (s *inboundsPauseStore) ListInboundsByMachine(ctx context.Context, id strin
 		}
 	default:
 	}
-	return s.Store.ListInboundsByMachine(ctx, id)
+	return s.Store.ListOutboundsByMachine(ctx, id)
 }
 
 func TestHub_ConcurrentNginxSaveKeepsConfigsWithTheirVersion(t *testing.T) {
 	ctx := context.Background()
 	for _, change := range []string{"blacklist", "site_edit"} {
 		t.Run(change, func(t *testing.T) {
-			store := &inboundsPauseStore{Store: openTestStore(t), pause: make(chan struct{}, 1), entered: make(chan struct{}), resume: make(chan struct{})}
+			store := &outboundsPauseStore{Store: openTestStore(t), pause: make(chan struct{}, 1), entered: make(chan struct{}), resume: make(chan struct{})}
 			const token = "nginx-snapshot-test"
 			m := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token)}
 			if err := store.CreateMachine(ctx, m); err != nil {
@@ -928,6 +929,70 @@ func TestHub_ConcurrentNginxSaveKeepsConfigsWithTheirVersion(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type failingNginxSnapshotStore struct {
+	*sqlite.Store
+	fail atomic.Bool
+}
+
+var errTestNginxSnapshot = errors.New("fixture snapshot read failed")
+
+func (s *failingNginxSnapshotStore) GetNginxCompileInputs(ctx context.Context, id string) (*domain.Machine, []domain.Inbound, []domain.NginxConfig, error) {
+	if s.fail.Load() {
+		return nil, nil, nil, errTestNginxSnapshot
+	}
+	return s.Store.GetNginxCompileInputs(ctx, id)
+}
+
+func TestHub_SnapshotReadFailureShowsCompileErrorAndRecoversOnHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	store := &failingNginxSnapshotStore{Store: openTestStore(t)}
+	const token = "snapshot-failure-test"
+	machine := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token), DesiredVersion: 5}
+	if err := store.CreateMachine(ctx, machine); err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(store, compiler.NewCompiler())
+	defer hub.Close()
+	ws := startInMemoryHubServer(t, hub).dial(t, nil)
+	defer ws.Close()
+	sendEnvelope(t, ws, protocol.TypeAuthHello, machine.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: machine.DesiredVersion})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome: %v, %v", env, err)
+	}
+	store.fail.Store(true)
+	if err := hub.NotifyMachine(ctx, machine.ID); !errors.Is(err, errTestNginxSnapshot) {
+		t.Fatalf("notify returned %v, want snapshot error", err)
+	}
+	if got := hub.MachineSyncStatus(machine.ID, machine.DesiredVersion); got.State != "compile_failed" {
+		t.Errorf("snapshot error on version %d displayed as %s", machine.DesiredVersion, got.State)
+	}
+	hub.mu.RLock()
+	conn := hub.conns[machine.ID]
+	hub.mu.RUnlock()
+	conn.pushMu.Lock()
+	pushed := conn.lastPushedVersion
+	conn.pushMu.Unlock()
+	if pushed != 0 {
+		t.Fatalf("snapshot error sent version %d", pushed)
+	}
+	store.fail.Store(false)
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: machine.DesiredVersion - 1})
+	env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+	if err != nil || env.Type != protocol.TypeSyncDesiredState {
+		t.Fatalf("lagging heartbeat did not send configuration: %v, %v", env, err)
+	}
+	payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
+	if err != nil || payload.DesiredVersion != machine.DesiredVersion {
+		t.Fatalf("heartbeat retry version = %d, want %d (%v)", payload.DesiredVersion, machine.DesiredVersion, err)
+	}
+	// Wait for the send path to clear the failure after queueing the frame.
+	conn.pushMu.Lock()
+	conn.pushMu.Unlock()
+	if got := hub.MachineSyncStatus(machine.ID, machine.DesiredVersion); got.State != "pending" {
+		t.Errorf("successful resend left status %s", got.State)
 	}
 }
 

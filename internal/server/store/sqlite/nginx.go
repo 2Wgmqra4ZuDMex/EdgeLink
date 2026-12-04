@@ -115,6 +115,15 @@ func (s *Store) CreateNginxConfig(ctx context.Context, cfg *domain.NginxConfig) 
 	return s.createNginxConfig(ctx, cfg, s.writeDB)
 }
 
+// Allocate the next desired version inside the site mutation's transaction.
+// AppliedVersion is a receipt, even when it leads DesiredVersion.
+func bumpNginxDesiredVersion(ctx context.Context, tx *sql.Tx, machineID string) error {
+	var version int64
+	err := tx.QueryRowContext(ctx, `UPDATE machines SET desired_version = desired_version + 1, updated_at = ?
+		WHERE id = ? RETURNING desired_version`, toUnixNano(time.Now().UTC()), machineID).Scan(&version)
+	return translateErr(err, false)
+}
+
 func (s *Store) CreateNginxConfigAndBump(ctx context.Context, cfg *domain.NginxConfig) error {
 	if cfg == nil {
 		return domain.ErrInvalidInput
@@ -134,7 +143,7 @@ func (s *Store) CreateNginxConfigAndBump(ctx context.Context, cfg *domain.NginxC
 	if err := s.createNginxConfig(ctx, cfg, tx); err != nil {
 		return err
 	}
-	if _, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
+	if err := bumpNginxDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -352,11 +361,11 @@ func (s *Store) updateNginxConfig(ctx context.Context, cfg *domain.NginxConfig, 
 		return translateErr(err, false)
 	}
 	if checkVersion {
-		if _, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
+		if err := bumpNginxDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
 			return err
 		}
 		if old.MachineID != cfg.MachineID {
-			if _, err := bumpMachineDesiredVersion(ctx, tx, old.MachineID); err != nil {
+			if err := bumpNginxDesiredVersion(ctx, tx, old.MachineID); err != nil {
 				return err
 			}
 		}
@@ -389,7 +398,7 @@ func (s *Store) DeleteNginxConfigAndBump(ctx context.Context, id string) (string
 	if err := tx.QueryRowContext(ctx, `DELETE FROM nginx_configs WHERE id = ? RETURNING machine_id`, id).Scan(&machineID); err != nil {
 		return "", translateErr(err, true)
 	}
-	if _, err := bumpMachineDesiredVersion(ctx, tx, machineID); err != nil {
+	if err := bumpNginxDesiredVersion(ctx, tx, machineID); err != nil {
 		return "", err
 	}
 	return machineID, tx.Commit()

@@ -385,7 +385,7 @@ func changeBlacklistEntry(ctx context.Context, tx *sql.Tx, siteID, address strin
 	if _, err := tx.ExecContext(ctx, `UPDATE nginx_configs SET template_vars_json = ?, version = version + 1, updated_at = ? WHERE id = ?`, vars, toUnixNano(now), siteID); err != nil {
 		return "", err
 	}
-	if _, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
+	if err := bumpNginxDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
 		return "", err
 	}
 	if change.Remove {

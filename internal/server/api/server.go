@@ -1437,9 +1437,12 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 
-	if err := s.store.UpdateMachineConfiguration(ctx, cur); err != nil {
+	if err := s.store.UpdateMachine(ctx, cur); err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	if newVer, err := s.store.BumpMachineDesiredVersion(ctx, cur.ID); err == nil {
+		cur.DesiredVersion = newVer
 	}
 	s.notifyMachines(ctx, cur.ID)
 	writeJSON(w, http.StatusOK, cur)

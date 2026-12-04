@@ -777,6 +777,100 @@ func TestHub_HeartbeatZeroAppliedVersionTriggersResyncWithCooldown(t *testing.T)
 	}
 }
 
+func TestHub_ConcurrentOrdinarySyncSendsVersionsInOrder(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	const token = "sync-order-test"
+	m := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token)}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce, compileOnce sync.Once
+	resume := func() { releaseOnce.Do(func() { close(release) }) }
+	hub := NewHub(st, compiler.NewCompiler(), WithCertBundleProvider(func(ctx context.Context, _ string) (map[string]compiler.CertPaths, []protocol.DesiredCert, error) {
+		compileOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+		return nil, nil, nil
+	}))
+	defer hub.Close()
+	defer resume()
+	ws := startInMemoryHubServer(t, hub).dial(t, nil)
+	defer ws.Close()
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: m.DesiredVersion})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome: %v, %v", env, err)
+	}
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- hub.NotifyMachine(ctx, m.ID) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first sync did not enter compilation")
+	}
+	next, err := st.BumpMachineDesiredVersion(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { second <- hub.NotifyMachine(ctx, m.ID) }()
+	resume()
+	for _, want := range []int64{m.DesiredVersion, next} {
+		env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+		if err != nil || env.Type != protocol.TypeSyncDesiredState {
+			t.Fatalf("sync.desired_state: %v, %v", env, err)
+		}
+		payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
+		if err != nil || payload.DesiredVersion != want {
+			t.Errorf("want version %d, got %d (%v)", want, payload.DesiredVersion, err)
+		}
+	}
+	for _, result := range []<-chan error{first, second} {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHub_RecordedVersionFailureDoesNotDelayFirstLaggingHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	const token = "sync-failure-cooldown-test"
+	m := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token), DesiredVersion: 5}
+	if err := st.CreateMachine(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkMachineAppliedVersion(ctx, m.ID, m.DesiredVersion, ""); err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(st, compiler.NewCompiler())
+	defer hub.Close()
+	ws := startInMemoryHubServer(t, hub).dial(t, nil)
+	defer ws.Close()
+	running := m.DesiredVersion - 1
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: running})
+	for _, want := range []string{protocol.TypeAuthWelcome, protocol.TypeSyncDesiredState} {
+		if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != want {
+			t.Fatalf("want %s: %v, %v", want, env, err)
+		}
+	}
+	sendEnvelope(t, ws, protocol.TypeApplyResult, m.ID, protocol.ApplyResultPayload{
+		DesiredVersion: m.DesiredVersion, AppliedVersion: running, Status: "rolled_back", ErrorMessage: "apply failed",
+	})
+	sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: running})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeSyncDesiredState {
+		t.Errorf("first lagging heartbeat should immediately resend: %v, %v", env, err)
+	}
+	stored, err := st.GetMachine(ctx, m.ID)
+	if err != nil || stored.LastError != "" || stored.AppliedVersion != m.DesiredVersion {
+		t.Errorf("failure of an already recorded version changed stored result: %+v, %v", stored, err)
+	}
+	if got := hub.MachineSyncStatus(m.ID, m.DesiredVersion); got.State != "failed" {
+		t.Errorf("current connection did not show failure: %+v", got)
+	}
+}
+
 func TestHub_ReconnectSkipsFullSyncForNewerVersionOrStoredError(t *testing.T) {
 	for _, test := range []struct {
 		name      string

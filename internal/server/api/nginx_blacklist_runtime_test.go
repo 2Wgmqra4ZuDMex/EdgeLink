@@ -190,10 +190,10 @@ func TestAPI_NginxBlacklistRuntimeRegressions(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if record.LastError == result.ErrorMessage {
-					got := string(request(http.MethodGet, base+"/blacklist", nil, 200))
-					if !strings.Contains(got, `"state":"`+wantState+`"`) || record.AppliedVersion != current.DesiredVersion {
-						t.Fatalf("want %s with historical version preserved, got %s (persisted version %d)", wantState, got, record.AppliedVersion)
+				got := string(request(http.MethodGet, base+"/blacklist", nil, 200))
+				if strings.Contains(got, `"state":"`+wantState+`"`) {
+					if record.LastError != "" || record.AppliedVersion != current.DesiredVersion {
+						t.Fatalf("historical result changed: last error=%q version=%d", record.LastError, record.AppliedVersion)
 					}
 					return
 				}

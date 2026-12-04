@@ -858,6 +858,52 @@ func rollbackFailed(message string) bool {
 	return strings.Contains(strings.ToLower(message), "rollback failed")
 }
 
+// observeApplyResult records display evidence without consulting or changing
+// the historical applied version, persisted errors, or resend cooldown.
+func (ac *agentConn) observeApplyResult(payload protocol.ApplyResultPayload) {
+	ac.runtimeMu.Lock()
+	defer ac.runtimeMu.Unlock()
+	if strings.EqualFold(strings.TrimSpace(payload.Status), "applied") {
+		version := payload.AppliedVersion
+		if version == 0 {
+			version = payload.DesiredVersion
+		}
+		if version <= 0 || (payload.DesiredVersion != 0 && version != payload.DesiredVersion) {
+			return
+		}
+		ac.confirmedVersion = max(ac.confirmedVersion, version)
+		if ac.edgeFailureVersion <= version {
+			ac.edgeFailure = nil
+		}
+		return
+	}
+	if payload.DesiredVersion > 0 && (payload.DesiredVersion < ac.confirmedVersion || payload.DesiredVersion < ac.edgeFailureVersion) {
+		return
+	}
+	reportedVersion := ac.confirmedVersion
+	if payload.AppliedVersion > 0 && payload.AppliedVersion <= payload.DesiredVersion {
+		reportedVersion = payload.AppliedVersion
+	}
+	// Legacy edges also use top-level rolled_back for partial applies.
+	// A successful Nginx restore is distinguishable only in its step error.
+	state := "failed"
+	nginx := payload.Steps["nginx"]
+	if strings.EqualFold(nginx.Status, "rolled_back") && strings.HasPrefix(nginx.Error, "nginx apply failed (rolled back):") {
+		state = "rolled_back"
+	}
+	for _, step := range payload.Steps {
+		if rollbackFailed(step.Error) {
+			state = "rollback_failed"
+			break
+		}
+	}
+	if rollbackFailed(payload.ErrorMessage) {
+		state = "rollback_failed"
+	}
+	ac.edgeFailure = &domain.MachineSyncStatus{State: state, ReportedVersion: reportedVersion}
+	ac.edgeFailureVersion = payload.DesiredVersion
+}
+
 func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *protocol.Envelope) {
 	switch env.Type {
 	case protocol.TypeHeartbeatTelemetry:
@@ -912,65 +958,26 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 		}
 		ctx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
 		defer cancel()
-		cur, err := h.store.GetMachine(ctx, machineID)
-		if err != nil || payload.DesiredVersion > cur.DesiredVersion {
-			return
-		}
+		ac.observeApplyResult(payload)
 		if strings.EqualFold(strings.TrimSpace(payload.Status), "applied") {
-			version := payload.AppliedVersion
-			if version == 0 {
-				version = payload.DesiredVersion
+			appliedVer := payload.AppliedVersion
+			if appliedVer == 0 {
+				appliedVer = payload.DesiredVersion
 			}
-			if version <= 0 || version > cur.DesiredVersion || (payload.DesiredVersion != 0 && version != payload.DesiredVersion) {
-				return
+			if err := h.store.MarkMachineAppliedVersion(ctx, machineID, appliedVer, ""); err != nil {
+				h.logger.Printf("hub: MarkMachineAppliedVersion(%s) failed: %v", machineID, err)
 			}
-			ac.runtimeMu.Lock()
-			ac.confirmedVersion = max(ac.confirmedVersion, version)
-			if ac.edgeFailureVersion <= version {
-				ac.edgeFailure = nil
+		} else {
+			cur, gErr := h.store.GetMachine(ctx, machineID)
+			if gErr == nil && cur != nil {
+				if payload.DesiredVersion > 0 && cur.AppliedVersion > 0 && payload.DesiredVersion <= cur.AppliedVersion {
+					return
+				}
+				if payload.DesiredVersion > 0 {
+					ac.recordPush(payload.DesiredVersion, time.Now().UTC())
+				}
+				_ = h.store.MarkMachineAppliedVersion(ctx, machineID, cur.AppliedVersion, payload.ErrorMessage)
 			}
-			ac.runtimeMu.Unlock()
-			// Preserve a newer configuration's error when an older result arrives late.
-			message := cur.LastError
-			if version == cur.DesiredVersion {
-				message = ""
-			}
-			if err := h.store.MarkMachineAppliedVersion(ctx, machineID, version, message); err != nil {
-				h.logger.Printf("hub: record apply result for %s: %v", machineID, err)
-			}
-			return
-		}
-		ac.runtimeMu.Lock()
-		if payload.DesiredVersion > 0 && (payload.DesiredVersion < ac.confirmedVersion || payload.DesiredVersion < ac.edgeFailureVersion) {
-			ac.runtimeMu.Unlock()
-			return
-		}
-		reportedVersion := ac.confirmedVersion
-		if payload.AppliedVersion > 0 && payload.AppliedVersion <= payload.DesiredVersion {
-			reportedVersion = payload.AppliedVersion
-		}
-		// Legacy edges also use top-level rolled_back for partial applies.
-		// A successful Nginx restore is distinguishable only in its step error.
-		state := "failed"
-		nginx := payload.Steps["nginx"]
-		if strings.EqualFold(nginx.Status, "rolled_back") && strings.HasPrefix(nginx.Error, "nginx apply failed (rolled back):") {
-			state = "rolled_back"
-		}
-		for _, step := range payload.Steps {
-			if rollbackFailed(step.Error) {
-				state = "rollback_failed"
-				break
-			}
-		}
-		if rollbackFailed(payload.ErrorMessage) {
-			state = "rollback_failed"
-		}
-		ac.edgeFailure = &domain.MachineSyncStatus{State: state, ReportedVersion: reportedVersion}
-		ac.edgeFailureVersion = payload.DesiredVersion
-		ac.runtimeMu.Unlock()
-		ac.recordPush(payload.DesiredVersion, time.Now().UTC())
-		if err := h.store.MarkMachineAppliedVersion(ctx, machineID, cur.AppliedVersion, payload.ErrorMessage); err != nil {
-			h.logger.Printf("hub: record apply failure for %s: %v", machineID, err)
 		}
 
 	case protocol.TypeTrafficReport:
@@ -1246,12 +1253,19 @@ func (h *Hub) bumpMachinesForGroups(ctx context.Context, groupIDs []string) []st
 
 // CompileDesiredState builds the declarative desired state payload for machineID.
 func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*protocol.SyncDesiredStatePayload, error) {
+	return h.compileDesiredState(ctx, machineID, nil)
+}
+
+func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version *int64) (*protocol.SyncDesiredStatePayload, error) {
 	if strings.TrimSpace(machineID) == "" {
 		return nil, fmt.Errorf("%w: machineID must not be empty", domain.ErrInvalidInput)
 	}
 	machine, err := h.store.GetMachine(ctx, machineID)
 	if err != nil {
 		return nil, err
+	}
+	if version != nil {
+		*version = machine.DesiredVersion
 	}
 	inbounds, err := h.store.ListInboundsByMachine(ctx, machineID)
 	if err != nil {
@@ -1521,39 +1535,21 @@ func (h *Hub) pushDesiredStateToConn(ctx context.Context, ac *agentConn) error {
 }
 
 func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64, error) {
-	var desired *protocol.SyncDesiredStatePayload
-	for attempt := 0; ; attempt++ {
-		before, err := h.store.GetMachine(ctx, ac.machineID)
-		if err != nil {
-			return 0, err
+	var version int64
+	desired, err := h.compileDesiredState(ctx, ac.machineID, &version)
+	if err != nil {
+		failure := domain.MachineSyncStatus{State: "compile_failed", Message: "整机配置编译失败，请检查该边缘服务器的配置。"}
+		var configErr *compiler.NginxConfigCompileError
+		if errors.As(err, &configErr) {
+			failure.ConfigID = configErr.ConfigID
+			failure.Message = "Nginx 站点配置未通过编译，请检查引用和设置。"
 		}
-		var compileErr error
-		desired, compileErr = h.CompileDesiredState(ctx, ac.machineID)
-		machine, err := h.store.GetMachine(ctx, ac.machineID)
-		if err != nil {
-			return 0, err
+		var missing *compiler.NginxMissingInboundError
+		if errors.As(err, &missing) {
+			failure.Message = "Nginx 站点引用的入站已不存在。"
 		}
-		if machine.DesiredVersion == before.DesiredVersion && (compileErr != nil || machine.DesiredVersion == desired.DesiredVersion) {
-			if compileErr != nil {
-				failure := domain.MachineSyncStatus{State: "compile_failed", Message: "整机配置编译失败，请检查该边缘服务器的配置。"}
-				var configErr *compiler.NginxConfigCompileError
-				if errors.As(compileErr, &configErr) {
-					failure.ConfigID = configErr.ConfigID
-					failure.Message = "Nginx 站点配置未通过编译，请检查引用和设置。"
-				}
-				var missing *compiler.NginxMissingInboundError
-				if errors.As(compileErr, &missing) {
-					failure.Message = "Nginx 站点引用的入站已不存在。"
-				}
-				ac.setCenterFailure(&failure, before.DesiredVersion)
-				return 0, compileErr
-			}
-			break
-		}
-		if attempt == 2 {
-			ac.setCenterFailure(&domain.MachineSyncStatus{State: "delivery_failed", Message: "编译期间配置连续变更，请重试同步。"}, machine.DesiredVersion)
-			return 0, fmt.Errorf("%w: desired state changed during compilation", domain.ErrConflict)
-		}
+		ac.setCenterFailure(&failure, version)
+		return 0, err
 	}
 	if desired.DesiredVersion > 0 && ac.lastPushedVersion > 0 && desired.DesiredVersion < ac.lastPushedVersion {
 		return 0, nil
@@ -1563,7 +1559,7 @@ func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64,
 		h.mu.RUnlock()
 		return 0, ErrMachineOffline
 	}
-	err := h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired)
+	err = h.sendEnvelope(ac, protocol.TypeSyncDesiredState, ac.machineID, desired)
 	h.mu.RUnlock()
 	if err != nil {
 		ac.setCenterFailure(&domain.MachineSyncStatus{State: "delivery_failed", Message: "配置未能放入边缘服务器的发送队列。"}, desired.DesiredVersion)

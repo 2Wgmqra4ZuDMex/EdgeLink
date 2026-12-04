@@ -376,14 +376,6 @@ func (s *Store) ListMachines(ctx context.Context) ([]domain.Machine, error) {
 }
 
 func (s *Store) UpdateMachine(ctx context.Context, m *domain.Machine) error {
-	return s.updateMachine(ctx, m, false)
-}
-
-func (s *Store) UpdateMachineConfiguration(ctx context.Context, m *domain.Machine) error {
-	return s.updateMachine(ctx, m, true)
-}
-
-func (s *Store) updateMachine(ctx context.Context, m *domain.Machine, configurationOnly bool) error {
 	if m == nil || m.ID == "" || strings.TrimSpace(m.Name) == "" || strings.TrimSpace(m.TokenHash) == "" {
 		return fmt.Errorf("%w: machine id, name, and token_hash are required", domain.ErrInvalidInput)
 	}
@@ -409,26 +401,12 @@ func (s *Store) updateMachine(ctx context.Context, m *domain.Machine, configurat
 		m.Status = domain.MachineStatusOffline
 	}
 	m.UpdatedAt = time.Now().UTC()
-	if configurationOnly {
-		err := s.writeDB.QueryRowContext(ctx, `UPDATE machines SET name = ?, region = ?, public_ip = ?,
-			network_mode = ?, edge_443_mode = ?, dns_mode = ?, dns_settings_json = ?, net_tune_profile = ?,
-			ops_ssh_enabled = ?, desired_version = MAX(desired_version, applied_version) + 1, updated_at = ?
-			WHERE id = ? RETURNING `+machineSelectCols,
-			m.Name, m.Region, m.PublicIP, m.NetworkMode, m.Edge443Mode, m.DNSMode, m.DNSSettingsJSON,
-			m.NetTuneProfile, boolToInt(m.OpsSSHEnabled), toUnixNano(m.UpdatedAt), m.ID)
-		fresh, scanErr := scanMachine(err)
-		if scanErr != nil {
-			return translateErr(scanErr, false)
-		}
-		*m = *fresh
-		return nil
-	}
 
 	const q = `
 		UPDATE machines SET
 			name = ?, region = ?, public_ip = ?, network_mode = ?, edge_443_mode = ?,
 			dns_mode = ?, dns_settings_json = ?, net_tune_profile = ?, ops_ssh_enabled = ?, token_hash = ?, status = ?,
-			capabilities_json = ?, desired_version = MAX(desired_version, ?), applied_version = MAX(applied_version, ?), last_error = ?,
+			capabilities_json = ?, desired_version = ?, applied_version = ?, last_error = ?,
 			last_seen_at = ?, telemetry_json = ?, updated_at = ?
 		WHERE id = ?`
 	res, err := s.writeDB.ExecContext(
@@ -581,17 +559,13 @@ func (s *Store) UpdateMachineCapabilitiesAndStatus(ctx context.Context, id, capa
 }
 
 func (s *Store) BumpMachineDesiredVersion(ctx context.Context, id string) (int64, error) {
-	return bumpMachineDesiredVersion(ctx, s.writeDB, id)
-}
-
-func bumpMachineDesiredVersion(ctx context.Context, db dbRunner, id string) (int64, error) {
 	if id == "" {
 		return 0, fmt.Errorf("%w: machine id is required", domain.ErrInvalidInput)
 	}
 	var desired int64
-	err := db.QueryRowContext(
+	err := s.writeDB.QueryRowContext(
 		ctx,
-		`UPDATE machines SET desired_version = MAX(desired_version, applied_version) + 1, updated_at = ? WHERE id = ? RETURNING desired_version`,
+		`UPDATE machines SET desired_version = desired_version + 1, updated_at = ? WHERE id = ? RETURNING desired_version`,
 		toUnixNano(time.Now().UTC()),
 		id,
 	).Scan(&desired)

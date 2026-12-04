@@ -165,17 +165,26 @@ func TestAPI_NginxBlacklistReviewRegressions(t *testing.T) {
 			}
 			switch scenario {
 			case "MachineVersion":
-				stale, _ := store.GetMachine(ctx, machine.ID)
+				ahead := machine.DesiredVersion + 4
+				if err := store.MarkMachineAppliedVersion(ctx, machine.ID, ahead, ""); err != nil {
+					t.Fatal(err)
+				}
+				var renamed domain.Machine
+				if err := json.Unmarshal(request(http.MethodPut, "/ops/api/machines/"+machine.ID, map[string]string{"name": "renamed edge"}, 200), &renamed); err != nil {
+					t.Fatal(err)
+				}
+				if renamed.DesiredVersion != machine.DesiredVersion+1 || renamed.AppliedVersion != ahead {
+					t.Errorf("ordinary save wanted desired=%d applied=%d, got desired=%d applied=%d", machine.DesiredVersion+1, ahead, renamed.DesiredVersion, renamed.AppliedVersion)
+				}
 				request(http.MethodPost, blacklist, entry, 200)
 				banned, _ := store.GetMachine(ctx, machine.ID)
-				stale.Name = "edited before the ban"
-				if err := store.UpdateMachine(ctx, stale); err != nil {
-					t.Fatal(err)
+				if banned.DesiredVersion != renamed.DesiredVersion+1 {
+					t.Errorf("blacklist add wanted desired=%d, got %d", renamed.DesiredVersion+1, banned.DesiredVersion)
 				}
 				removeEntry()
 				released, _ := store.GetMachine(ctx, machine.ID)
-				if released.DesiredVersion <= banned.DesiredVersion {
-					t.Fatalf("reused version %d after ban %d", released.DesiredVersion, banned.DesiredVersion)
+				if released.DesiredVersion != banned.DesiredVersion+1 || released.AppliedVersion != ahead {
+					t.Fatalf("blacklist remove wanted desired=%d applied=%d, got desired=%d applied=%d", banned.DesiredVersion+1, ahead, released.DesiredVersion, released.AppliedVersion)
 				}
 			case "StaleConfirmation":
 				other := &domain.Machine{Name: "edge B", TokenHash: "edge-b"}

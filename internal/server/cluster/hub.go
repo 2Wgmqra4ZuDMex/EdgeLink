@@ -487,9 +487,17 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	// Hold the push lock before registration so peer refreshes cannot precede auth.welcome.
 	ac.pushMu.Lock()
 	ac.nginxRuntime.Online = true
-	if hello.AppliedVersion >= 0 && hello.AppliedVersion <= machine.DesiredVersion {
-		ac.nginxRuntime.RunningVersion = hello.AppliedVersion
+	if failures, ok := h.store.(interface {
+		LastMachineApplyFailure(context.Context, string) (*domain.NginxSyncFailure, error)
+	}); ok {
+		readCtx, cancel := context.WithTimeout(h.ctx, defaultOpTimeout)
+		failure, err := failures.LastMachineApplyFailure(readCtx, machine.ID)
+		cancel()
+		if err == nil {
+			ac.nginxRuntime.EdgeFailure = failure
+		}
 	}
+	running := ac.observeRunningVersion(hello.AppliedVersion, machine.DesiredVersion, false)
 	h.updateMachineMeta(machine)
 	h.registerConn(machine.ID, ac)
 	defer h.unregisterConn(machine.ID, ac.connID)
@@ -505,8 +513,8 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 		machine = latest
 	}
 
-	h.recoverAppliedVersion(machine.ID, machine.DesiredVersion, hello.AppliedVersion)
-	needFullSync := ac.nginxRuntime.RunningVersion < machine.DesiredVersion
+	h.recoverAppliedVersion(machine.ID, machine.DesiredVersion, running)
+	needFullSync := running < machine.DesiredVersion
 	if hello.AppliedVersion == machine.DesiredVersion && machine.LastError != "" {
 		// Ask for an explicit result when a previous failure makes the passive report ambiguous.
 		needFullSync = true
@@ -857,11 +865,15 @@ func (h *Hub) NginxBlacklistRuntime(machineID string) domain.NginxBlacklistRunti
 	return domain.NginxBlacklistRuntime{}
 }
 
-func (ac *agentConn) confirmRunningVersion(version int64, passive bool) int64 {
+// All reports use the same running-version fact. A positive version bounded by
+// the desired version replaces the previous value, including after rollback.
+// A handshake or heartbeat that repeats an unresolved failure needs an explicit
+// result. A reported zero means no usable running version was supplied.
+func (ac *agentConn) observeRunningVersion(version, desired int64, explicit bool) int64 {
 	ac.runtimeMu.Lock()
 	defer ac.runtimeMu.Unlock()
 	runtime := &ac.nginxRuntime
-	if version >= runtime.RunningVersion && (!passive || runtime.EdgeFailure == nil || version > runtime.EdgeFailure.Version) {
+	if version >= 0 && version <= desired && (explicit || runtime.EdgeFailure == nil || version != runtime.EdgeFailure.Version) {
 		runtime.RunningVersion = version
 		if runtime.EdgeFailure != nil && runtime.EdgeFailure.Version <= version {
 			runtime.EdgeFailure = nil
@@ -911,11 +923,8 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			}
 			_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOnline, string(telBytes), now, lastErr)
 		}
-		appliedForResync := payload.AppliedVersion
-		if desiredVer > 0 && payload.AppliedVersion == desiredVer {
-			appliedForResync = ac.confirmRunningVersion(payload.AppliedVersion, true)
-			h.recoverAppliedVersion(machineID, desiredVer, appliedForResync)
-		}
+		appliedForResync := ac.observeRunningVersion(payload.AppliedVersion, desiredVer, false)
+		h.recoverAppliedVersion(machineID, desiredVer, appliedForResync)
 		if len(payload.Tunnels) > 0 {
 			h.persistTunnelTelemetry(ctx, machineID, payload.Tunnels, now)
 		}
@@ -949,7 +958,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			if err != nil || appliedVer <= 0 || appliedVer > cur.DesiredVersion {
 				return
 			}
-			ac.confirmRunningVersion(appliedVer, false)
+			ac.observeRunningVersion(appliedVer, cur.DesiredVersion, true)
 			if store, ok := h.store.(appliedVersionConfirmer); ok {
 				err = store.ConfirmMachineAppliedVersion(ctx, machineID, appliedVer, false)
 			} else {
@@ -967,6 +976,9 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 				if payload.DesiredVersion > 0 {
 					nginx := payload.Steps["nginx"]
 					rolledBack := nginx.Status == "rolled_back" && strings.HasPrefix(nginx.Error, "nginx apply failed (rolled back):")
+					if payload.AppliedVersion > 0 && payload.AppliedVersion < payload.DesiredVersion {
+						ac.observeRunningVersion(payload.AppliedVersion, cur.DesiredVersion, true)
+					}
 					running, accepted := ac.recordRuntimeApplyFailure(payload.DesiredVersion, payload.ErrorMessage, rolledBack)
 					if !accepted {
 						return

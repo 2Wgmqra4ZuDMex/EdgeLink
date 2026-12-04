@@ -134,8 +134,14 @@ func (s *Store) CreateNginxConfigAndBump(ctx context.Context, cfg *domain.NginxC
 	if err := s.createNginxConfig(ctx, cfg, tx); err != nil {
 		return err
 	}
-	if _, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID); err != nil {
+	version, err := bumpMachineDesiredVersion(ctx, tx, cfg.MachineID)
+	if err != nil {
 		return err
+	}
+	if cfg.SupportsNginxBlacklist() && !cfg.Enabled {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO nginx_site_activation_versions (site_id, version, enabled) VALUES (?, ?, 0)`, cfg.ID, version); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

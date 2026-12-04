@@ -63,9 +63,11 @@ func TestAPI_NginxBlacklistEditorRemovalAndRequiredConfirmation(t *testing.T) {
 			if r.Code != http.StatusOK {
 				t.Fatalf("save site edit = %d, want 200", r.Code)
 			}
-			assertRemoval := func(want string) {
+			assertRemoval := func(want string, running int64) {
 				t.Helper()
-				view, err := st.ListNginxBlacklist(ctx, site.ID)
+				view, err := st.ListNginxBlacklist(ctx, site.ID, func(string) domain.NginxBlacklistRuntime {
+					return domain.NginxBlacklistRuntime{Online: running > 0, RunningVersion: running}
+				})
 				if err != nil || len(view.Entries) != 1 {
 					t.Fatalf("expected removal receipt, got %+v, %v", view, err)
 				}
@@ -74,7 +76,7 @@ func TestAPI_NginxBlacklistEditorRemovalAndRequiredConfirmation(t *testing.T) {
 					t.Fatalf("unexpected removal receipt: %+v", entry)
 				}
 			}
-			assertRemoval("pending")
+			assertRemoval("pending", 0)
 			updated, err := st.GetMachine(ctx, machine.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -82,7 +84,7 @@ func TestAPI_NginxBlacklistEditorRemovalAndRequiredConfirmation(t *testing.T) {
 			if err := st.MarkMachineAppliedVersion(ctx, machine.ID, updated.DesiredVersion, ""); err != nil {
 				t.Fatal(err)
 			}
-			assertRemoval("applied")
+			assertRemoval("applied", updated.DesiredVersion)
 		})
 	}
 }

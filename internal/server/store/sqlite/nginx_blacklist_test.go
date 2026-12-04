@@ -32,6 +32,45 @@ func createBlacklistSite(t *testing.T, st *Store) (*domain.Machine, *domain.Ngin
 	return machine, site
 }
 
+func TestBlacklistSiteDisableSurvivesMachineVersions(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	machine, site := createBlacklistSite(t, st)
+	if _, err := st.ChangeNginxBlacklist(ctx, site.ID, domain.NginxBlacklistChange{Address: "198.51.100.12"}); err != nil {
+		t.Fatal(err)
+	}
+	site, err := st.GetNginxConfig(ctx, site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site.Enabled = false
+	if err := st.UpdateNginxConfigIfVersion(ctx, site, true); err != nil {
+		t.Fatal(err)
+	}
+	version, err := st.GetMachine(ctx, machine.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledVersion := version.DesiredVersion
+	version.Name = "renamed"
+	if err := st.UpdateMachineConfiguration(ctx, version); err != nil {
+		t.Fatal(err)
+	}
+	for _, failure := range []*domain.NginxSyncFailure{nil, {Version: version.DesiredVersion, State: "rolled_back"}} {
+		view, err := st.ListNginxBlacklist(ctx, site.ID, func(string) domain.NginxBlacklistRuntime {
+			return domain.NginxBlacklistRuntime{Online: true, RunningVersion: disabledVersion, EdgeFailure: failure}
+		})
+		if err != nil || len(view.Entries) != 3 {
+			t.Fatalf("list blacklist: %+v, %v", view, err)
+		}
+		for _, entry := range view.Entries {
+			if entry.State != "site_disabled" {
+				t.Errorf("%s (%s) at disabled version %d got state %q", entry.Address, entry.Source, disabledVersion, entry.State)
+			}
+		}
+	}
+}
+
 func TestMigrationV9PreservesV8NginxBytes(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "v8.db")
@@ -143,7 +182,17 @@ func TestNginxBlacklistConcurrentEditsAndOfflineExpiration(t *testing.T) {
 	}
 	assertExpiredState := func(state string) {
 		t.Helper()
-		view, err := st.ListNginxBlacklist(ctx, site.ID)
+		failure, err := st.LastMachineApplyFailure(ctx, machine.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, err := st.GetMachine(ctx, machine.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := st.ListNginxBlacklist(ctx, site.ID, func(string) domain.NginxBlacklistRuntime {
+			return domain.NginxBlacklistRuntime{Online: true, RunningVersion: max(1, current.AppliedVersion), EdgeFailure: failure}
+		})
 		if err != nil || !slices.ContainsFunc(view.Entries, func(entry domain.NginxBlacklistEntry) bool {
 			return entry.Address == "2001:db8::1" && entry.RemovedAt != nil && entry.State == state
 		}) {

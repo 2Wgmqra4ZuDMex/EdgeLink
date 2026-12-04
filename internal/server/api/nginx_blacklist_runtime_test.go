@@ -142,3 +142,49 @@ func TestAPI_NginxBlacklistRuntimeRegressions(t *testing.T) {
 		})
 	}
 }
+
+func TestAPI_NginxSNIExplicitBackendAllowsInboundDeletion(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		name := "uses_inbound"
+		if explicit {
+			name = "uses_explicit_backend"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			srv, st, _, _ := newTestAPIServer(t, "/ops")
+			admin, _ := bootstrapAndLogin(t, srv)
+			auth := map[string]string{"Authorization": "Bearer " + admin}
+			machine := &domain.Machine{Name: "edge", TokenHash: "sni-test-token"}
+			if err := st.CreateMachine(ctx, machine); err != nil {
+				t.Fatal(err)
+			}
+			inbound := &domain.Inbound{MachineID: machine.ID, Tag: "local", Protocol: domain.ProtocolVLESS, Listen: "127.0.0.1", ListenPort: 8085, Enabled: true}
+			if err := st.CreateInbound(ctx, inbound); err != nil {
+				t.Fatal(err)
+			}
+			route := map[string]string{"sni": "route.invalid", "inbound_id": inbound.ID}
+			vars := map[string]any{"default_inbound_id": inbound.ID, "routes": []map[string]string{route}}
+			if explicit {
+				route["backend"] = "127.0.0.1:8086"
+				vars["default_backend"] = "127.0.0.1:8087"
+			}
+			raw, err := json.Marshal(vars)
+			if err != nil {
+				t.Fatal(err)
+			}
+			site := &domain.NginxConfig{MachineID: machine.ID, Name: "stream", Kind: domain.NginxKindStreamSNI,
+				TemplateID: "stream_sni_router", ListenPorts: []int{443}, Enabled: true, TemplateVarsJSON: string(raw)}
+			if err := st.CreateNginxConfig(ctx, site); err != nil {
+				t.Fatal(err)
+			}
+			response := doReq(t, srv, http.MethodDelete, "/ops/api/inbounds/"+inbound.ID, nil, auth)
+			want := http.StatusConflict
+			if explicit {
+				want = http.StatusOK
+			}
+			if response.Code != want {
+				t.Fatalf("delete returned %d, want %d: %s", response.Code, want, response.Body.String())
+			}
+		})
+	}
+}

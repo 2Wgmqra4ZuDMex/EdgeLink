@@ -16,6 +16,12 @@ type NginxSyncFailure struct {
 	ConfigID string `json:"config_id,omitempty"`
 }
 
+type NginxBlacklistVersions struct {
+	Added   int64
+	Removed int64
+	Tracked bool
+}
+
 // State rules, in order:
 //   - Confirmed runtime reached the change: the addition or removal is applied.
 //   - Otherwise a failed compilation or delivery covering the change is shown.
@@ -24,28 +30,37 @@ type NginxSyncFailure struct {
 //   - A tracked change is otherwise pending, including while offline. An
 //     untracked historical entry is unknown without current configuration proof.
 //
-// The same version test applies to additions and removal receipts. Site disable
-// changes the label for active entries only after its version has been applied.
-func (runtime NginxBlacklistRuntime) EntryState(changeVersion, desiredVersion int64, enabled, removed bool) string {
-	if !removed && !enabled && runtime.Online && runtime.RunningVersion >= desiredVersion {
-		return "site_disabled"
-	}
-	if changeVersion == 0 {
-		if runtime.Online && desiredVersion > 0 && runtime.RunningVersion == desiredVersion {
-			return "applied"
+// The removal receipt tests its removal boundary independently of site activation.
+func (runtime NginxBlacklistRuntime) EntryState(versions NginxBlacklistVersions, desiredVersion int64, disabledAtRuntime bool) string {
+	if !runtime.Online || runtime.RunningVersion <= 0 {
+		if versions.Tracked {
+			return "pending"
 		}
 		return "unknown"
 	}
-	if !runtime.Online {
-		return "pending"
+	changeVersion := versions.Removed
+	if changeVersion == 0 {
+		if disabledAtRuntime {
+			return "site_disabled"
+		}
+		changeVersion = versions.Added
+		if changeVersion == 0 {
+			if !versions.Tracked && runtime.RunningVersion == desiredVersion {
+				return "applied"
+			}
+			if versions.Tracked {
+				return "pending"
+			}
+			return "unknown"
+		}
 	}
 	if runtime.RunningVersion >= changeVersion {
 		return "applied"
 	}
-	if failed := runtime.CenterFailure; failed != nil && failed.Version >= changeVersion {
+	if failed := runtime.CenterFailure; failed != nil && failed.Version > runtime.RunningVersion && failed.Version >= changeVersion {
 		return failed.State
 	}
-	if failed := runtime.EdgeFailure; failed != nil && failed.Version >= changeVersion {
+	if failed := runtime.EdgeFailure; failed != nil && failed.Version > runtime.RunningVersion && failed.Version >= changeVersion {
 		return failed.State
 	}
 	return "pending"

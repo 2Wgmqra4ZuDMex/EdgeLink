@@ -12,7 +12,7 @@ import (
 )
 
 func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
-	for _, scenario := range []string{"older_success_before_rollback", "lost_retry_result_on_same_connection"} {
+	for _, scenario := range []string{"older_success_before_rollback", "lost_retry_result_on_same_connection", "lost_success_before_new_rollback", "handshake_after_rollback"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			st := openTestStore(t)
@@ -37,8 +37,9 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 			banVersion := current.DesiredVersion
 			hub := NewHub(st, compiler.NewCompiler())
 			defer hub.Close()
-			ws := startInMemoryHubServer(t, hub).dial(t, nil)
-			defer ws.Close()
+			server := startInMemoryHubServer(t, hub)
+			ws := server.dial(t, nil)
+			defer func() { _ = ws.Close() }()
 			sendEnvelope(t, ws, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: banVersion - 1})
 			if reply, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || reply.Type != protocol.TypeAuthWelcome {
 				t.Fatalf("welcome: %v, %v", reply, err)
@@ -55,7 +56,8 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 				}
 			}
 			expectPush(banVersion)
-			if scenario == "older_success_before_rollback" {
+			nextVersionFails := scenario == "older_success_before_rollback" || scenario == "lost_success_before_new_rollback"
+			if nextVersionFails {
 				newVersion, err := st.BumpMachineDesiredVersion(ctx, machine.ID)
 				if err != nil {
 					t.Fatal(err)
@@ -64,13 +66,15 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 					t.Fatal(err)
 				}
 				expectPush(newVersion)
-				sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, protocol.ApplyResultPayload{
-					Status: "applied", DesiredVersion: banVersion, AppliedVersion: banVersion,
-				})
+				if scenario == "older_success_before_rollback" {
+					sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, protocol.ApplyResultPayload{
+						Status: "applied", DesiredVersion: banVersion, AppliedVersion: banVersion,
+					})
+				}
 			}
 			failed := banVersion
 			previous := banVersion - 1
-			if scenario == "older_success_before_rollback" {
+			if nextVersionFails {
 				failed, previous = banVersion+1, banVersion
 			}
 			sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, protocol.ApplyResultPayload{
@@ -89,11 +93,30 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 				view, _ := st.ListNginxBlacklist(ctx, site.ID, hub.NginxBlacklistRuntime)
 				t.Fatalf("wanted blacklist state %q, got %+v", want, view.Entries)
 			}
-			if scenario == "older_success_before_rollback" {
+			if scenario == "lost_success_before_new_rollback" {
+				sendEnvelope(t, ws, protocol.TypeHeartbeatTelemetry, machine.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: banVersion})
+			}
+			if nextVersionFails {
 				waitForState("applied")
 				return
 			}
 			waitForState("rolled_back")
+			if scenario == "handshake_after_rollback" {
+				_ = ws.Close()
+				ws = server.dial(t, nil)
+				sendEnvelope(t, ws, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: banVersion})
+				if reply, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || reply.Type != protocol.TypeAuthWelcome {
+					t.Fatalf("reconnect welcome: %v, %v", reply, err)
+				}
+				expectPush(banVersion)
+				waitForState("pending")
+				sendEnvelope(t, ws, protocol.TypeApplyResult, machine.ID, protocol.ApplyResultPayload{
+					Status: "rolled_back", DesiredVersion: banVersion, AppliedVersion: banVersion - 1,
+					ErrorMessage: "test rollback again",
+					Steps:        map[string]protocol.ApplyStepResult{"nginx": {Status: "rolled_back", Error: "nginx apply failed (rolled back): test"}},
+				})
+				waitForState("rolled_back")
+			}
 			hub.mu.RLock()
 			conn := hub.conns[machine.ID]
 			hub.mu.RUnlock()
@@ -137,7 +160,8 @@ func TestBlacklistDeliveryFailureAndRetry(t *testing.T) {
 		t.Fatal("full send queue accepted another configuration")
 	}
 	runtime := hub.NginxBlacklistRuntime(machine.ID)
-	if got := runtime.EntryState(5, 5, true, false); got != "delivery_failed" {
+	versions := domain.NginxBlacklistVersions{Added: 5, Tracked: true}
+	if got := runtime.EntryState(versions, 5, false); got != "delivery_failed" {
 		t.Fatalf("full queue yielded state %q", got)
 	}
 	<-conn.sendCh
@@ -145,7 +169,7 @@ func TestBlacklistDeliveryFailureAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime = hub.NginxBlacklistRuntime(machine.ID)
-	if got := runtime.EntryState(5, 5, true, false); got != "pending" {
+	if got := runtime.EntryState(versions, 5, false); got != "pending" {
 		t.Fatalf("successful resend yielded state %q", got)
 	}
 }

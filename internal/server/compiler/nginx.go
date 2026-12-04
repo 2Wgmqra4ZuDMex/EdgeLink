@@ -85,11 +85,13 @@ func NginxConfigReferencesInbound(cfg domain.NginxConfig, inboundID string) (boo
 		if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
 			return false, err
 		}
-		if strings.TrimSpace(vars.DefaultInboundID) == inboundID {
+		_, dependency, _ := resolveBackendTarget(vars.DefaultBackend, vars.DefaultInboundID, nil, "default_backend")
+		if dependency == inboundID {
 			return true, nil
 		}
 		for _, route := range vars.Routes {
-			if strings.TrimSpace(route.InboundID) == inboundID {
+			_, dependency, _ := resolveBackendTarget(route.Backend, route.InboundID, nil, "route backend")
+			if dependency == inboundID {
 				return true, nil
 			}
 		}
@@ -564,7 +566,7 @@ func compileStreamSNIRouter(cfg domain.NginxConfig, machine domain.Machine, inbo
 		return "", err
 	}
 
-	defaultBackend, err := resolveBackendTarget(vars.DefaultBackend, vars.DefaultInboundID, inboundsByID, "default_backend")
+	defaultBackend, _, err := resolveBackendTarget(vars.DefaultBackend, vars.DefaultInboundID, inboundsByID, "default_backend")
 	if err != nil {
 		return "", err
 	}
@@ -588,7 +590,7 @@ func compileStreamSNIRouter(cfg domain.NginxConfig, machine domain.Machine, inbo
 		}
 		seenSNI[sniKey] = struct{}{}
 
-		backend, err := resolveBackendTarget(r.Backend, r.InboundID, inboundsByID, "route backend")
+		backend, _, err := resolveBackendTarget(r.Backend, r.InboundID, inboundsByID, "route backend")
 		if err != nil {
 			return "", err
 		}
@@ -1175,27 +1177,29 @@ func resolveHTTPTransportRoute(r HTTPTransportRoute, inboundsByID map[string]dom
 	return out, nil
 }
 
-func resolveBackendTarget(explicitBackend, inboundID string, inboundsByID map[string]domain.Inbound, fieldName string) (string, error) {
+func resolveBackendTarget(explicitBackend, inboundID string, inboundsByID map[string]domain.Inbound, fieldName string) (string, string, error) {
 	backend := explicitBackend
 	inID := strings.TrimSpace(inboundID)
+	dependency := ""
 	if backend == "" && inID != "" {
+		dependency = inID
 		in, ok := inboundsByID[inID]
 		if !ok {
-			return "", fmt.Errorf("%w: inbound %q not found", domain.ErrInvalidInput, inID)
+			return "", dependency, &NginxMissingInboundError{InboundID: inID}
 		}
 		var err error
 		backend, err = inboundLocalBackend(in)
 		if err != nil {
-			return "", err
+			return "", dependency, err
 		}
 	}
 	if backend == "" {
-		return "", fmt.Errorf("%w: %s is required", domain.ErrInvalidInput, fieldName)
+		return "", dependency, fmt.Errorf("%w: %s is required", domain.ErrInvalidInput, fieldName)
 	}
 	if err := validateNginxBackend(backend); err != nil {
-		return "", err
+		return "", dependency, err
 	}
-	return backend, nil
+	return backend, dependency, nil
 }
 
 func inboundLocalBackend(in domain.Inbound) (string, error) {

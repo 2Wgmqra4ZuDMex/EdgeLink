@@ -2139,7 +2139,7 @@ func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request, id 
 			return
 		}
 		if referenced {
-			writeDomainError(w, fmt.Errorf("%w: 入站 %q 正被 Nginx 配置 %q 使用，请先解除引用", domain.ErrConflict, cur.Tag, site.Name))
+			writeDomainError(w, fmt.Errorf("%w: 入站 %q 正被 %q 使用。请到「Nginx 反代与 SNI」编辑该配置，将引用此入站的转发目标换成其他入站或显式后端，再删除入站", domain.ErrConflict, cur.Tag, site.Name))
 			return
 		}
 	}

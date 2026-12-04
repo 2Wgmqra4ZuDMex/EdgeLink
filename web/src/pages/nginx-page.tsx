@@ -355,14 +355,13 @@ export function NginxPage() {
       allConfigs.filter(
         (cfg) =>
           cfg.machine_id === analyticsMachineId &&
-          cfg.kind === "http_site" &&
-          (cfg.template_id === "http_decoy" ||
-            cfg.template_id === "http_proxy_transport"),
+          cfg.kind === "http_site",
       ),
     [allConfigs, analyticsMachineId],
   );
 
-  const enabledBlacklistSites = blacklistSites.filter((site) => site.enabled);
+  const enabledBlacklistSites = blacklistSites.filter((site) => site.enabled &&
+    (site.template_id === "http_decoy" || site.template_id === "http_proxy_transport"));
 
   const loadLogSummary = useCallback(async () => {
     const reqSeq = ++logRequestSeqRef.current;

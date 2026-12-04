@@ -192,6 +192,7 @@ type Hub struct {
 
 type pendingControl struct {
 	machineID string
+	connID    string
 	ch        chan protocol.ControlAckPayload
 }
 
@@ -216,6 +217,7 @@ type agentConn struct {
 	connID                     string
 	machineID                  string
 	supportsSalamander         bool
+	supportsNginxAutoBlacklist bool
 	ws                         *websocket.Conn
 	sendCh                     chan []byte
 	done                       chan struct{}
@@ -462,6 +464,7 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 
 	ac.machineID = machine.ID
 	ac.supportsSalamander = protocol.SupportsTunnelSalamander(hello.AgentVersion)
+	ac.supportsNginxAutoBlacklist = hello.NginxAutoBlacklist
 	_ = ws.SetReadDeadline(time.Time{})
 
 	// Start dedicated writer goroutine before queuing any outbound messages.
@@ -1042,7 +1045,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			return
 		}
 		h.ctrlMu.Lock()
-		if entry, ok := h.pendingCtrl[ack.RequestID]; ok && entry.machineID == machineID {
+		if entry, ok := h.pendingCtrl[ack.RequestID]; ok && entry.machineID == machineID && (entry.connID == "" || entry.connID == ac.connID) {
 			delete(h.pendingCtrl, ack.RequestID)
 			select {
 			case entry.ch <- ack:
@@ -1227,10 +1230,23 @@ func (h *Hub) bumpMachinesForGroups(ctx context.Context, groupIDs []string) []st
 
 // CompileDesiredState builds the declarative desired state payload for machineID.
 func (h *Hub) CompileDesiredState(ctx context.Context, machineID string) (*protocol.SyncDesiredStatePayload, error) {
-	return h.compileDesiredState(ctx, machineID, nil)
+	return h.compileDesiredState(ctx, machineID, nil, h.NginxAutoBlacklistStatus(machineID) == "ready")
 }
 
-func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version *int64) (*protocol.SyncDesiredStatePayload, error) {
+func (h *Hub) NginxAutoBlacklistStatus(machineID string) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	conn := h.conns[machineID]
+	if conn == nil {
+		return "offline"
+	}
+	if !conn.supportsNginxAutoBlacklist {
+		return "upgrade_required"
+	}
+	return "ready"
+}
+
+func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version *int64, nginxAutoBlacklist bool) (*protocol.SyncDesiredStatePayload, error) {
 	if strings.TrimSpace(machineID) == "" {
 		return nil, fmt.Errorf("%w: machineID must not be empty", domain.ErrInvalidInput)
 	}
@@ -1293,6 +1309,7 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 		Inbounds:       inbounds,
 		ReverseTunnels: tunnels,
 		CertPaths:      certPaths,
+		AutoBlacklist:  nginxAutoBlacklist,
 	})
 	if err != nil {
 		return nil, err
@@ -1510,7 +1527,7 @@ func (h *Hub) pushDesiredStateToConn(ctx context.Context, ac *agentConn) error {
 
 func (h *Hub) pushDesiredStateLocked(ctx context.Context, ac *agentConn) (int64, error) {
 	var version int64
-	desired, err := h.compileDesiredState(ctx, ac.machineID, &version)
+	desired, err := h.compileDesiredState(ctx, ac.machineID, &version, ac.supportsNginxAutoBlacklist)
 	if err != nil {
 		failure := domain.MachineSyncStatus{State: "compile_failed", Message: "整机配置编译失败，请检查该边缘服务器的配置。"}
 		var configErr *compiler.NginxConfigCompileError
@@ -1620,6 +1637,9 @@ func (h *Hub) SendControlAction(ctx context.Context, machineID, action string, p
 	if ac == nil {
 		return nil, ErrMachineOffline
 	}
+	if action == protocol.NginxAutoBlacklistLogAction && !ac.supportsNginxAutoBlacklist {
+		return nil, fmt.Errorf("%w: 需要升级边缘", domain.ErrConflict)
+	}
 
 	requestID := uuid.NewString()
 	ackCh := make(chan protocol.ControlAckPayload, 1)
@@ -1632,10 +1652,14 @@ func (h *Hub) SendControlAction(ctx context.Context, machineID, action string, p
 	if h.pendingCtrl == nil {
 		h.pendingCtrl = make(map[string]pendingControl)
 	}
-	h.pendingCtrl[requestID] = pendingControl{
+	pending := pendingControl{
 		machineID: machineID,
 		ch:        ackCh,
 	}
+	if action == protocol.NginxAutoBlacklistLogAction {
+		pending.connID = ac.connID
+	}
+	h.pendingCtrl[requestID] = pending
 	h.ctrlMu.Unlock()
 
 	defer func() {

@@ -106,8 +106,8 @@ func TestOpenPRAGMAsAndIdempotentMigrations(t *testing.T) {
 	if err := st2.readDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations failed: %v", err)
 	}
-	if migCount != 11 {
-		t.Fatalf("expected 11 applied migrations, got %d", migCount)
+	if migCount != 12 {
+		t.Fatalf("expected 12 applied migrations, got %d", migCount)
 	}
 }
 

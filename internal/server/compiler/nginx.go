@@ -48,6 +48,7 @@ type NginxCompileInput struct {
 	ReverseTunnels []domain.ReverseTunnel
 	CertPaths      map[string]CertPaths
 	SnippetsDir    string
+	AutoBlacklist  bool
 }
 
 type NginxConfigCompileError struct {
@@ -98,6 +99,40 @@ func NginxConfigReferencesInbound(cfg domain.NginxConfig, inboundID string) (boo
 	}
 	return false, nil
 }
+
+// NginxSiteHasRootProxy checks the same explicit and inbound-derived paths used by the compiler.
+func NginxSiteHasRootProxy(ctx context.Context, cfg domain.NginxConfig, listInbounds func(context.Context, string) ([]domain.Inbound, error)) (bool, error) {
+	if cfg.TemplateID != NginxTemplateHTTPProxyTransport {
+		return false, nil
+	}
+	var vars HTTPProxyTransportVars
+	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
+		return false, err
+	}
+	var inboundsByID map[string]domain.Inbound
+	for _, route := range vars.Routes {
+		if isHTTPRootRoute(route) {
+			return true, nil
+		}
+		if route.Path != "" || strings.TrimSpace(route.InboundID) == "" {
+			continue
+		}
+		if inboundsByID == nil {
+			inbounds, err := listInbounds(ctx, cfg.MachineID)
+			if err != nil {
+				return false, err
+			}
+			inboundsByID = indexInboundsByID(inbounds)
+		}
+		resolved, err := resolveHTTPTransportRoute(route, inboundsByID)
+		if err == nil && isHTTPRootRoute(resolved) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isHTTPRootRoute(route HTTPTransportRoute) bool { return route.Path == "/" }
 
 // HTTPSecurityPolicy configures rate limiting, connection limits, IP access control,
 // bot/sensitive-path blocking, and access logging for compiled HTTP sites.
@@ -260,7 +295,10 @@ func CompileNginx(ctx context.Context, input NginxCompileInput) (*protocol.Desir
 	}
 
 	for _, item := range enabled {
-		file, err := compileNginxConfigInternal(ctx, item.cfg, item.filename, input.Machine, input.Inbounds, inboundsByID, parsedTunnels, input.CertPaths, snippetsDir, usedMapVars)
+		if !input.AutoBlacklist || !item.cfg.SupportsNginxAutoBlacklist() {
+			item.cfg.AutoBlacklist = domain.NginxAutoBlacklist{}
+		}
+		file, err := compileNginxConfigInternal(ctx, item.cfg, item.filename, input.Machine, input.Inbounds, inboundsByID, parsedTunnels, input.CertPaths, snippetsDir, usedMapVars, out)
 		if err != nil {
 			return nil, &NginxConfigCompileError{ConfigID: item.cfg.ID, Cause: err}
 		}
@@ -299,7 +337,8 @@ func CompileSingleNginxConfig(ctx context.Context, cfg domain.NginxConfig, machi
 	}
 	inboundsByID := indexInboundsByID(inbounds)
 	usedMapVars := make(map[string]struct{}, 1)
-	return compileNginxConfigInternal(ctx, cfg, filename, machine, inbounds, inboundsByID, nil, certPaths, cleanSnippetsDir, usedMapVars)
+	cfg.AutoBlacklist = domain.NginxAutoBlacklist{}
+	return compileNginxConfigInternal(ctx, cfg, filename, machine, inbounds, inboundsByID, nil, certPaths, cleanSnippetsDir, usedMapVars, nil)
 }
 
 func compileNginxConfigInternal(
@@ -313,6 +352,7 @@ func compileNginxConfigInternal(
 	certPaths map[string]CertPaths,
 	snippetsDir string,
 	usedMapVars map[string]struct{},
+	desired *protocol.DesiredNginx,
 ) (protocol.DesiredNginxFile, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.DesiredNginxFile{}, err
@@ -339,9 +379,9 @@ func compileNginxConfigInternal(
 			}
 			content, err = compileRawNginxSite(cfg, machine, inbounds, certPaths)
 		case NginxTemplateHTTPDecoy:
-			content, err = compileHTTPDecoy(cfg, filename, machine, inbounds, tunnels, certPaths, snippetsDir)
+			content, err = compileHTTPDecoy(cfg, filename, machine, inbounds, tunnels, certPaths, snippetsDir, desired)
 		case NginxTemplateHTTPProxyTransport:
-			content, err = compileHTTPProxyTransport(cfg, filename, machine, inbounds, inboundsByID, tunnels, certPaths, snippetsDir)
+			content, err = compileHTTPProxyTransport(cfg, filename, machine, inbounds, inboundsByID, tunnels, certPaths, snippetsDir, desired)
 		default:
 			return protocol.DesiredNginxFile{}, fmt.Errorf("%w: http_site does not support template %q", domain.ErrInvalidInput, cfg.TemplateID)
 		}
@@ -403,7 +443,7 @@ func compileRawNginxContent(cfg domain.NginxConfig, certPaths map[string]CertPat
 	return raw, nil
 }
 
-func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, tunnels []parsedNginxTunnel, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
+func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, tunnels []parsedNginxTunnel, certPaths map[string]CertPaths, snippetsDir string, desired *protocol.DesiredNginx) (string, error) {
 	var vars HTTPDecoyVars
 	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
 		return "", err
@@ -445,6 +485,7 @@ func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Ma
 	if err != nil {
 		return "", err
 	}
+	registerNginxAutoBlacklistLog(desired, cfg, filename, secPolicy)
 
 	return renderHTTPSiteConfig(httpSiteRenderOpts{
 		siteSlug:        strings.TrimSuffix(filename, ".conf"),
@@ -464,10 +505,11 @@ func compileHTTPDecoy(cfg domain.NginxConfig, filename string, machine domain.Ma
 		rootDir:         vars.RootDir,
 		tunnelRoutes:    tunnelRoutes,
 		security:        secPolicy,
+		autoEntries:     nginxAutoEntries(cfg),
 	})
 }
 
-func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, inboundsByID map[string]domain.Inbound, tunnels []parsedNginxTunnel, certPaths map[string]CertPaths, snippetsDir string) (string, error) {
+func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine domain.Machine, inbounds []domain.Inbound, inboundsByID map[string]domain.Inbound, tunnels []parsedNginxTunnel, certPaths map[string]CertPaths, snippetsDir string, desired *protocol.DesiredNginx) (string, error) {
 	var vars HTTPProxyTransportVars
 	if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
 		return "", err
@@ -526,6 +568,9 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine 
 	if err != nil {
 		return "", err
 	}
+	if _, root := seenPaths["/"]; !root {
+		registerNginxAutoBlacklistLog(desired, cfg, filename, secPolicy)
+	}
 
 	return renderHTTPSiteConfig(httpSiteRenderOpts{
 		siteSlug:        strings.TrimSuffix(filename, ".conf"),
@@ -546,6 +591,7 @@ func compileHTTPProxyTransport(cfg domain.NginxConfig, filename string, machine 
 		routes:          resolvedRoutes,
 		tunnelRoutes:    tunnelRoutes,
 		security:        secPolicy,
+		autoEntries:     nginxAutoEntries(cfg),
 	})
 }
 
@@ -665,6 +711,27 @@ type httpSiteRenderOpts struct {
 	routes          []HTTPTransportRoute
 	tunnelRoutes    []parsedNginxTunnel
 	security        *validatedHTTPSecurityPolicy
+	autoEntries     []domain.NginxBlacklistEntry
+}
+
+func nginxAutoEntries(cfg domain.NginxConfig) []domain.NginxBlacklistEntry {
+	if !cfg.AutoBlacklist.Enabled {
+		return nil
+	}
+	return cfg.AutoBlacklist.Entries
+}
+
+func registerNginxAutoBlacklistLog(desired *protocol.DesiredNginx, cfg domain.NginxConfig, filename string, security *validatedHTTPSecurityPolicy) {
+	if desired == nil || !cfg.AutoBlacklist.Enabled || security == nil || !security.accessLogEnabled {
+		return
+	}
+	if desired.AutoBlacklistLogs == nil {
+		desired.AutoBlacklistLogs = make(map[string]protocol.NginxAutoBlacklistLog)
+	}
+	desired.AutoBlacklistLogs[cfg.ID] = protocol.NginxAutoBlacklistLog{
+		File: strings.TrimSuffix(filename, ".conf") + ".access.log",
+		Key:  cfg.NginxAutoLogKey(),
+	}
 }
 
 func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
@@ -688,6 +755,27 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 	}
 
 	var b strings.Builder
+	hasRootRoute := slices.ContainsFunc(opts.routes, isHTTPRootRoute)
+	autoVariable := ""
+	if len(opts.autoEntries) > 0 && !hasRootRoute {
+		// Keep even the longest valid filename within Nginx's default variable hash bucket.
+		slugHash := sha256.Sum256([]byte(opts.siteSlug))
+		autoVariable = "$edgelink_auto_block_" + hex.EncodeToString(slugHash[:8])
+		fmt.Fprintf(&b, "geo $remote_addr %s {\n    default 0;\n", autoVariable)
+		addresses := make([]string, 0, len(opts.autoEntries))
+		for _, entry := range opts.autoEntries {
+			addr, err := netip.ParseAddr(entry.Address)
+			if err != nil || addr.Zone() != "" {
+				return "", fmt.Errorf("%w: invalid automatic blacklist IP", domain.ErrInvalidInput)
+			}
+			addresses = append(addresses, addr.Unmap().String())
+		}
+		slices.Sort(addresses)
+		for _, address := range slices.Compact(addresses) {
+			fmt.Fprintf(&b, "    %s 1;\n", address)
+		}
+		b.WriteString("}\n\n")
+	}
 	zoneSuffix := ""
 	if opts.security != nil {
 		zoneSuffix = sanitizeNginxZoneIdent(opts.siteSlug)
@@ -742,18 +830,14 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			}
 		}
 
-		hasRootRoute := false
 		for _, tr := range opts.tunnelRoutes {
 			writeNginxTunnelLocation(&b, tr)
 		}
 		for _, r := range opts.routes {
-			if r.Path == "/" {
-				hasRootRoute = true
-			}
 			writeHTTPTransportLocation(&b, r)
 		}
 		if !hasRootRoute {
-			writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir)
+			writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir, autoVariable)
 		}
 		b.WriteString("}\n")
 	}
@@ -777,18 +861,14 @@ func renderHTTPSiteConfig(opts httpSiteRenderOpts) (string, error) {
 			if opts.security != nil {
 				writeHTTPSecurityDirectives(&b, opts.siteSlug, zoneSuffix, opts.security)
 			}
-			hasRootRoute := false
 			for _, tr := range opts.tunnelRoutes {
 				writeNginxTunnelLocation(&b, tr)
 			}
 			for _, r := range opts.routes {
-				if r.Path == "/" {
-					hasRootRoute = true
-				}
 				writeHTTPTransportLocation(&b, r)
 			}
 			if !hasRootRoute {
-				writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir)
+				writeHTTPFallbackLocation(&b, opts.upstreamURL, opts.rootDir, autoVariable)
 			}
 		}
 		b.WriteString("}\n")
@@ -998,8 +1078,11 @@ func writeHTTPTransportLocation(b *strings.Builder, r HTTPTransportRoute) {
 	b.WriteString("    }\n")
 }
 
-func writeHTTPFallbackLocation(b *strings.Builder, upstreamURL, rootDir string) {
+func writeHTTPFallbackLocation(b *strings.Builder, upstreamURL, rootDir, autoVariable string) {
 	b.WriteString("    location / {\n")
+	if autoVariable != "" {
+		fmt.Fprintf(b, "        if (%s) { return 403; }\n", autoVariable)
+	}
 	switch {
 	case upstreamURL != "":
 		fmt.Fprintf(b, "        proxy_pass %s;\n", upstreamURL)

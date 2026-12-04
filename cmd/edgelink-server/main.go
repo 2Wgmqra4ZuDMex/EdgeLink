@@ -158,6 +158,7 @@ func main() {
 	go certSvc.StartRenewLoop(sigCtx, 12*time.Hour)
 	lifecycleSvc := lifecycle.NewScheduler(st, hub, lifecycle.WithLogger(logger))
 	go lifecycleSvc.Start(sigCtx, time.Minute)
+	go lifecycle.RunNginxAutoBlacklist(sigCtx, st, hub, logger)
 
 	errCh := make(chan error, 1)
 	go func() {

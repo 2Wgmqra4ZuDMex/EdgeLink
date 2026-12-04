@@ -416,20 +416,21 @@ func IsValidNginxKind(kind string) bool {
 
 // NginxConfig stores managed HTTP site, stream SNI, or snippet definitions for a machine.
 type NginxConfig struct {
-	ID               string    `json:"id"`
-	MachineID        string    `json:"machine_id"`
-	Kind             string    `json:"kind"`
-	Name             string    `json:"name"`
-	Domains          []string  `json:"domains"`
-	ListenPorts      []int     `json:"listen_ports"`
-	CertificateID    *string   `json:"certificate_id,omitempty"`
-	TemplateID       string    `json:"template_id"`
-	TemplateVarsJSON string    `json:"template_vars_json"`
-	RawContent       string    `json:"raw_content"`
-	Enabled          bool      `json:"enabled"`
-	Version          int64     `json:"version"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID               string             `json:"id"`
+	MachineID        string             `json:"machine_id"`
+	Kind             string             `json:"kind"`
+	Name             string             `json:"name"`
+	Domains          []string           `json:"domains"`
+	ListenPorts      []int              `json:"listen_ports"`
+	CertificateID    *string            `json:"certificate_id,omitempty"`
+	TemplateID       string             `json:"template_id"`
+	TemplateVarsJSON string             `json:"template_vars_json"`
+	RawContent       string             `json:"raw_content"`
+	AutoBlacklist    NginxAutoBlacklist `json:"-"`
+	Enabled          bool               `json:"enabled"`
+	Version          int64              `json:"version"`
+	CreatedAt        time.Time          `json:"created_at"`
+	UpdatedAt        time.Time          `json:"updated_at"`
 }
 
 // Inbound describes a physical sing-box listener on a machine.

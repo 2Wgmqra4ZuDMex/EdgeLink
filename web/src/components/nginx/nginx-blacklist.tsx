@@ -8,6 +8,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api-client";
@@ -71,6 +72,7 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
   const [duration, setDuration] = useState("permanent");
   const [expiry, setExpiry] = useState("");
   const [saving, setSaving] = useState(false);
+  const [autoAllow, setAutoAllow] = useState(false);
   const [error, setError] = useState("");
   const site = sites.find((item) => item.id === siteId);
   const removal = target.remove?.entry;
@@ -96,6 +98,8 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
           address: target.remove.entry.address,
           machine_id: confirmedMachineId,
           site_version: target.remove.siteVersion,
+          automatic: removal?.source === "automatic",
+          auto_allow: autoAllow,
         })
         : await api.nginxConfigs.addBlacklistEntry(site.id, {
           address: address.trim(),
@@ -131,6 +135,12 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
               <Input id="blacklist-address" value={address} onChange={(event) => setAddress(event.target.value)}
                 readOnly={Boolean(target.address)} required autoComplete="off" spellCheck={false} />
             </Field>
+            {removal?.source === "automatic" && (
+              <Field orientation="horizontal">
+                <Switch id="blacklist-remove-allow" checked={autoAllow} onCheckedChange={setAutoAllow} />
+                <FieldLabel htmlFor="blacklist-remove-allow">同时加入自动拉黑白名单</FieldLabel>
+              </Field>
+            )}
             {!removal && (
               <>
                 <Field>
@@ -171,6 +181,55 @@ export function NginxBlacklistDialog({ target, machineId, machineName, sites, on
   );
 }
 
+function AutoBlacklistSettings({ view, onSave, saving }: {
+  view: NginxBlacklistView;
+  onSave: (settings: { auto_enabled?: boolean; auto_allowlist?: string[] }) => Promise<boolean>;
+  saving: boolean;
+}) {
+  const [draft, setDraft] = useState<string>();
+  const status = view.auto_status;
+  const hint = status === "unsupported" ? `不支持 · ${view.auto_unsupported_reason ?? "此站点有自定义配置或原始片段"}`
+    : status === "upgrade_required" ? "需要升级边缘"
+    : status === "offline" ? "边缘服务器离线" : "";
+
+  return (
+    <div className="space-y-3">
+      <Field orientation="horizontal">
+        <Switch id="auto-blacklist-enabled" checked={view.auto_enabled && status !== "unsupported"}
+          disabled={saving || status === "unsupported" || (!view.auto_enabled && status !== "ready")}
+          onCheckedChange={(enabled) => { void onSave({ auto_enabled: enabled }); }} />
+        <FieldLabel htmlFor="auto-blacklist-enabled">自动拉黑</FieldLabel>
+        {hint && <span className="text-sm text-muted-foreground">{hint}</span>}
+      </Field>
+      {status !== "unsupported" && (
+        <>
+          <p className="text-sm text-muted-foreground">十分钟内至少十次触发两类敏感路径拦截时，自动封禁伪装网页一小时。</p>
+          <p className="text-sm text-muted-foreground">站点在 CDN 后面时不要打开：看到的是 CDN 的 IP，会误封。</p>
+          {!view.auto_log_enabled && <p className="text-sm text-muted-foreground">请在站点的安全设置中开启访问日志和敏感路径拦截，才能收集封禁依据。</p>}
+          <form className="space-y-2" onSubmit={async (event) => {
+            event.preventDefault();
+            if (draft === undefined || saving) return;
+            const addresses = draft.split(/\s+/).filter(Boolean);
+            if (addresses.some((address) => !canonicalizeIPOrCIDR(address))) {
+              toast.error("请输入有效的白名单 IP 或网段，每行一条。");
+              return;
+            }
+            if (await onSave({ auto_allowlist: addresses })) setDraft(undefined);
+          }}>
+            <Field>
+              <FieldLabel htmlFor="auto-blacklist-allowlist">自动拉黑白名单（每行一个 IP 或网段）</FieldLabel>
+              <Textarea id="auto-blacklist-allowlist" rows={2} value={draft ?? view.auto_allowlist.join("\n")}
+                disabled={saving} onChange={(event) => setDraft(event.target.value)} spellCheck={false} />
+              <p className="text-sm text-muted-foreground">中心服务器和你自己常用的 IP 请加入白名单。</p>
+            </Field>
+            <Button type="submit" size="sm" variant="outline" disabled={saving || draft === undefined}>保存白名单</Button>
+          </form>
+        </>
+      )}
+    </div>
+  );
+}
+
 function machineSyncLabel(sync: NginxBlacklistView["machine_sync"]): string {
   switch (sync.state) {
     case "reported": return `边缘服务器报告已应用第 ${sync.reported_version} 版配置`;
@@ -199,11 +258,31 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
   const selected = sites.some((site) => site.id === siteId) ? siteId : (sites[0]?.id ?? "");
   const [result, setResult] = useState<{ id: string; view?: NginxBlacklistView; error?: string }>();
   const [refresh, setRefresh] = useState(0);
+  const [savingAuto, setSavingAuto] = useState(false);
   const view = result?.id === selected && result.view?.machine_id === machineId ? result.view : undefined;
   const error = result?.id === selected
     ? result.error ?? (result.view && result.view.machine_id !== machineId ? "站点已迁移，请刷新配置并重新选择服务器。" : undefined)
     : undefined;
   const sync = view?.machine_sync;
+
+  async function saveAuto(settings: { auto_enabled?: boolean; auto_allowlist?: string[] }) {
+    if (!view || savingAuto) return false;
+    setSavingAuto(true);
+    try {
+      const next = await api.nginxConfigs.setAutoBlacklist(selected, {
+        machine_id: machineId, site_version: view.site_version, ...settings,
+      });
+      setResult({ id: selected, view: next });
+      toast.success("已保存自动拉黑设置");
+      return true;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "自动拉黑设置保存失败");
+      return false;
+    } finally {
+      setSavingAuto(false);
+      setRefresh((value) => value + 1);
+    }
+  }
 
   useEffect(() => {
     if (!selected) return;
@@ -236,7 +315,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
         <div className="grid min-w-0 items-end gap-3 sm:grid-cols-[minmax(0,14rem)_minmax(0,17rem)_auto] sm:justify-start">
           <NginxOptionField id="blacklist-machine" label="边缘服务器" value={machineId} options={machines} onChange={onMachineChange} />
           <NginxOptionField id="blacklist-site" label="站点" value={selected} options={siteOptions(sites)} onChange={onSiteChange} placeholder="没有支持的托管站点" />
-          <Button size="sm" disabled={!selected} onClick={() => onAction({ address: "", siteId: selected })}>加入黑名单…</Button>
+          <Button size="sm" disabled={!view?.manual_supported} onClick={() => onAction({ address: "", siteId: selected })}>加入黑名单…</Button>
         </div>
         {error && <Alert variant="destructive"><AlertDescription>{error} <Button variant="link" onClick={() => setRefresh((value) => value + 1)}>重试</Button></AlertDescription></Alert>}
         {sync && (
@@ -253,6 +332,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
         )}
         {view && view.expiration_pending > 0 && <Alert><AlertDescription>有 {view.expiration_pending} 条已到期，等待中心服务器处理。</AlertDescription></Alert>}
         {view?.allow_only && <p className="text-sm text-muted-foreground">该站点仅允许白名单地址访问。</p>}
+        {view && <AutoBlacklistSettings key={selected} view={view} onSave={saveAuto} saving={savingAuto} />}
         {!view?.entries.length ? (
           <p role="status" className="text-sm text-muted-foreground">
             {error ? "无法显示黑名单。" : !selected ? "请选择有托管 HTTP 站点的边缘服务器。" : !view ? "正在读取黑名单…" : "暂无黑名单条目。"}
@@ -265,9 +345,9 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
             </TableRow></TableHeader>
             <TableBody>
               {view.entries.map((entry) => (
-                <TableRow key={entry.address}>
+                <TableRow key={`${entry.source}:${entry.address}`}>
                   <TableCell className="font-mono">{entry.address}</TableCell>
-                  <TableCell>{entry.source === "historical" ? "历史配置" : "手动"}{entry.actor && <div className="text-muted-foreground">{entry.actor}</div>}</TableCell>
+                  <TableCell>{entry.source === "automatic" ? "自动" : entry.source === "historical" ? "历史配置" : "手动"}{entry.actor && <div className="text-muted-foreground">{entry.actor}</div>}</TableCell>
                   <TableCell>{entry.added_at ? formatDateTime(entry.added_at) : "—"}</TableCell>
                   <TableCell className="min-w-24 max-w-56 whitespace-normal break-words">{entry.note || "—"}</TableCell>
                   <TableCell>{entry.expires_at ? formatDateTime(entry.expires_at) : entry.source === "manual" ? "长期保留" : "—"}</TableCell>

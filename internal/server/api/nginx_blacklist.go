@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"edgelink/internal/domain"
+	"edgelink/internal/server/compiler"
 )
 
 func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, siteID, actor string) {
@@ -14,6 +15,50 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 	dispatched := false
 	switch r.Method {
 	case http.MethodGet:
+	case http.MethodPatch:
+		var request struct {
+			MachineID   string    `json:"machine_id"`
+			SiteVersion int64     `json:"site_version"`
+			Enabled     *bool     `json:"auto_enabled"`
+			Allowlist   *[]string `json:"auto_allowlist"`
+		}
+		if err := decodeJSONBody(r, &request); err != nil || request.MachineID == "" || request.SiteVersion <= 0 ||
+			(request.Enabled == nil && request.Allowlist == nil) {
+			writeJSONError(w, http.StatusBadRequest, "缺少站点版本或自动拉黑设置")
+			return
+		}
+		if request.Enabled != nil && *request.Enabled {
+			site, err := s.store.GetNginxConfig(ctx, siteID)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			if !site.SupportsNginxAutoBlacklist() {
+				writeJSONError(w, http.StatusBadRequest, "此站点不支持自动拉黑")
+				return
+			}
+			rootProxy, err := compiler.NginxSiteHasRootProxy(ctx, *site, s.store.ListInboundsByMachine)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			if rootProxy {
+				writeJSONError(w, http.StatusBadRequest, "代理占用 /，此站点不支持自动拉黑")
+				return
+			}
+			if s.hub == nil || s.hub.NginxAutoBlacklistStatus(site.MachineID) != "ready" {
+				writeJSONError(w, http.StatusConflict, "需要升级边缘并等待边缘服务器在线")
+				return
+			}
+		}
+		changed, err := s.store.SetNginxAutoBlacklist(ctx, siteID, request.MachineID, request.SiteVersion, request.Enabled, request.Allowlist)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if changed && s.hub != nil {
+			dispatched = s.hub.NotifyMachineStrict(ctx, request.MachineID) == nil
+		}
 	case http.MethodPost, http.MethodDelete:
 		var request struct {
 			MachineID   string     `json:"machine_id"`
@@ -21,6 +66,8 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 			Address     string     `json:"address"`
 			Note        string     `json:"note"`
 			ExpiresAt   *time.Time `json:"expires_at"`
+			Auto        bool       `json:"automatic"`
+			AutoAllow   bool       `json:"auto_allow"`
 		}
 		if err := decodeJSONBody(r, &request); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -44,6 +91,7 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 			MachineID: request.MachineID, SiteVersion: request.SiteVersion,
 			Address: request.Address, Actor: actor, Note: note, ExpiresAt: request.ExpiresAt,
 			Remove: r.Method == http.MethodDelete,
+			Auto:   request.Auto, AutoAllow: request.AutoAllow,
 		})
 		if err != nil {
 			writeDomainError(w, err)
@@ -53,7 +101,7 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 			dispatched = s.hub.NotifyMachineStrict(ctx, machineID) == nil
 		}
 	default:
-		w.Header().Set("Allow", "GET, POST, DELETE")
+		w.Header().Set("Allow", "GET, PATCH, POST, DELETE")
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
@@ -68,8 +116,28 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 		return
 	}
 	view.Sync = domain.MachineSyncStatus{State: "offline"}
+	view.AutoStatus = "offline"
 	if s.hub != nil {
 		view.Sync = s.hub.MachineSyncStatus(machine.ID, machine.DesiredVersion)
+		view.AutoStatus = s.hub.NginxAutoBlacklistStatus(machine.ID)
+	}
+	if !view.AutoSupported {
+		view.AutoStatus = "unsupported"
+	} else {
+		site, err := s.store.GetNginxConfig(ctx, siteID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		rootProxy, err := compiler.NginxSiteHasRootProxy(ctx, *site, s.store.ListInboundsByMachine)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if rootProxy {
+			view.AutoStatus = "unsupported"
+			view.AutoUnsupportedReason = "代理占用 /，没有可拦截的伪装网页"
+		}
 	}
 	view.Dispatched = dispatched
 	writeJSON(w, http.StatusOK, view)

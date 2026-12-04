@@ -2127,6 +2127,22 @@ func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request, id 
 			return
 		}
 	}
+	sites, err := s.store.ListNginxConfigsByMachine(ctx, cur.MachineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	for _, site := range sites {
+		referenced, err := compiler.NginxConfigReferencesInbound(site, cur.ID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if referenced {
+			writeDomainError(w, fmt.Errorf("%w: 入站 %q 正被 Nginx 配置 %q 使用，请先解除引用", domain.ErrConflict, cur.Tag, site.Name))
+			return
+		}
+	}
 	if err := s.store.DeleteInbound(ctx, id); err != nil {
 		writeDomainError(w, err)
 		return

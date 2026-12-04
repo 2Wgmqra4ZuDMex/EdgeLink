@@ -22,6 +22,7 @@ type NginxBlacklistView struct {
 	Entries           []NginxBlacklistEntry `json:"entries"`
 	AllowOnly         bool                  `json:"allow_only"`
 	MachineUp         bool                  `json:"machine_online"`
+	SyncFailure       *NginxSyncFailure     `json:"sync_failure,omitempty"`
 }
 
 type NginxBlacklistChange struct {

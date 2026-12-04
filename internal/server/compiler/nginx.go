@@ -50,6 +50,53 @@ type NginxCompileInput struct {
 	SnippetsDir    string
 }
 
+type NginxConfigCompileError struct {
+	ConfigID string
+	Cause    error
+}
+
+func (err *NginxConfigCompileError) Error() string { return err.Cause.Error() }
+func (err *NginxConfigCompileError) Unwrap() error { return err.Cause }
+
+type NginxMissingInboundError struct{ InboundID string }
+
+func (err *NginxMissingInboundError) Error() string {
+	return fmt.Sprintf("%v: inbound %q not found", domain.ErrInvalidInput, err.InboundID)
+}
+func (err *NginxMissingInboundError) Unwrap() error { return domain.ErrInvalidInput }
+
+func NginxConfigReferencesInbound(cfg domain.NginxConfig, inboundID string) (bool, error) {
+	if !cfg.Enabled {
+		return false, nil
+	}
+	switch strings.TrimSpace(cfg.TemplateID) {
+	case NginxTemplateHTTPProxyTransport:
+		var vars HTTPProxyTransportVars
+		if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
+			return false, err
+		}
+		for _, route := range vars.Routes {
+			if strings.TrimSpace(route.InboundID) == inboundID {
+				return true, nil
+			}
+		}
+	case NginxTemplateStreamSNIRouter:
+		var vars StreamSNIRouterVars
+		if err := unmarshalTemplateVars(cfg.TemplateVarsJSON, &vars); err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(vars.DefaultInboundID) == inboundID {
+			return true, nil
+		}
+		for _, route := range vars.Routes {
+			if strings.TrimSpace(route.InboundID) == inboundID {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // HTTPSecurityPolicy configures rate limiting, connection limits, IP access control,
 // bot/sensitive-path blocking, and access logging for compiled HTTP sites.
 type HTTPSecurityPolicy struct {
@@ -213,7 +260,7 @@ func CompileNginx(ctx context.Context, input NginxCompileInput) (*protocol.Desir
 	for _, item := range enabled {
 		file, err := compileNginxConfigInternal(ctx, item.cfg, item.filename, input.Machine, input.Inbounds, inboundsByID, parsedTunnels, input.CertPaths, snippetsDir, usedMapVars)
 		if err != nil {
-			return nil, err
+			return nil, &NginxConfigCompileError{ConfigID: item.cfg.ID, Cause: err}
 		}
 		switch item.cfg.Kind {
 		case domain.NginxKindHTTPSite:
@@ -1079,7 +1126,7 @@ func resolveHTTPTransportRoute(r HTTPTransportRoute, inboundsByID map[string]dom
 	if out.InboundID != "" {
 		in, ok := inboundsByID[out.InboundID]
 		if !ok {
-			return HTTPTransportRoute{}, fmt.Errorf("%w: inbound %q not found", domain.ErrInvalidInput, out.InboundID)
+			return HTTPTransportRoute{}, &NginxMissingInboundError{InboundID: out.InboundID}
 		}
 		if out.Backend == "" {
 			backend, err := inboundLocalBackend(in)

@@ -1145,7 +1145,7 @@ export interface NginxBlacklistEntry {
   added_at?: string;
   expires_at?: string;
   removed_at?: string;
-  state: "applied" | "pending" | "failed" | "rolled_back" | "site_disabled" | "unknown";
+  state: "applied" | "pending" | "failed" | "rolled_back" | "site_disabled" | "unknown" | "compile_failed" | "delivery_failed";
   other_denies?: string[];
   outside_allowlist?: boolean;
 }
@@ -1157,6 +1157,7 @@ export interface NginxBlacklistView {
   entries: NginxBlacklistEntry[];
   allow_only: boolean;
   machine_online: boolean;
+  sync_failure?: { version: number; state: "compile_failed" | "delivery_failed"; message?: string; config_id?: string };
 }
 
 export interface Plan {

@@ -180,12 +180,14 @@ function entryState(entry: NginxBlacklistEntry, online: boolean): string {
     case "pending": return online ? "已保存，等待应用" : "已保存，等待应用 · 边缘服务器离线";
     case "failed": return "应用失败";
     case "rolled_back": return "应用失败，Nginx 已回滚";
+    case "compile_failed": return "中心编译失败";
+    case "delivery_failed": return "中心下发失败";
     case "site_disabled": return "站点已停用";
     case "unknown": return "应用状态未知";
   }
 }
 
-export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refreshVersion, onMachineChange, onSiteChange, onAction }: {
+export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refreshVersion, onMachineChange, onSiteChange, onAction, onInspectConfig }: {
   machineId: string;
   machines: Option[];
   sites: NginxConfig[];
@@ -194,6 +196,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
   onMachineChange: (id: string) => void;
   onSiteChange: (id: string) => void;
   onAction: (target: BlacklistTarget) => void;
+  onInspectConfig: (id: string) => void;
 }) {
   const selected = sites.some((site) => site.id === siteId) ? siteId : (sites[0]?.id ?? "");
   const [result, setResult] = useState<{ id: string; view?: NginxBlacklistView; error?: string }>();
@@ -202,6 +205,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
   const error = result?.id === selected
     ? result.error ?? (result.view && result.view.machine_id !== machineId ? "站点已迁移，请刷新配置并重新选择服务器。" : undefined)
     : undefined;
+  const failure = view?.sync_failure;
 
   useEffect(() => {
     if (!selected) return;
@@ -237,7 +241,18 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
           <Button size="sm" disabled={!selected} onClick={() => onAction({ address: "", siteId: selected })}>加入黑名单…</Button>
         </div>
         {error && <Alert variant="destructive"><AlertDescription>{error} <Button variant="link" onClick={() => setRefresh((value) => value + 1)}>重试</Button></AlertDescription></Alert>}
-        {view && !view.machine_online && <Alert><AlertDescription>边缘服务器离线。列表反映中心服务器保存的配置和上次应用结果。</AlertDescription></Alert>}
+        {view && !view.machine_online && <Alert><AlertDescription>边缘服务器离线，当前生效状态将在重新连接后确认。</AlertDescription></Alert>}
+        {failure && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {failure.state === "compile_failed" ? "中心编译失败。" : "中心下发失败。"}
+              {failure.message}
+              {failure.config_id && (
+                <Button type="button" size="sm" variant="link" onClick={() => onInspectConfig(failure.config_id ?? "")}>检查出错的 Nginx 配置</Button>
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
         {view && view.expiration_pending > 0 && <Alert><AlertDescription>有 {view.expiration_pending} 条已到期，等待中心服务器处理。</AlertDescription></Alert>}
         {view?.allow_only && <p className="text-sm text-muted-foreground">该站点仅允许白名单地址访问。</p>}
         {!view?.entries.length ? (
@@ -258,7 +273,7 @@ export function NginxBlacklistPanel({ machineId, machines, sites, siteId, refres
                   <TableCell>{entry.added_at ? formatDateTime(entry.added_at) : "—"}</TableCell>
                   <TableCell className="min-w-24 max-w-56 whitespace-normal break-words">{entry.note || "—"}</TableCell>
                   <TableCell>{entry.expires_at ? formatDateTime(entry.expires_at) : entry.source === "manual" ? "长期保留" : "—"}</TableCell>
-                  <TableCell><Badge variant={entry.state === "failed" || entry.state === "rolled_back" ? "destructive" : "secondary"}>{entryState(entry, view.machine_online)}</Badge>
+                  <TableCell><Badge variant={entry.state.endsWith("failed") || entry.state === "rolled_back" ? "destructive" : "secondary"}>{entryState(entry, view.machine_online)}</Badge>
                     {entry.removed_at && entry.state !== "applied" && <div className="text-xs text-muted-foreground">解除申请</div>}
                   </TableCell>
                   <TableCell>{!entry.removed_at && <Button variant="outline" size="xs" onClick={() => onAction({

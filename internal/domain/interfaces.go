@@ -152,7 +152,7 @@ type Store interface {
 	UpdateNginxConfigIfVersion(ctx context.Context, cfg *NginxConfig, protectBlacklist bool) error
 	DeleteNginxConfig(ctx context.Context, id string) error
 	DeleteNginxConfigAndBump(ctx context.Context, id string) (string, error)
-	ListNginxBlacklist(ctx context.Context, siteID string) (NginxBlacklistView, error)
+	ListNginxBlacklist(ctx context.Context, siteID string, runtime ...func(string) NginxBlacklistRuntime) (NginxBlacklistView, error)
 	ChangeNginxBlacklist(ctx context.Context, siteID string, change NginxBlacklistChange) (string, error)
 	ExpireNginxBlacklist(ctx context.Context, now time.Time) ([]string, error)
 

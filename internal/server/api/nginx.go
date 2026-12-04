@@ -164,6 +164,8 @@ func (s *Server) handleCreateNginxConfig(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "machine_id is required")
 		return
 	}
+	unlock := s.lockChainKeys("machine:" + machineID)
+	defer unlock()
 	machine, err := s.store.GetMachine(ctx, machineID)
 	if err != nil {
 		writeDomainError(w, err)
@@ -312,6 +314,8 @@ func (s *Server) handleUpdateNginxConfig(w http.ResponseWriter, r *http.Request,
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled
 	}
+	unlock := s.lockChainKeys("machine:"+oldMachineID, "machine:"+cur.MachineID)
+	defer unlock()
 
 	if err := s.validateAndCompileNginxConfig(ctx, *cur, *machine, cur.ID); err != nil {
 		writeDomainError(w, err)

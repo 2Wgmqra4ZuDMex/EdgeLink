@@ -1106,7 +1106,14 @@ export function NginxPage() {
           {pageTab === "blacklist" && (
             <NginxBlacklistPanel machineId={analyticsMachineId} machines={analyticsMachineItems} sites={blacklistSites}
               siteId={targetBlacklistSiteId} refreshVersion={blacklistRefresh} onMachineChange={changeAnalyticsMachine}
-              onSiteChange={setTargetBlacklistSiteId} onAction={setBlacklistTarget} />
+              onSiteChange={setTargetBlacklistSiteId} onAction={setBlacklistTarget} onInspectConfig={async (id) => {
+                try {
+                  setEditing(await api.nginxConfigs.get(id));
+                  setFormOpen(true);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "读取 Nginx 配置失败");
+                }
+              }} />
           )}
         </TabsContent>
       </Tabs>

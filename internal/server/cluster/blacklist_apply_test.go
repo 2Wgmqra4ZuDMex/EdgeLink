@@ -80,13 +80,13 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 			waitForState := func(want string) {
 				t.Helper()
 				for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-					view, err := st.ListNginxBlacklist(ctx, site.ID)
+					view, err := st.ListNginxBlacklist(ctx, site.ID, hub.NginxBlacklistRuntime)
 					state, stateErr := st.GetMachine(ctx, machine.ID)
 					if err == nil && stateErr == nil && len(view.Entries) == 1 && view.Entries[0].State == want && (state.LastError != "" || scenario != "older_success_before_rollback") {
 						return
 					}
 				}
-				view, _ := st.ListNginxBlacklist(ctx, site.ID)
+				view, _ := st.ListNginxBlacklist(ctx, site.ID, hub.NginxBlacklistRuntime)
 				t.Fatalf("wanted blacklist state %q, got %+v", want, view.Entries)
 			}
 			if scenario == "older_success_before_rollback" {
@@ -110,5 +110,42 @@ func TestBlacklistApplyResultsAcrossRetries(t *testing.T) {
 			})
 			waitForState("applied")
 		})
+	}
+}
+
+func TestBlacklistDeliveryFailureAndRetry(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	machine := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken("delivery-fixture"), DesiredVersion: 5}
+	if err := store.CreateMachine(ctx, machine); err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(store, compiler.NewCompiler())
+	defer hub.Close()
+	conn := &agentConn{machineID: machine.ID, sendCh: make(chan []byte, 1), done: make(chan struct{}),
+		nginxRuntime: domain.NginxBlacklistRuntime{Online: true, RunningVersion: 4}}
+	hub.mu.Lock()
+	hub.conns[machine.ID] = conn
+	hub.mu.Unlock()
+	defer func() {
+		hub.mu.Lock()
+		delete(hub.conns, machine.ID)
+		hub.mu.Unlock()
+	}()
+	conn.sendCh <- []byte("fixture full queue")
+	if err := hub.NotifyMachine(ctx, machine.ID); err == nil {
+		t.Fatal("full send queue accepted another configuration")
+	}
+	runtime := hub.NginxBlacklistRuntime(machine.ID)
+	if got := runtime.EntryState(5, 5, true, false); got != "delivery_failed" {
+		t.Fatalf("full queue yielded state %q", got)
+	}
+	<-conn.sendCh
+	if err := hub.NotifyMachine(ctx, machine.ID); err != nil {
+		t.Fatal(err)
+	}
+	runtime = hub.NginxBlacklistRuntime(machine.ID)
+	if got := runtime.EntryState(5, 5, true, false); got != "pending" {
+		t.Fatalf("successful resend yielded state %q", got)
 	}
 }

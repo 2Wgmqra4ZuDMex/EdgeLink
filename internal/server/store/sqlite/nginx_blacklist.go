@@ -229,7 +229,7 @@ func checkBlacklistReplacement(ctx context.Context, tx *sql.Tx, old, next *domai
 	if !protect {
 		return nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT address FROM nginx_blacklist_entries WHERE site_id = ?`, old.ID)
+	rows, err := tx.QueryContext(ctx, `SELECT address FROM nginx_blacklist_entries WHERE site_id = ? AND added_at IS NOT NULL`, old.ID)
 	if err != nil {
 		return err
 	}
@@ -257,7 +257,7 @@ func readBlacklistSite(ctx context.Context, tx *sql.Tx, siteID string) (*domain.
 	return cfg, nil
 }
 
-func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.NginxBlacklistView, error) {
+func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string, live ...func(string) domain.NginxBlacklistRuntime) (domain.NginxBlacklistView, error) {
 	view := domain.NginxBlacklistView{Entries: []domain.NginxBlacklistEntry{}}
 	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -284,12 +284,25 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 		return view, translateErr(err, false)
 	}
 	view.MachineUp = online == string(domain.MachineStatusOnline)
+	runtime := domain.NginxBlacklistRuntime{Online: true, RunningVersion: applied}
+	if failed > 0 {
+		state := "failed"
+		if rolledBack {
+			state = "rolled_back"
+		}
+		runtime.EdgeFailure = &domain.NginxSyncFailure{Version: failed, State: state}
+	}
+	if len(live) > 0 {
+		runtime = live[0](cfg.MachineID)
+		view.MachineUp = runtime.Online
+		view.SyncFailure = runtime.CenterFailure
+	}
 	view.AllowOnly = len(policy.allow) > 0
 	now := time.Now().UTC()
 	rows, err := tx.QueryContext(ctx, `SELECT address, actor, note, added_at, expires_at, removed_at, desired_version
 		FROM nginx_blacklist_entries WHERE site_id = ? AND
 		(removed_at IS NULL OR desired_version > ? OR removed_at >= ?) ORDER BY removed_at DESC, address`,
-		siteID, applied, toUnixNano(now.Add(-24*time.Hour)))
+		siteID, runtime.RunningVersion, toUnixNano(now.Add(-24*time.Hour)))
 	if err != nil {
 		return view, err
 	}
@@ -307,23 +320,10 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 			entry.Source = "historical"
 		}
 		entry.AddedAt, entry.ExpiresAt, entry.RemovedAt = nullInt64ToTimePtr(added), nullInt64ToTimePtr(expiry), nullInt64ToTimePtr(removed)
-		switch {
-		case applied >= version:
-			entry.State = "applied"
-		case failed >= version:
-			entry.State = "failed"
-			if rolledBack {
-				entry.State = "rolled_back"
-			}
-		default:
-			entry.State = "pending"
-		}
+		entry.State = runtime.EntryState(version, desired, cfg.Enabled, removed.Valid)
 		if removed.Valid {
 			view.Entries = append(view.Entries, entry)
 		} else {
-			if !cfg.Enabled {
-				entry.State = "site_disabled"
-			}
 			metadata[entry.Address] = entry
 		}
 	}
@@ -344,12 +344,7 @@ func (s *Store) ListNginxBlacklist(ctx context.Context, siteID string) (domain.N
 			view.ExpirationPending++
 		}
 		if !exists {
-			entry = domain.NginxBlacklistEntry{Address: address, Source: "historical", State: "unknown"}
-			if !cfg.Enabled {
-				entry.State = "site_disabled"
-			} else if desired > 0 && applied == desired {
-				entry.State = "applied"
-			}
+			entry = domain.NginxBlacklistEntry{Address: address, Source: "historical", State: runtime.EntryState(0, desired, cfg.Enabled, false)}
 		}
 		if overlap := deny.overlap(prefix, address); overlap != "" {
 			entry.OtherDenies = []string{overlap}
@@ -558,20 +553,28 @@ func reconcileBlacklistMetadata(ctx context.Context, tx *sql.Tx, old, cfg *domai
 // RecordMachineApplyFailure associates an existing apply.result with its desired
 // version so a failure of older configuration cannot be shown for a newer ban.
 func (s *Store) RecordMachineApplyFailure(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack bool) error {
+	return s.recordMachineApplyFailure(ctx, machineID, desired, message, nginxRolledBack, nil)
+}
+
+func (s *Store) RecordMachineApplyFailureOnConnection(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack bool, running int64) error {
+	return s.recordMachineApplyFailure(ctx, machineID, desired, message, nginxRolledBack, &running)
+}
+
+func (s *Store) recordMachineApplyFailure(ctx context.Context, machineID string, desired int64, message string, nginxRolledBack bool, running *int64) error {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO nginx_blacklist_apply_failures (machine_id, desired_version, nginx_rolled_back)
-		SELECT id, ?, ? FROM machines WHERE id = ? AND applied_version < ?
+		SELECT id, ?, ? FROM machines WHERE id = ? AND COALESCE(?, applied_version) < ?
 		ON CONFLICT(machine_id) DO UPDATE SET desired_version = excluded.desired_version, nginx_rolled_back = excluded.nginx_rolled_back
-		WHERE excluded.desired_version >= nginx_blacklist_apply_failures.desired_version`, desired, nginxRolledBack, machineID, desired); err != nil {
+		WHERE excluded.desired_version >= nginx_blacklist_apply_failures.desired_version`, desired, nginxRolledBack, machineID, running, desired); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE machines SET last_error = ?, updated_at = ? WHERE id = ? AND applied_version < ?
+	if _, err := tx.ExecContext(ctx, `UPDATE machines SET last_error = ?, updated_at = ? WHERE id = ? AND COALESCE(?, applied_version) < ?
 		AND EXISTS (SELECT 1 FROM nginx_blacklist_apply_failures WHERE machine_id = ? AND desired_version = ?)`,
-		message, toUnixNano(time.Now()), machineID, desired, machineID, desired); err != nil {
+		message, toUnixNano(time.Now()), machineID, running, desired, machineID, desired); err != nil {
 		return err
 	}
 	return tx.Commit()

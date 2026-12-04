@@ -56,11 +56,15 @@ func (s *Server) handleNginxBlacklist(w http.ResponseWriter, r *http.Request, si
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	view, err := s.store.ListNginxBlacklist(ctx, siteID)
+	view, err := s.store.ListNginxBlacklist(ctx, siteID, func(machineID string) domain.NginxBlacklistRuntime {
+		if s.hub == nil {
+			return domain.NginxBlacklistRuntime{}
+		}
+		return s.hub.NginxBlacklistRuntime(machineID)
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	view.MachineUp = s.hub != nil && s.hub.IsMachineConnected(view.MachineID)
 	writeJSON(w, http.StatusOK, view)
 }

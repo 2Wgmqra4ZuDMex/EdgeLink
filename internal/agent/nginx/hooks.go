@@ -670,28 +670,6 @@ func hasActiveInclude(conf, target string) bool {
 	return found
 }
 
-// CertificatePaths returns the literal TLS file paths referenced by managed Nginx configs.
-func CertificatePaths(desired *protocol.DesiredNginx) map[string]struct{} {
-	paths := make(map[string]struct{})
-	for _, files := range [][]protocol.DesiredNginxFile{desired.Sites, desired.Streams, desired.Snippets} {
-		for _, file := range files {
-			forEachNginxStatement(file.Content, func(tokens []nginxToken) bool {
-				if len(tokens) == 2 && !tokens[0].quoted {
-					switch tokens[0].val {
-					case "ssl_certificate", "ssl_certificate_key", "ssl_client_certificate", "ssl_trusted_certificate",
-						"proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_trusted_certificate",
-						"grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_trusted_certificate",
-						"uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_trusted_certificate":
-						paths[filepath.ToSlash(filepath.Clean(tokens[1].val))] = struct{}{}
-					}
-				}
-				return false
-			})
-		}
-	}
-	return paths
-}
-
 func stripLineComment(line string) string {
 	inSingle := false
 	inDouble := false

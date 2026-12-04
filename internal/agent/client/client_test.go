@@ -1768,7 +1768,7 @@ func TestClient_NginxCertificateReconcileAfterSingboxFailure(t *testing.T) {
 	}{
 		{name: "RestoreOldCertAndReloadNginx", restore: true},
 		{name: "RetrySingboxWithNewCert"},
-		{name: "RestoreSingboxOnlyCertWithoutReload", restore: true, unrelated: true},
+		{name: "RestoreSingboxOnlyCertAlsoReloadsNginx", restore: true, unrelated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1830,11 +1830,54 @@ func TestClient_NginxCertificateReconcileAfterSingboxFailure(t *testing.T) {
 			if tc.restore {
 				wantNginx, wantSingbox = "reloaded", "skipped"
 			}
-			if tc.unrelated {
-				wantNginx = "skipped"
-			}
 			if res.Status != "applied" || res.AppliedVersion != 3 || res.Steps["nginx"].Status != wantNginx || res.Steps["singbox"].Status != wantSingbox {
 				t.Fatalf("want Nginx=%s and sing-box=%s, got %+v", wantNginx, wantSingbox, res)
+			}
+		})
+	}
+}
+
+func TestClient_NginxReloadsCertificatesWithIndirectPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"RelativePaths", "server { ssl_certificate cert.pem; ssl_certificate_key key.pem; }"},
+		{"SymlinkPaths", "server { ssl_certificate live-cert.pem; ssl_certificate_key live-key.pem; }"},
+		{"HostInclude", "server { include host-tls.conf; }"},
+		{"InheritedHostTLS", "server { listen 443 ssl; }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ng := &mockNginxManager{alive: true, applyFn: func(_ context.Context, d *protocol.DesiredNginx, force bool) (nginx.ApplyOutcome, error) {
+				return nginx.ApplyOutcome{Reloaded: force, SHA256: nginx.HashDesiredNginx(d)}, nil
+			}}
+			cl, err := NewClient(Config{
+				ServerURL: "http://127.0.0.1:1", MachineToken: "test-machine", DataDir: dir, Nginx: ng,
+			}, &mockDriver{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl.setActiveConn(nil, make(chan []byte, 1))
+			frame := protocol.SyncDesiredStatePayload{
+				DesiredVersion: 1,
+				Nginx:          &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{Name: "site.conf", Content: tc.content}}},
+				Certs: []protocol.DesiredCert{{
+					ID: "site-cert", PathCert: filepath.Join(dir, "cert.pem"), PathKey: filepath.Join(dir, "key.pem"),
+					CertPEM: "old cert", KeyPEM: "key",
+				}},
+			}
+			if res := applyNginxTestFrame(t, cl, frame); res.Status != "applied" {
+				t.Fatalf("baseline: %+v", res)
+			}
+			frame.DesiredVersion++
+			frame.Certs[0].CertPEM = "new cert"
+			if res := applyNginxTestFrame(t, cl, frame); res.Status != "applied" || res.Steps["nginx"].Status != "reloaded" || !ng.lastForceReload {
+				t.Fatalf("certificate rotation must reload Nginx: %+v", res)
+			}
+			frame.DesiredVersion++
+			if res := applyNginxTestFrame(t, cl, frame); res.Status != "applied" || res.Steps["nginx"].Status != "skipped" || ng.applyCalls != 2 {
+				t.Fatalf("unchanged certificates must skip Nginx: %+v", res)
 			}
 		})
 	}

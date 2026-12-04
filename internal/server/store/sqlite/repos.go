@@ -322,10 +322,14 @@ func (s *Store) CreateMachine(ctx context.Context, m *domain.Machine) error {
 }
 
 func (s *Store) GetMachine(ctx context.Context, id string) (*domain.Machine, error) {
+	return getMachine(ctx, s.readDB, id)
+}
+
+func getMachine(ctx context.Context, db dbRunner, id string) (*domain.Machine, error) {
 	if id == "" {
 		return nil, fmt.Errorf("%w: machine id is required", domain.ErrInvalidInput)
 	}
-	m, err := scanMachine(s.readDB.QueryRowContext(
+	m, err := scanMachine(db.QueryRowContext(
 		ctx,
 		`SELECT `+machineSelectCols+` FROM machines WHERE id = ?`,
 		id,

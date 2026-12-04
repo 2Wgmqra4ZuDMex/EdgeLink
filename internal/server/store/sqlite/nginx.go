@@ -247,11 +247,15 @@ func (s *Store) ListNginxConfigs(ctx context.Context) ([]domain.NginxConfig, err
 }
 
 func (s *Store) ListNginxConfigsByMachine(ctx context.Context, machineID string) ([]domain.NginxConfig, error) {
+	return listNginxConfigsByMachine(ctx, s.readDB, machineID)
+}
+
+func listNginxConfigsByMachine(ctx context.Context, db dbRunner, machineID string) ([]domain.NginxConfig, error) {
 	machineID = strings.TrimSpace(machineID)
 	if machineID == "" {
 		return []domain.NginxConfig{}, nil
 	}
-	rows, err := s.readDB.QueryContext(
+	rows, err := db.QueryContext(
 		ctx,
 		`SELECT `+nginxConfigSelectCols+` FROM nginx_configs WHERE machine_id = ? ORDER BY created_at ASC, id ASC`,
 		machineID,
@@ -262,6 +266,28 @@ func (s *Store) ListNginxConfigsByMachine(ctx context.Context, machineID string)
 	defer rows.Close()
 	out, err := collectNginxConfigs(rows)
 	return out, translateErr(err, false)
+}
+
+// GetMachineAndNginxConfigs reads the machine version and managed sites from
+// the same SQLite snapshot, matching the transaction used for site mutations.
+func (s *Store) GetMachineAndNginxConfigs(ctx context.Context, machineID string) (*domain.Machine, []domain.NginxConfig, error) {
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	machine, err := getMachine(ctx, tx, machineID)
+	if err != nil {
+		return nil, nil, err
+	}
+	configs, err := listNginxConfigsByMachine(ctx, tx, machineID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return machine, configs, nil
 }
 
 func (s *Store) ListNginxConfigsByCertificate(ctx context.Context, certID string) ([]domain.NginxConfig, error) {

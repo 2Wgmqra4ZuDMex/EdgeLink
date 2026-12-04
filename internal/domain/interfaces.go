@@ -26,6 +26,7 @@ type Store interface {
 	UpdateMachineConfiguration(ctx context.Context, m *Machine) error
 	DeleteMachine(ctx context.Context, id string) error
 	UpdateMachineCapabilitiesAndStatus(ctx context.Context, id, capabilitiesJSON string, status MachineStatus, lastSeenAt time.Time) error
+	UpdateMachineStatus(ctx context.Context, id string, status MachineStatus, lastSeenAt time.Time) error
 	UpdateMachineStatusAndTelemetry(ctx context.Context, id string, status MachineStatus, telemetryJSON string, lastSeenAt time.Time, lastError string) error
 	BumpMachineDesiredVersion(ctx context.Context, id string) (int64, error)
 	BumpAllMachinesDesiredVersion(ctx context.Context) error
@@ -148,6 +149,7 @@ type Store interface {
 	GetNginxConfig(ctx context.Context, id string) (*NginxConfig, error)
 	ListNginxConfigs(ctx context.Context) ([]NginxConfig, error)
 	ListNginxConfigsByMachine(ctx context.Context, machineID string) ([]NginxConfig, error)
+	GetMachineAndNginxConfigs(ctx context.Context, machineID string) (*Machine, []NginxConfig, error)
 	ListNginxConfigsByCertificate(ctx context.Context, certID string) ([]NginxConfig, error)
 	UpdateNginxConfig(ctx context.Context, cfg *NginxConfig) error
 	UpdateNginxConfigIfVersion(ctx context.Context, cfg *NginxConfig, protectBlacklist bool) error

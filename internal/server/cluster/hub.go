@@ -199,10 +199,6 @@ type telemetryUpdaterStore interface {
 	UpdateMachineTelemetry(ctx context.Context, id string, status domain.MachineStatus, telemetryJSON string, lastSeenAt time.Time) (int64, error)
 }
 
-type statusUpdaterStore interface {
-	UpdateMachineStatus(ctx context.Context, id string, status domain.MachineStatus, lastSeenAt time.Time) error
-}
-
 type detailedTrafficStore interface {
 	RecordTrafficBatchDetailed(ctx context.Context, machineID, reportID string, windowStart, windowEnd int64, records []domain.TrafficUsageRecord) (bool, []string, error)
 }
@@ -683,15 +679,7 @@ func (h *Hub) unregisterConn(machineID, connID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
-	if su, ok := h.store.(statusUpdaterStore); ok {
-		_ = su.UpdateMachineStatus(ctx, machineID, domain.MachineStatusOffline, now)
-		return
-	}
-	m, err := h.store.GetMachine(ctx, machineID)
-	if err != nil || m == nil {
-		return
-	}
-	_ = h.store.UpdateMachineStatusAndTelemetry(ctx, machineID, domain.MachineStatusOffline, m.TelemetryJSON, now, m.LastError)
+	_ = h.store.UpdateMachineStatus(ctx, machineID, domain.MachineStatusOffline, now)
 }
 
 // TunnelSalamanderReady uses only the current authenticated connections.
@@ -805,6 +793,9 @@ func (h *Hub) persistAuthHelloMachineState(machineID string, hello protocol.Auth
 	now := time.Now().UTC()
 	if err := h.store.UpdateMachineCapabilitiesAndStatus(ctx, machineID, string(capBytes), domain.MachineStatusOnline, now); err != nil {
 		h.logger.Printf("hub: record auth capabilities for %s: %v", machineID, err)
+		if statusErr := h.store.UpdateMachineStatus(ctx, machineID, domain.MachineStatusOnline, now); statusErr != nil {
+			h.logger.Printf("hub: record auth online status for %s: %v", machineID, statusErr)
+		}
 	}
 }
 
@@ -1243,7 +1234,7 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 	if strings.TrimSpace(machineID) == "" {
 		return nil, fmt.Errorf("%w: machineID must not be empty", domain.ErrInvalidInput)
 	}
-	machine, err := h.store.GetMachine(ctx, machineID)
+	machine, nginxCfgs, err := h.store.GetMachineAndNginxConfigs(ctx, machineID)
 	if err != nil {
 		return nil, err
 	}
@@ -1262,11 +1253,6 @@ func (h *Hub) compileDesiredState(ctx context.Context, machineID string, version
 	if err != nil {
 		return nil, err
 	}
-	nginxCfgs, err := h.store.ListNginxConfigsByMachine(ctx, machineID)
-	if err != nil {
-		return nil, err
-	}
-
 	var (
 		certPaths    map[string]compiler.CertPaths
 		desiredCerts []protocol.DesiredCert

@@ -833,6 +833,139 @@ func TestHub_ConcurrentOrdinarySyncSendsVersionsInOrder(t *testing.T) {
 	}
 }
 
+type inboundsPauseStore struct {
+	*sqlite.Store
+	pause   chan struct{}
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (s *inboundsPauseStore) ListInboundsByMachine(ctx context.Context, id string) ([]domain.Inbound, error) {
+	select {
+	case <-s.pause:
+		close(s.entered)
+		select {
+		case <-s.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	default:
+	}
+	return s.Store.ListInboundsByMachine(ctx, id)
+}
+
+func TestHub_ConcurrentNginxSaveKeepsConfigsWithTheirVersion(t *testing.T) {
+	ctx := context.Background()
+	for _, change := range []string{"blacklist", "site_edit"} {
+		t.Run(change, func(t *testing.T) {
+			store := &inboundsPauseStore{Store: openTestStore(t), pause: make(chan struct{}, 1), entered: make(chan struct{}), resume: make(chan struct{})}
+			const token = "nginx-snapshot-test"
+			m := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token)}
+			if err := store.CreateMachine(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+			site := &domain.NginxConfig{MachineID: m.ID, Kind: domain.NginxKindHTTPSite, TemplateID: "http_decoy", Name: "site",
+				Domains: []string{"site.invalid"}, ListenPorts: []int{80}, Enabled: true, TemplateVarsJSON: `{"root_dir":"/srv/decoy"}`}
+			if err := store.CreateNginxConfig(ctx, site); err != nil {
+				t.Fatal(err)
+			}
+			hub := NewHub(store, compiler.NewCompiler())
+			defer hub.Close()
+			ws := startInMemoryHubServer(t, hub).dial(t, nil)
+			defer ws.Close()
+			var resumeOnce sync.Once
+			resume := func() { resumeOnce.Do(func() { close(store.resume) }) }
+			defer resume()
+			sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{MachineToken: token})
+			if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+				t.Fatalf("auth.welcome: %v, %v", env, err)
+			}
+			readSync := func(want int64) protocol.SyncDesiredStatePayload {
+				t.Helper()
+				env, err := readEnvelopeTimeout(t, ws, 2*time.Second)
+				if err != nil || env.Type != protocol.TypeSyncDesiredState {
+					t.Fatalf("expected sync.desired_state: %v, %v", env, err)
+				}
+				payload, err := protocol.DecodePayload[protocol.SyncDesiredStatePayload](env)
+				if err != nil || payload.DesiredVersion != want || payload.Nginx == nil || len(payload.Nginx.Sites) != 1 {
+					t.Fatalf("expected version %d with one site, got version %d (%v)", want, payload.DesiredVersion, err)
+				}
+				return payload
+			}
+			original := readSync(m.DesiredVersion)
+			store.pause <- struct{}{}
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- hub.NotifyMachine(ctx, m.ID) }()
+			select {
+			case <-store.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ordinary sync did not begin")
+			}
+			const deny = "192.0.2.44"
+			if change == "blacklist" {
+				if _, err := store.ChangeNginxBlacklist(ctx, site.ID, domain.NginxBlacklistChange{Address: deny}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				site.TemplateVarsJSON = `{"root_dir":"/srv/decoy","security":{"ip_blacklist":["192.0.2.44"]}}`
+				if err := store.UpdateNginxConfigIfVersion(ctx, site, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			go func() { second <- hub.NotifyMachine(ctx, m.ID) }()
+			resume()
+			old := readSync(m.DesiredVersion)
+			if old.Nginx.Sites[0].Content != original.Nginx.Sites[0].Content {
+				t.Error("the old version contains different site rules after a concurrent write")
+			}
+			updated := readSync(m.DesiredVersion + 1)
+			if !strings.Contains(updated.Nginx.Sites[0].Content, "deny "+deny+";") {
+				t.Error("the new version is missing the deny rule")
+			}
+			for _, result := range []<-chan error{first, second} {
+				if err := <-result; err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+type failedCapabilitiesStore struct{ *sqlite.Store }
+
+func (*failedCapabilitiesStore) UpdateMachineCapabilitiesAndStatus(context.Context, string, string, domain.MachineStatus, time.Time) error {
+	return errors.New("fixture capability update failed")
+}
+
+func TestHub_AuthCapabilitiesFailureStillPersistsOnlineStatus(t *testing.T) {
+	ctx := context.Background()
+	store := &failedCapabilitiesStore{Store: openTestStore(t)}
+	const token = "auth-fallback-test"
+	m := &domain.Machine{Name: "edge", TokenHash: crypto.HashToken(token), DesiredVersion: 5, AppliedVersion: 4, LastError: "previous failure"}
+	if err := store.CreateMachine(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(store, compiler.NewCompiler())
+	defer hub.Close()
+	ws := startInMemoryHubServer(t, hub).dial(t, nil)
+	defer ws.Close()
+	start := time.Now().UTC()
+	sendEnvelope(t, ws, protocol.TypeAuthHello, m.ID, protocol.AuthHelloPayload{MachineToken: token, AppliedVersion: m.DesiredVersion, AgentVersion: "0.6.4"})
+	if env, err := readEnvelopeTimeout(t, ws, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("auth.welcome: %v, %v", env, err)
+	}
+	stored, err := store.GetMachine(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != domain.MachineStatusOnline || stored.LastSeenAt == nil || stored.LastSeenAt.Before(start) {
+		t.Errorf("online state not persisted before any heartbeat: status=%s lastSeen=%v", stored.Status, stored.LastSeenAt)
+	}
+	if stored.DesiredVersion != m.DesiredVersion || stored.AppliedVersion != m.AppliedVersion || stored.LastError != m.LastError || stored.CapabilitiesJSON != m.CapabilitiesJSON {
+		t.Errorf("status fallback changed other machine fields: %+v", stored)
+	}
+}
+
 func TestHub_RecordedVersionFailureDoesNotDelayFirstLaggingHeartbeat(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

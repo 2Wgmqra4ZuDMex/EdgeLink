@@ -1307,6 +1307,8 @@ func (m *mockNginxManager) Reload(_ context.Context) error {
 	return m.reloadErr
 }
 
+func (m *mockNginxManager) HasManagedArtifacts() bool { return false }
+
 func (m *mockNginxManager) Version(_ context.Context) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1645,6 +1647,197 @@ func applyNginxTestFrame(t *testing.T, cl *Client, frame protocol.SyncDesiredSta
 	default:
 		t.Fatal("no apply.result")
 		return protocol.ApplyResultPayload{}
+	}
+}
+
+func TestClient_ProxyOnlyKeepsCertWhenKeyWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "certificate.pem")
+	// The certificate write makes the key's parent a file, so the key write fails.
+	keyPath := filepath.Join(certPath, "private.key")
+	autoInstall := false
+	cl, err := NewClient(Config{
+		ServerURL:    "http://127.0.0.1:1",
+		MachineToken: "test-machine",
+		DataDir:      dir,
+		Nginx: nginx.NewHostManager(nginx.Config{
+			MainConfigPath: filepath.Join(dir, "nginx.conf"),
+			ManagedDir:     filepath.Join(dir, "managed"),
+			AutoInstall:    &autoInstall,
+		}),
+	}, &mockDriver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.setActiveConn(nil, make(chan []byte, 1))
+	const certPEM = "new certificate\n"
+	res := applyNginxTestFrame(t, cl, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		Certs: []protocol.DesiredCert{{
+			ID: "cert", PathCert: certPath, PathKey: keyPath, CertPEM: certPEM, KeyPEM: "new key\n",
+		}},
+	})
+	if step := res.Steps["certs"]; res.Status != "rolled_back" || res.AppliedVersion != 0 ||
+		step.Status != "failed" || !strings.HasPrefix(step.Error, "write key ") {
+		t.Fatalf("expected private key write to fail: %+v", res)
+	}
+	if got, err := os.ReadFile(certPath); err != nil || string(got) != certPEM {
+		t.Fatalf("certificate written before the key failure must remain on disk (read error: %v)", err)
+	}
+}
+
+func TestClient_NginxConfigTestFailureRestoresCertFiles(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux Nginx command shims and file permissions")
+	}
+	for _, name := range []string{"Retry", "PartialPEM", "DuplicateTarget", "Symlink", "RestoreFailure", "DeleteLastSite", "PartialWrite"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			managed := filepath.Join(dir, "managed")
+			mainConf := filepath.Join(dir, "nginx.conf")
+			nginxBin := filepath.Join(dir, "nginx")
+			commandLog := filepath.Join(dir, "nginx.log")
+			certPath := filepath.Join(dir, "cert.pem")
+			keyPath := filepath.Join(dir, "key.pem")
+			newCertPath := filepath.Join(dir, "new-cert.pem")
+			newKeyPath := filepath.Join(dir, "new-key.pem")
+			untouchedPath := filepath.Join(dir, "untouched.pem")
+			write := func(path, content string, mode os.FileMode) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkFile := func(path, want string) {
+				t.Helper()
+				if got, err := os.ReadFile(path); err != nil || string(got) != want {
+					t.Errorf("%s: file bytes not restored (read error: %v)", filepath.Base(path), err)
+				}
+			}
+			write(mainConf, "events {}\nhttp {}\n", 0o644)
+			write(untouchedPath, "untouched\n", 0o600)
+			write(filepath.Join(dir, "systemctl"), "#!/bin/sh\ntest \"$*\" = 'is-active --quiet nginx'\n", 0o755)
+			write(nginxBin, `#!/bin/sh
+printf '%s\n' "$3" >> "$CERT_TEST_DIR/nginx.log"
+if [ "$3" = -t ] && [ -f "$CERT_TEST_DIR/reject" ]; then
+	grep -qx "$CERT_TEST_CERT" "$CERT_TEST_DIR/cert.pem" || exit 2
+	grep -qx "$CERT_TEST_KEY" "$CERT_TEST_DIR/key.pem" || exit 2
+	test -f "$CERT_TEST_DIR/new-cert.pem" && test -f "$CERT_TEST_DIR/new-key.pem" || exit 2
+	if [ "$CERT_TEST_SCENARIO" = RestoreFailure ]; then
+		rm "$CERT_TEST_DIR/new-key.pem" && mkdir "$CERT_TEST_DIR/new-key.pem" && touch "$CERT_TEST_DIR/new-key.pem/keep" || exit 2
+	fi
+	echo 'invalid site directive' >&2
+	exit 1
+fi
+`, 0o755)
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CERT_TEST_DIR", dir)
+			t.Setenv("CERT_TEST_SCENARIO", name)
+			t.Setenv("CERT_TEST_CERT", "cert B")
+			t.Setenv("CERT_TEST_KEY", "key B")
+			no := false
+			drv := &mockDriver{}
+			cl, err := NewClient(Config{
+				ServerURL: "http://127.0.0.1:1", MachineToken: "test-machine", DataDir: dir,
+				Nginx: nginx.NewHostManager(nginx.Config{NginxBin: nginxBin, MainConfigPath: mainConf, ManagedDir: managed, AutoInstall: &no}),
+			}, drv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl.setActiveConn(nil, make(chan []byte, 1))
+			oldCert := protocol.DesiredCert{ID: "old", PathCert: certPath, PathKey: keyPath, CertPEM: "cert A\n", KeyPEM: "key A\n"}
+			site := &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{Name: "site.conf", Content: "server {}\n"}}}
+			base := protocol.SyncDesiredStatePayload{DesiredVersion: 1, Certs: []protocol.DesiredCert{oldCert}, Nginx: site}
+			if res := applyNginxTestFrame(t, cl, base); res.Status != "applied" || res.Steps["nginx"].Status != "ok" {
+				t.Fatalf("baseline apply: %+v", res)
+			}
+			if err := os.Chmod(keyPath, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			linkTarget := filepath.Join(dir, "original-key.pem")
+			if name == "Symlink" {
+				if err := os.Rename(keyPath, linkTarget); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Base(linkTarget), keyPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := cl.state
+			bad := protocol.SyncDesiredStatePayload{
+				DesiredVersion: 2, Nginx: &protocol.DesiredNginx{Sites: []protocol.DesiredNginxFile{{Name: "site.conf", Content: "invalid_site;\n"}}},
+				Singbox: &protocol.DesiredSingbox{ConfigJSON: json.RawMessage(`{"inbounds":[]}`)},
+				Certs: []protocol.DesiredCert{
+					{ID: "old", PathCert: certPath, PathKey: keyPath, CertPEM: "cert B\n", KeyPEM: "key B\n"},
+					{ID: "new", PathCert: newCertPath, PathKey: newKeyPath, CertPEM: "new cert\n", KeyPEM: "new key\n"},
+					{ID: "unused", PathKey: untouchedPath},
+				},
+			}
+			switch name {
+			case "PartialPEM":
+				bad.Certs[0].KeyPEM = ""
+				t.Setenv("CERT_TEST_KEY", "key A")
+			case "DuplicateTarget":
+				bad.Certs = append(bad.Certs, protocol.DesiredCert{ID: "duplicate", PathCert: certPath, CertPEM: "cert C\n"})
+				t.Setenv("CERT_TEST_CERT", "cert C")
+			case "DeleteLastSite":
+				bad.Nginx = nil
+			case "PartialWrite":
+				bad.Certs = append(bad.Certs, protocol.DesiredCert{ID: "blocked", PathKey: filepath.Join(newCertPath, "key.pem"), KeyPEM: "blocked\n"})
+			}
+			write(filepath.Join(dir, "reject"), "", 0o600)
+			attempts := 1
+			if name == "Retry" {
+				attempts = 2
+			}
+			for range attempts {
+				write(commandLog, "", 0o600)
+				res := applyNginxTestFrame(t, cl, bad)
+				if res.Status != "rolled_back" || res.AppliedVersion != 1 {
+					t.Fatalf("failed apply changed the applied version: %+v", res)
+				}
+				if name == "PartialWrite" {
+					checkFile(commandLog, "")
+				} else {
+					if res.Steps["nginx"].Status != "rolled_back" || !strings.Contains(res.ErrorMessage, "nginx -t failed: invalid site directive") {
+						t.Fatalf("did not reach Nginx config test failure with the new files present: %+v", res)
+					}
+					checkFile(commandLog, "-t\n")
+				}
+				if name == "RestoreFailure" {
+					if res.Steps["certs"].Status != "failed" || !strings.Contains(res.ErrorMessage, "rollback failed") {
+						t.Errorf("certificate rollback error not reported: %+v", res)
+					}
+					checkFile(filepath.Join(newKeyPath, "keep"), "")
+				} else if name != "PartialWrite" && res.Steps["certs"].Status != "rolled_back" {
+					t.Errorf("certificate rollback not reported: %+v", res)
+				}
+				checkFile(certPath, oldCert.CertPEM)
+				checkFile(keyPath, oldCert.KeyPEM)
+				checkFile(untouchedPath, "untouched\n")
+				checkFile(filepath.Join(managed, "http", "site.conf"), site.Sites[0].Content)
+				if info, err := os.Stat(keyPath); err != nil || info.Mode().Perm() != 0o400 {
+					t.Errorf("private key permission not restored: %v (stat error: %v)", info, err)
+				}
+				for _, path := range []string{newCertPath, newKeyPath} {
+					if name == "RestoreFailure" && path == newKeyPath {
+						continue
+					}
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Errorf("new file %s was not removed: %v", filepath.Base(path), err)
+					}
+				}
+				if !reflect.DeepEqual(cl.state, before) || drv.applyCalls != 0 || drv.reloadCalls != 0 {
+					t.Error("failed frame changed applied state or invoked sing-box")
+				}
+			}
+			if name == "Symlink" {
+				if got, err := os.Readlink(keyPath); err != nil || got != filepath.Base(linkTarget) {
+					t.Errorf("private key link not restored: %q (%v)", got, err)
+				}
+				checkFile(linkTarget, oldCert.KeyPEM)
+			}
+		})
 	}
 }
 
@@ -3618,13 +3811,13 @@ func TestClient_CertDirRemappingAndTraversalSafety(t *testing.T) {
 	}
 
 	cl := &Client{certDir: customDir}
-	if err := cl.deployCerts([]protocol.DesiredCert{{
+	if _, err := cl.deployCerts([]protocol.DesiredCert{{
 		ID:       "c1",
 		CertPEM:  "CERT-DATA",
 		KeyPEM:   "KEY-DATA",
 		PathCert: "/etc/edgelink/certs/c1/fullchain.pem",
 		PathKey:  "/etc/edgelink/certs/c1/privkey.pem",
-	}}); err != nil {
+	}}, false); err != nil {
 		t.Fatalf("deployCerts: %v", err)
 	}
 	gotCert, err := os.ReadFile(filepath.Join(customDir, "c1", "fullchain.pem"))

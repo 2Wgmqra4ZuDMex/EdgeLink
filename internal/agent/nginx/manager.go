@@ -24,6 +24,9 @@ const (
 	defaultEdgeLogDir     = "/var/log/edgelink/nginx"
 )
 
+// ErrConfigTest identifies a failed nginx -t before reload or start.
+var ErrConfigTest = errors.New("nginx -t failed")
+
 // ApplyOutcome reports the actions taken during HostManager.Apply.
 type ApplyOutcome struct {
 	Changed       bool
@@ -61,6 +64,7 @@ func (e *RollbackError) Unwrap() error {
 // Manager manages Nginx configuration on an edge machine.
 type Manager interface {
 	Apply(ctx context.Context, desired *protocol.DesiredNginx, forceReload bool) (ApplyOutcome, error)
+	HasManagedArtifacts() bool
 	Reload(ctx context.Context) error
 	Version(ctx context.Context) string
 	IsAlive(ctx context.Context) bool
@@ -187,6 +191,11 @@ func HashDesiredNginx(desired *protocol.DesiredNginx) string {
 		h.Write([]byte{'\n'})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// HasManagedArtifacts reports whether EdgeLink-managed files or include hooks remain on disk.
+func (m *HostManager) HasManagedArtifacts() bool {
+	return m.hasManagedArtifacts()
 }
 
 // Apply atomically reconciles desired Nginx configs onto the host under ApplyLock.
@@ -418,7 +427,7 @@ func (m *HostManager) testConfig(ctx context.Context, nginxBin string) error {
 		if msg == "" {
 			msg = err.Error()
 		}
-		return fmt.Errorf("nginx -t failed: %s", msg)
+		return fmt.Errorf("%w: %s", ErrConfigTest, msg)
 	}
 	return nil
 }

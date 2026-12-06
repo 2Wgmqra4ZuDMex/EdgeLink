@@ -857,12 +857,28 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	certsSHA := hashDesiredCerts(payload.Certs)
 	c.stateMu.Lock()
 	curCertsSHA := c.state.CertsSHA256
+	curNginxSHA := c.state.NginxSHA256
+	curNginxCertsSHA := c.state.NginxCertsSHA256
 	c.stateMu.Unlock()
 	certsChanged := len(payload.Certs) > 0 && certsSHA != curCertsSHA
+	if curNginxCertsSHA == "" {
+		curNginxCertsSHA = curCertsSHA
+	}
+	nginxCertsChanged := certsSHA != "" && certsSHA != curNginxCertsSHA
+	var desiredNginxSHA string
+	var applyNginx bool
+	if c.nginx != nil {
+		desiredNginxSHA = nginx.HashDesiredNginx(payload.Nginx)
+		applyNginx = desiredNginxSHA != curNginxSHA || nginxCertsChanged || (desiredNginxSHA != "" && !c.nginx.IsAlive(ctx))
+	}
 
+	var restoreCerts func() error
 	if len(payload.Certs) > 0 {
 		certStart := time.Now()
-		if err := c.deployCerts(payload.Certs); err != nil {
+		snapshotCerts := applyNginx && (desiredNginxSHA != "" || c.nginx.HasManagedArtifacts())
+		var err error
+		restoreCerts, err = c.deployCerts(payload.Certs, snapshotCerts)
+		if err != nil {
 			steps["certs"] = protocol.ApplyStepResult{
 				Status:     "failed",
 				DurationMS: time.Since(certStart).Milliseconds(),
@@ -885,20 +901,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 
 	var nextNginxSHA string
 	if c.nginx != nil {
-		desiredNginxSHA := nginx.HashDesiredNginx(payload.Nginx)
-		c.stateMu.Lock()
-		curNginxSHA := c.state.NginxSHA256
-		curNginxCertsSHA := c.state.NginxCertsSHA256
-		c.stateMu.Unlock()
 		nextNginxSHA = curNginxSHA
-		if curNginxCertsSHA == "" {
-			curNginxCertsSHA = curCertsSHA
-		}
-		nginxCertsChanged := certsSHA != "" && certsSHA != curNginxCertsSHA
-
-		nginxUnchanged := desiredNginxSHA == curNginxSHA && !nginxCertsChanged && (desiredNginxSHA == "" || c.nginx.IsAlive(ctx))
-		logBindingsReady := nginxUnchanged
-		if nginxUnchanged {
+		logBindingsReady := !applyNginx
+		if !applyNginx {
 			steps["nginx"] = protocol.ApplyStepResult{
 				Status:     "skipped",
 				DurationMS: 0,
@@ -920,6 +925,18 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 					Status:     stepStatus,
 					DurationMS: dur,
 					Error:      err.Error(),
+				}
+				if restoreCerts != nil && errors.Is(err, nginx.ErrConfigTest) {
+					start := time.Now()
+					step := steps["certs"]
+					step.Status = "rolled_back"
+					if restoreErr := restoreCerts(); restoreErr != nil {
+						step.Status = "failed"
+						step.Error = fmt.Sprintf("certificate rollback failed: %v", restoreErr)
+						err = fmt.Errorf("%w; %s", err, step.Error)
+					}
+					step.DurationMS += time.Since(start).Milliseconds()
+					steps["certs"] = step
 				}
 				c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 					DesiredVersion: payload.DesiredVersion,
@@ -1643,22 +1660,117 @@ func hashDesiredCerts(certs []protocol.DesiredCert) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (c *Client) deployCerts(certs []protocol.DesiredCert) error {
+func (c *Client) deployCerts(certs []protocol.DesiredCert, snapshot bool) (func() error, error) {
+	type certWrite struct {
+		path, pem, kind   string
+		fileMode, dirMode os.FileMode
+	}
+	writes := make([]certWrite, 0, 2*len(certs))
 	for _, cert := range certs {
-		certPath := resolveCertTargetPath(cert.PathCert, c.certDir)
-		keyPath := resolveCertTargetPath(cert.PathKey, c.certDir)
-		if certPath != "" && cert.CertPEM != "" {
-			if err := writeAtomicFile(certPath, []byte(cert.CertPEM), 0o644, 0o755); err != nil {
-				return fmt.Errorf("write cert %s: %w", certPath, err)
-			}
-		}
-		if keyPath != "" && cert.KeyPEM != "" {
-			if err := writeAtomicFile(keyPath, []byte(cert.KeyPEM), 0o600, 0o700); err != nil {
-				return fmt.Errorf("write key %s: %w", keyPath, err)
+		for _, file := range []certWrite{
+			{resolveCertTargetPath(cert.PathCert, c.certDir), cert.CertPEM, "cert", 0o644, 0o755},
+			{resolveCertTargetPath(cert.PathKey, c.certDir), cert.KeyPEM, "key", 0o600, 0o700},
+		} {
+			if file.path != "" && file.pem != "" {
+				writes = append(writes, file)
 			}
 		}
 	}
-	return nil
+
+	var backups map[string]func() error
+	if snapshot {
+		backups = make(map[string]func() error, len(writes))
+		for _, file := range writes {
+			if _, exists := backups[file.path]; exists {
+				continue
+			}
+			restoreFile, err := snapshotCertFile(file.path, file.dirMode)
+			if err != nil {
+				return nil, fmt.Errorf("snapshot %s %s: %w", file.kind, file.path, err)
+			}
+			backups[file.path] = restoreFile
+		}
+	}
+	written := 0
+	rollback := func() error {
+		var failures []error
+		for i := written - 1; i >= 0; i-- {
+			target := writes[i].path
+			restoreFile, exists := backups[target]
+			if !exists {
+				continue
+			}
+			delete(backups, target)
+			if err := restoreFile(); err != nil {
+				failures = append(failures, fmt.Errorf("restore %s: %w", target, err))
+			}
+		}
+		return errors.Join(failures...)
+	}
+	for _, file := range writes {
+		if err := writeAtomicFile(file.path, []byte(file.pem), file.fileMode, file.dirMode); err != nil {
+			writeErr := fmt.Errorf("write %s %s: %w", file.kind, file.path, err)
+			if restoreErr := rollback(); restoreErr != nil {
+				writeErr = fmt.Errorf("%w; certificate rollback failed: %v", writeErr, restoreErr)
+			}
+			return nil, writeErr
+		}
+		written++
+	}
+	if len(backups) == 0 {
+		return nil, nil
+	}
+	return rollback, nil
+}
+
+func snapshotCertFile(target string, dirMode os.FileMode) (func() error, error) {
+	info, err := os.Lstat(target)
+	switch {
+	case os.IsNotExist(err):
+		return func() error {
+			info, err := os.Lstat(target)
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				return errors.New("certificate destination became a directory")
+			}
+			return os.Remove(target)
+		}, nil
+	case err != nil:
+		return nil, err
+	case info.Mode().IsRegular():
+		data, err := os.ReadFile(target)
+		if err != nil {
+			return nil, err
+		}
+		return func() error {
+			return writeAtomicFile(target, data, info.Mode().Perm(), dirMode)
+		}, nil
+	case info.Mode()&os.ModeSymlink != 0:
+		link, err := os.Readlink(target)
+		if err != nil {
+			return nil, err
+		}
+		return func() error {
+			tmp, err := os.MkdirTemp(filepath.Dir(target), ".edgelink-link-*")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(tmp)
+			linkPath := filepath.Join(tmp, "link")
+			if err := os.Symlink(link, linkPath); err != nil {
+				return err
+			}
+			defer os.Remove(linkPath)
+			return renameAtomic(linkPath, target)
+		}, nil
+	default:
+		return nil, errors.New("certificate destination is not a regular file or symlink")
+	}
 }
 
 func resolveCertTargetPath(rawPath, certDir string) string {

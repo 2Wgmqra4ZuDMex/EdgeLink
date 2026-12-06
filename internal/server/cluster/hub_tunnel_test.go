@@ -13,6 +13,34 @@ import (
 	"edgelink/internal/server/compiler"
 )
 
+func TestHub_TunnelSalamanderAvailability(t *testing.T) {
+	closed := make(chan struct{})
+	close(closed)
+	ready := &agentConn{done: make(chan struct{}), supportsSalamander: true}
+	old := &agentConn{done: make(chan struct{})}
+	closedReady := &agentConn{done: closed, supportsSalamander: true}
+	closedOld := &agentConn{done: closed}
+	for _, tc := range []struct {
+		name               string
+		entry, target      *agentConn
+		online, compatible bool
+	}{
+		{"both compatible", ready, ready, true, true},
+		{"old version online", ready, old, true, false},
+		{"no connection", ready, nil, false, false},
+		{"closed compatible connection still registered", ready, closedReady, false, false},
+		{"closed old connection still registered", closedOld, ready, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := &Hub{conns: map[string]*agentConn{"entry": tc.entry, "target": tc.target}}
+			online, compatible := hub.TunnelSalamanderAvailability("entry", "target")
+			if online != tc.online || compatible != tc.compatible {
+				t.Errorf("got online=%v compatible=%v, want online=%v compatible=%v", online, compatible, tc.online, tc.compatible)
+			}
+		})
+	}
+}
+
 func TestHub_CompileDesiredState_ReverseTunnels(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

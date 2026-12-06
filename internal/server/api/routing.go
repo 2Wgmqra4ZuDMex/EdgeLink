@@ -1977,13 +1977,19 @@ func (s *Server) enrichReverseTunnelView(tun *domain.ReverseTunnel) {
 	if tun == nil {
 		return
 	}
-	if tun.Enabled && tun.ObfsType == domain.TunnelObfsSalamander && (s.hub == nil || !s.hub.TunnelSalamanderReady(tun.EntryMachineID, tun.TargetMachineID)) {
-		tun.Status = "error"
-		reason := "边缘版本不符合要求（两端均须为 v0.6.3 或更新的正式版）"
-		if s.hub == nil || !s.hub.IsMachineConnected(tun.EntryMachineID) || !s.hub.IsMachineConnected(tun.TargetMachineID) {
-			reason = "有边缘节点离线"
+	if tun.Enabled && tun.ObfsType == domain.TunnelObfsSalamander {
+		var online, compatible bool
+		if s.hub != nil {
+			online, compatible = s.hub.TunnelSalamanderAvailability(tun.EntryMachineID, tun.TargetMachineID)
 		}
-		tun.StatusReason = reason + "，中心暂不下发此隧道。边缘应用新配置后才会断开。"
+		if !compatible {
+			tun.Status = "error"
+			reason := "边缘版本不符合要求（两端均须为 v0.6.3 或更新的正式版）"
+			if !online {
+				reason = "有边缘节点离线"
+			}
+			tun.StatusReason = reason + "，中心暂不下发此隧道。边缘可能仍在使用旧配置，应用不含此隧道的配置后才会撤下。"
+		}
 	}
 	if tun.CongestionControl == "" {
 		tun.CongestionControl = domain.TunnelCCBBR

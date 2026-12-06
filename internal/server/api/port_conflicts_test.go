@@ -183,14 +183,14 @@ func TestReverseTunnelAPI_SalamanderOfflineAndDowngradedReconnect(t *testing.T) 
 	}
 	// A stale, persisted supported version must never authorize enabling the tunnel.
 	reportAgentVersion(t, st, target, "v0.6.4")
-	assertBlocked("有边缘节点离线，中心暂不下发此隧道。边缘应用新配置后才会断开。")
+	assertBlocked("有边缘节点离线，中心暂不下发此隧道。边缘可能仍在使用旧配置，应用不含此隧道的配置后才会撤下。")
 	if rec := doReq(t, srv, http.MethodPut, update, map[string]any{"enabled": true}, auth); rec.Code != http.StatusBadRequest {
 		t.Fatalf("offline agent with cached supported version: status %d", rec.Code)
 	}
 	oldWS := connectSalamanderTestAgent(t, server.URL, st, target, "v0.6.2")
 	awaitState(oldWS, false)
 	awaitState(entryWS, false)
-	assertBlocked("边缘版本不符合要求（两端均须为 v0.6.3 或更新的正式版），中心暂不下发此隧道。边缘应用新配置后才会断开。")
+	assertBlocked("边缘版本不符合要求（两端均须为 v0.6.3 或更新的正式版），中心暂不下发此隧道。边缘可能仍在使用旧配置，应用不含此隧道的配置后才会撤下。")
 	newWS := connectSalamanderTestAgent(t, server.URL, st, target, "edgelink-agent/v0.6.4")
 	awaitState(newWS, true)
 	awaitState(entryWS, true)

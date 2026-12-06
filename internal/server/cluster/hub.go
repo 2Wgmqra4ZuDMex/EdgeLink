@@ -692,6 +692,24 @@ func (h *Hub) TunnelSalamanderReady(entryID, targetID string) bool {
 	return supportsLiveSalamander(h.conns[entryID]) && supportsLiveSalamander(h.conns[targetID])
 }
 
+// TunnelSalamanderAvailability reports whether both connections are live and meet the Salamander version requirement.
+func (h *Hub) TunnelSalamanderAvailability(entryID, targetID string) (online, compatible bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, target := h.conns[entryID], h.conns[targetID]
+	for _, conn := range []*agentConn{entry, target} {
+		if conn == nil {
+			return false, false
+		}
+		select {
+		case <-conn.done:
+			return false, false
+		default:
+		}
+	}
+	return true, entry.supportsSalamander && target.supportsSalamander
+}
+
 func supportsLiveSalamander(ac *agentConn) bool {
 	if ac == nil || !ac.supportsSalamander {
 		return false

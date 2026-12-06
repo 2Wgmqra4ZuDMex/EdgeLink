@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import {
   ActivityIcon,
   ArrowUpCircleIcon,
+  EllipsisIcon,
   KeyRoundIcon,
   PencilIcon,
   PlusIcon,
@@ -24,6 +25,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Empty,
   EmptyContent,
@@ -381,7 +389,9 @@ export function MachinesPage() {
               </TableHeader>
               <TableBody>
                 {machines.map((m) => {
-                  const opsReady = m.status === "online" && m.ops_ssh_enabled;
+                  const offline = m.status !== "online";
+                  const opsUnavailable = offline ? "离线" : !m.ops_ssh_enabled ? "未开启远程运维" : "";
+                  const syncing = syncingId === m.id;
                   const rowCaps = safeJsonParse<MachineCapabilities>(
                     m.capabilities_json,
                     {},
@@ -522,49 +532,7 @@ export function MachinesPage() {
                         </div>
                       </TableCell>
                       <TableCell className="text-right">
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={m.status !== "online"}
-                            title={
-                              m.status === "online"
-                                ? "远程升级边缘服务器 Agent"
-                                : "边缘服务器离线，无法下发升级指令"
-                            }
-                            onClick={() => setUpgradeMachine(m)}
-                          >
-                            <ArrowUpCircleIcon data-icon="inline-start" />
-                            一键升级
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={!opsReady}
-                            title={
-                              opsReady
-                                ? "打开网页运维终端"
-                                : "需要边缘服务器在线且开启按需反向运维 SSH"
-                            }
-                            onClick={() => setTerminalMachine(m)}
-                          >
-                            <SquareTerminalIcon data-icon="inline-start" />
-                            网页终端
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={!opsReady}
-                            title={
-                              opsReady
-                                ? "创建临时反向 SSH 隧道"
-                                : "需要边缘服务器在线且开启按需反向运维 SSH"
-                            }
-                            onClick={() => setReverseSSHMachine(m)}
-                          >
-                            <KeyRoundIcon data-icon="inline-start" />
-                            临时 SSH
-                          </Button>
+                        <div className="flex items-center justify-end gap-1.5">
                           <Button
                             variant="outline"
                             size="xs"
@@ -577,19 +545,6 @@ export function MachinesPage() {
                             状态
                           </Button>
                           <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={syncingId === m.id}
-                            onClick={() => void handleSync(m)}
-                          >
-                            {syncingId === m.id ? (
-                              <Spinner data-icon="inline-start" />
-                            ) : (
-                              <RefreshCwIcon data-icon="inline-start" />
-                            )}
-                            同步
-                          </Button>
-                          <Button
                             variant="ghost"
                             size="icon-xs"
                             aria-label={`编辑 ${m.name}`}
@@ -600,14 +555,40 @@ export function MachinesPage() {
                           >
                             <PencilIcon />
                           </Button>
-                          <Button
-                            variant="destructive"
-                            size="icon-xs"
-                            aria-label={`删除 ${m.name}`}
-                            onClick={() => setDeleting(m)}
-                          >
-                            <Trash2Icon />
-                          </Button>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              render={<Button variant="ghost" size="icon-xs" aria-label={`更多操作 ${m.name}`} />}
+                            >
+                              <EllipsisIcon />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-56">
+                              <DropdownMenuItem disabled={syncing} onClick={() => void handleSync(m)}>
+                                {syncing ? <Spinner /> : <RefreshCwIcon />}
+                                同步配置
+                                {syncing && <span className="ml-auto text-xs text-muted-foreground">同步中…</span>}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem disabled={offline} onClick={() => setUpgradeMachine(m)}>
+                                <ArrowUpCircleIcon />
+                                升级边缘程序
+                                {offline && <span className="ml-auto text-xs text-muted-foreground">离线</span>}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem disabled={Boolean(opsUnavailable)} onClick={() => setTerminalMachine(m)}>
+                                <SquareTerminalIcon />
+                                网页终端
+                                {opsUnavailable && <span className="ml-auto text-xs text-muted-foreground">{opsUnavailable}</span>}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem disabled={Boolean(opsUnavailable)} onClick={() => setReverseSSHMachine(m)}>
+                                <KeyRoundIcon />
+                                临时 SSH
+                                {opsUnavailable && <span className="ml-auto text-xs text-muted-foreground">{opsUnavailable}</span>}
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem variant="destructive" onClick={() => setDeleting(m)}>
+                                <Trash2Icon />
+                                删除边缘服务器
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         </div>
                       </TableCell>
                     </TableRow>

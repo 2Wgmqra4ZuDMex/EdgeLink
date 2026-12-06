@@ -1307,6 +1307,8 @@ func (m *mockNginxManager) Reload(_ context.Context) error {
 	return m.reloadErr
 }
 
+func (m *mockNginxManager) HasManagedArtifacts() bool { return false }
+
 func (m *mockNginxManager) Version(_ context.Context) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1645,6 +1647,42 @@ func applyNginxTestFrame(t *testing.T, cl *Client, frame protocol.SyncDesiredSta
 	default:
 		t.Fatal("no apply.result")
 		return protocol.ApplyResultPayload{}
+	}
+}
+
+func TestClient_ProxyOnlyKeepsCertWhenKeyWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "certificate.pem")
+	// The certificate write makes the key's parent a file, so the key write fails.
+	keyPath := filepath.Join(certPath, "private.key")
+	autoInstall := false
+	cl, err := NewClient(Config{
+		ServerURL:    "http://127.0.0.1:1",
+		MachineToken: "test-machine",
+		DataDir:      dir,
+		Nginx: nginx.NewHostManager(nginx.Config{
+			MainConfigPath: filepath.Join(dir, "nginx.conf"),
+			ManagedDir:     filepath.Join(dir, "managed"),
+			AutoInstall:    &autoInstall,
+		}),
+	}, &mockDriver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.setActiveConn(nil, make(chan []byte, 1))
+	const certPEM = "new certificate\n"
+	res := applyNginxTestFrame(t, cl, protocol.SyncDesiredStatePayload{
+		DesiredVersion: 1,
+		Certs: []protocol.DesiredCert{{
+			ID: "cert", PathCert: certPath, PathKey: keyPath, CertPEM: certPEM, KeyPEM: "new key\n",
+		}},
+	})
+	if step := res.Steps["certs"]; res.Status != "rolled_back" || res.AppliedVersion != 0 ||
+		step.Status != "failed" || !strings.HasPrefix(step.Error, "write key ") {
+		t.Fatalf("expected private key write to fail: %+v", res)
+	}
+	if got, err := os.ReadFile(certPath); err != nil || string(got) != certPEM {
+		t.Fatalf("certificate written before the key failure must remain on disk (read error: %v)", err)
 	}
 }
 

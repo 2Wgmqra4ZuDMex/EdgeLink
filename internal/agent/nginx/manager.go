@@ -64,6 +64,7 @@ func (e *RollbackError) Unwrap() error {
 // Manager manages Nginx configuration on an edge machine.
 type Manager interface {
 	Apply(ctx context.Context, desired *protocol.DesiredNginx, forceReload bool) (ApplyOutcome, error)
+	HasManagedArtifacts() bool
 	Reload(ctx context.Context) error
 	Version(ctx context.Context) string
 	IsAlive(ctx context.Context) bool
@@ -190,6 +191,11 @@ func HashDesiredNginx(desired *protocol.DesiredNginx) string {
 		h.Write([]byte{'\n'})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// HasManagedArtifacts reports whether EdgeLink-managed files or include hooks remain on disk.
+func (m *HostManager) HasManagedArtifacts() bool {
+	return m.hasManagedArtifacts()
 }
 
 // Apply atomically reconciles desired Nginx configs onto the host under ApplyLock.

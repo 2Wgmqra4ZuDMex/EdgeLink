@@ -875,8 +875,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	var restoreCerts func() error
 	if len(payload.Certs) > 0 {
 		certStart := time.Now()
+		snapshotCerts := applyNginx && (desiredNginxSHA != "" || c.nginx.HasManagedArtifacts())
 		var err error
-		restoreCerts, err = c.deployCerts(payload.Certs, applyNginx)
+		restoreCerts, err = c.deployCerts(payload.Certs, snapshotCerts)
 		if err != nil {
 			steps["certs"] = protocol.ApplyStepResult{
 				Status:     "failed",

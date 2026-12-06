@@ -8,7 +8,8 @@ const defaults = {
   transport: "quic_mux" as TunnelTransport,
   isEdit: false, lockAutoCreate: false, congestionControl: "bbr", upMbps: "", downMbps: "",
   obfsPassword: "", hasExistingObfs: false, autoCreateTargetInbound: true, autoCreateEntryOutbound: true,
-  localPort: "0", protocols: "auto", entryBindAddr: "", tlsFingerprint: "", enabled: true,
+  localPort: "0", protocols: "auto", entryBindAddr: "", wssPathChanged: false, wssBindChanged: false,
+  tlsFingerprint: "", enabled: true,
 };
 
 test("tunnel advanced count ignores values outside the active mode", () => {
@@ -43,4 +44,11 @@ test("validation can direct focus to collapsed tunnel fields", () => {
   assert.equal(tunnelValidationFocus("wss_path", "wss_yamux"), "tunnel-wss-path");
   assert.equal(tunnelValidationFocus("entry_listen_endpoint", "quic_mux"), null);
   assert.equal(tunnelNativeValidationField("tunnel-local-port"), "entry_local_port");
+});
+
+test("new WSS tunnels count hand-edited advanced values only", () => {
+  const wss = { ...defaults, transport: "wss_yamux" as const, tlsFingerprint: "chrome",
+    wssPathChanged: true, wssBindChanged: true };
+  assert.equal(countTunnelAdvancedSettings(wss), 2);
+  assert.equal(countTunnelAdvancedSettings({ ...wss, isEdit: true }), 0);
 });

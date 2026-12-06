@@ -30,15 +30,27 @@ export function countInboundAdvancedSettings(values: {
     isReality && (Number(values.handshakePort) || 443) !== 443,
     isReality && (values.fingerprint.trim() || "chrome") !== "chrome",
     isHY2 && values.ignoreBandwidth,
-    isHY2 && Number(values.upMbps) > 0,
-    isHY2 && Number(values.downMbps) > 0,
+    isHY2 && !values.ignoreBandwidth && Number(values.upMbps) > 0,
+    isHY2 && !values.ignoreBandwidth && Number(values.downMbps) > 0,
     isHY2 && Boolean(values.salamanderPassword.trim()),
     usesFlow && values.flow.trim() !== defaultFlow,
     usesTransport && values.transportType !== "tcp",
   ].filter(Boolean).length;
 }
 
-export function inboundValidationSection(fieldId: string): "advanced" | null {
+export function isInboundJsonSyntaxValid(raw: string): boolean {
+  // Go strings.TrimSpace also accepts U+0085. Only normalize the copy being checked.
+  const json = raw.replace(/^[\s\u0085]+|[\s\u0085]+$/g, "");
+  if (!json) return true;
+  try {
+    JSON.parse(json);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function inboundValidationSection(fieldId: string): "advanced" | "raw" | null {
   switch (fieldId) {
     case "inbound-route-priority":
     case "reality-hs-port":
@@ -47,6 +59,9 @@ export function inboundValidationSection(fieldId: string): "advanced" | null {
     case "hy2-up":
     case "hy2-down":
       return "advanced";
+    case "raw-settings-json":
+    case "raw-transport-json":
+      return "raw";
     default:
       return null;
   }

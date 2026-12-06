@@ -50,7 +50,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api-client";
 import { safeJsonParse } from "@/lib/format";
-import { countInboundAdvancedSettings, inboundValidationSection } from "@/lib/inbound-form-advanced";
+import { countInboundAdvancedSettings, inboundValidationSection, isInboundJsonSyntaxValid } from "@/lib/inbound-form-advanced";
 import {
   buildStructuredTransport as buildTransportObj,
   supportsStructuredTransport,
@@ -319,7 +319,7 @@ export function InboundFormDialog({
   const [generatingKey, setGeneratingKey] = useState(false);
   const [keygenFailed, setKeygenFailed] = useState(false);
   const [advancedFocus, setAdvancedFocus] = useState<string | null>(null);
-  const [invalidField, setInvalidField] = useState<string | null>(null);
+  const [invalidField, setInvalidField] = useState<{ id: string; value: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const initSessionRef = useRef<string | null>(null);
@@ -337,23 +337,47 @@ export function InboundFormDialog({
     setAdvancedFocus(field);
   };
 
-  const isInvalid = (field: string) => invalidField === field || undefined;
-  const clearInvalid = (...fields: string[]) => {
-    setInvalidField((current) => current && fields.includes(current) ? null : current);
+  const validationValues: Record<string, string> = {
+    "inbound-machine": machineId,
+    "inbound-tag": tag,
+    "inbound-port": listenPort,
+    "inbound-route-priority": routePriority,
+    "hy2-hop-interval": hopInterval,
+    "hy2-up": upMbps,
+    "hy2-down": downMbps,
+    "pub-route-addr": routeServerAddr,
+    "pub-route-rate": routeRate,
+    "reality-hs-port": handshakePort,
+    "reality-priv": privateKey,
+    "reality-sid": shortId,
+    "raw-settings-json": rawSettingsJson,
+    "raw-transport-json": rawTransportJson,
   };
+  const invalidFieldId = invalidField?.id;
+  const validationValue = invalidFieldId ? validationValues[invalidFieldId] : undefined;
+  useEffect(() => {
+    if (invalidField && invalidField.value !== validationValue) setInvalidField(null);
+  }, [invalidField, validationValue]);
+  const isInvalid = (field: string) => (invalidFieldId === field && invalidField?.value === validationValue) || undefined;
+  const markInvalid = (id: string) => setInvalidField({ id, value: validationValues[id] });
 
   const showFieldError = (field: string, message: string) => {
-    setInvalidField(field);
+    markInvalid(field);
     toast.error(message);
-    if (inboundValidationSection(field) === "advanced") {
+    const section = inboundValidationSection(field);
+    if (section === "advanced") {
       revealAdvancedField(field);
+    } else if (section === "raw") {
+      setRawOpen(true);
+      setAdvancedFocus(field);
     } else {
       document.getElementById(field)?.focus();
     }
   };
 
   useEffect(() => {
-    if (!open || !advancedOpen || !advancedFocus) return;
+    if (!open || !advancedFocus) return;
+    if (inboundValidationSection(advancedFocus) === "raw" ? !rawOpen : !advancedOpen) return;
     const frame = requestAnimationFrame(() => {
       const field = document.getElementById(advancedFocus);
       field?.focus({ preventScroll: true });
@@ -362,7 +386,7 @@ export function InboundFormDialog({
       setAdvancedFocus(null);
     });
     return () => cancelAnimationFrame(frame);
-  }, [open, advancedOpen, advancedFocus]);
+  }, [open, advancedOpen, rawOpen, advancedFocus]);
 
   const machineItems = useMemo(
     () => [
@@ -1196,7 +1220,6 @@ export function InboundFormDialog({
       setPrivateKey(kp.private_key);
       setPublicKey(kp.public_key);
       setShortId(kp.short_id);
-      clearInvalid("reality-priv", "reality-sid");
       setKeygenFailed(false);
       toast.success("已生成 X25519 Reality 密钥对与 Short ID");
     } catch (err) {
@@ -1251,6 +1274,15 @@ export function InboundFormDialog({
     const shouldAttachRoute = !isEdit && !allowAdvancedNatLoopback && !isNATMachine;
     if (shouldAttachRoute && autoPublishNode && !routeServerAddr.trim()) {
       showFieldError("pub-route-addr", "入口地址不能为空；不想发布线路就关掉上面的开关");
+      return;
+    }
+
+    if (useRawOverride && !isInboundJsonSyntaxValid(rawSettingsJson)) {
+      showFieldError("raw-settings-json", "settings_json 不是合法的 JSON");
+      return;
+    }
+    if (useRawOverride && !isInboundJsonSyntaxValid(rawTransportJson)) {
+      showFieldError("raw-transport-json", "transport_json 不是合法的 JSON");
       return;
     }
 
@@ -1360,6 +1392,8 @@ export function InboundFormDialog({
     }
   };
 
+  const hasRealityKey = Boolean(privateKey.trim() || (isEdit && privateKeyEnc));
+
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1373,10 +1407,9 @@ export function InboundFormDialog({
 
           <form
             onSubmit={(e) => void handleSubmit(e)}
-            onChangeCapture={(e) => clearInvalid((e.target as HTMLElement).id)}
             onInvalidCapture={(e) => {
               const field = e.target as HTMLInputElement;
-              setInvalidField(field.id);
+              markInvalid(field.id);
               if (!advancedOpen && inboundValidationSection(field.id) === "advanced") {
                 e.preventDefault();
                 revealAdvancedField(field.id);
@@ -1392,10 +1425,7 @@ export function InboundFormDialog({
                   <Select
                     items={machineItems}
                     value={machineId}
-                    onValueChange={(v) => {
-                      clearInvalid("inbound-machine", "pub-route-addr");
-                      handleMachineSelect(v ?? "");
-                    }}
+                    onValueChange={(v) => handleMachineSelect(v ?? "")}
                   >
                   <SelectTrigger id="inbound-machine" aria-invalid={isInvalid("inbound-machine")} className="w-full">
                       <SelectValue />
@@ -1583,10 +1613,12 @@ export function InboundFormDialog({
                         />
                       </Field>
                         <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground" aria-live="polite">
-                        {generatingKey ? "正在生成密钥…" : isEdit ? "密钥已设置" : keygenFailed ? (
-                          <span className="text-destructive">密钥自动生成失败，请在高级参数里手动生成</span>
-                        ) : privateKey || publicKey ? "密钥已自动生成" : null}
-                        {!generatingKey && !keygenFailed && (isEdit || privateKey || publicKey) ? (
+                        {generatingKey ? "正在生成密钥…" : hasRealityKey ? (
+                          isEdit ? "密钥已设置" : "密钥已自动生成"
+                        ) : (
+                          <span className="text-destructive">还没有密钥，请在高级参数里生成</span>
+                        )}
+                        {!generatingKey ? (
                           <Button type="button" variant="link" className="h-auto p-0 text-sm underline underline-offset-4" onClick={() => revealAdvancedField("inbound-reality-key-group")}>
                             查看 / 重新生成
                           </Button>
@@ -1803,7 +1835,7 @@ export function InboundFormDialog({
                           id="auto-publish-route"
                           checked={autoPublishNode}
                           onCheckedChange={(c) => {
-                            clearInvalid("pub-route-addr", "pub-route-rate");
+                            if (invalidFieldId === "pub-route-addr" || invalidFieldId === "pub-route-rate") setInvalidField(null);
                             setAutoPublishNode(Boolean(c));
                           }}
                         />
@@ -2198,6 +2230,7 @@ export function InboundFormDialog({
                         <FieldLabel htmlFor="raw-settings-json">settings_json</FieldLabel>
                         <Textarea
                           id="raw-settings-json"
+                          aria-invalid={isInvalid("raw-settings-json")}
                           className="font-mono text-xs"
                           rows={5}
                           readOnly={!useRawOverride}
@@ -2209,6 +2242,7 @@ export function InboundFormDialog({
                         <FieldLabel htmlFor="raw-transport-json">transport_json</FieldLabel>
                         <Textarea
                           id="raw-transport-json"
+                          aria-invalid={isInvalid("raw-transport-json")}
                           className="font-mono text-xs"
                           rows={3}
                           readOnly={!useRawOverride}

@@ -14,10 +14,13 @@ export function countTunnelAdvancedSettings(values: {
   localPort: string;
   protocols: string;
   entryBindAddr: string;
+  wssPathChanged: boolean;
+  wssBindChanged: boolean;
   tlsFingerprint: string;
   enabled: boolean;
 }): number {
   const isQuic = values.transport === "quic_mux";
+  const isNewWss = values.transport === "wss_yamux" && !values.isEdit;
   const showAutoCreate = !values.isEdit && !values.lockAutoCreate;
 
   return [
@@ -30,6 +33,8 @@ export function countTunnelAdvancedSettings(values: {
     !values.isEdit && Number(values.localPort) !== 0,
     values.transport !== "wireguard" && values.protocols !== "auto",
     isQuic && Boolean(values.entryBindAddr.trim()),
+    isNewWss && values.wssPathChanged,
+    isNewWss && values.wssBindChanged,
     values.transport === "wss_yamux" && !values.tlsFingerprint,
     !values.enabled,
   ].filter(Boolean).length;

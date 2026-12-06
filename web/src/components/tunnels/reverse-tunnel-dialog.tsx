@@ -272,6 +272,10 @@ export function NatTunnelOrchestrationForm({
   const [wssPath, setWssPath] = useState("");
   const [entryBindAddr, setEntryBindAddr] = useState("");
   const [entryBindAddrEdited, setEntryBindAddrEdited] = useState(false);
+  const [wssPathChanged, setWssPathChanged] = useState(false);
+  const [wssBindChanged, setWssBindChanged] = useState(false);
+  const automaticWssPath = useRef("");
+  const automaticWssBind = useRef("");
   const [behindNginx443, setBehindNginx443] = useState(false);
   const [selectedNginxDomain, setSelectedNginxDomain] = useState("");
   const [localPort, setLocalPort] = useState("0");
@@ -289,7 +293,7 @@ export function NatTunnelOrchestrationForm({
   const [enabled, setEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedFocus, setAdvancedFocus] = useState<string | null>(null);
-  const [validationField, setValidationField] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<{ field: string; value: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const initSessionRef = useRef<string | null>(null);
@@ -302,16 +306,49 @@ export function NatTunnelOrchestrationForm({
     entry_outbound_tag: "tunnel-outbound-tag",
     entry_listen_endpoint: "tunnel-endpoint",
   };
-  const validationFieldId = validationField
+  const validationValues: Record<string, string> = {
+    name,
+    entry_machine_id: entryMachineId,
+    target_machine_id: targetMachineId,
+    entry_outbound_tag: entryOutboundTag,
+    entry_listen_endpoint: endpoint,
+    target_inbound_id: targetInboundId,
+    entry_local_port: localPort,
+    protocols,
+    tls_fingerprint: tlsFingerprint,
+    congestion_control: congestionControl,
+    bandwidth_required: JSON.stringify([congestionControl, upMbps, downMbps]),
+    up_mbps: upMbps,
+    down_mbps: downMbps,
+    obfs_password: obfsPassword,
+    wss_path: wssPath,
+    entry_bind_addr: entryBindAddr,
+  };
+  const validationField = validationError?.field;
+  const validationValue = validationField ? validationValues[validationField] : undefined;
+  useEffect(() => {
+    if (validationError && validationError.value !== validationValue) setValidationError(null);
+  }, [validationError, validationValue]);
+  const validationFieldId = validationField && validationError?.value === validationValue
     ? tunnelValidationFocus(validationField, transport) ?? mainValidationFields[validationField]
     : undefined;
   const isInvalid = (id: string) => validationFieldId === id || undefined;
-  const clearInvalid = (...fieldIds: string[]) => {
-    if (validationFieldId && fieldIds.includes(validationFieldId)) setValidationField(null);
+  const markInvalid = (field: string) => setValidationError({ field, value: validationValues[field] });
+
+  const fillWssPath = (path: string) => {
+    setWssPath(path);
+    automaticWssPath.current = path;
+    setWssPathChanged(false);
+  };
+
+  const fillEntryBindAddr = (address: string) => {
+    setEntryBindAddr(address);
+    automaticWssBind.current = address;
+    setWssBindChanged(false);
   };
 
   const revealValidationField = (field: string) => {
-    setValidationField(field);
+    markInvalid(field);
     const focusId = tunnelValidationFocus(field, transport);
     if (focusId) {
       setAdvancedOpen(true);
@@ -338,7 +375,7 @@ export function NatTunnelOrchestrationForm({
       initSessionRef.current = null;
       appliedInitialMachinesRef.current = false;
       setAdvancedFocus(null);
-      setValidationField(null);
+      setValidationError(null);
       return;
     }
 
@@ -418,12 +455,12 @@ export function NatTunnelOrchestrationForm({
       );
       setOutboundTagDirty(false);
       setEndpoint(draft.entry_listen_endpoint);
-      setWssPath(
+      fillWssPath(
         draft.transport === "wss_yamux"
           ? extractEndpointPath(draft.entry_listen_endpoint)
           : "",
       );
-      setEntryBindAddr(draft.entry_bind_addr ?? "");
+      fillEntryBindAddr(draft.entry_bind_addr ?? "");
       setBehindNginx443(hasLoopback);
       setSelectedNginxDomain(entryDomains[0] ?? "");
       setLocalPort("0");
@@ -471,12 +508,12 @@ export function NatTunnelOrchestrationForm({
         setEntryOutboundTag("");
         setOutboundTagDirty(false);
         setEndpoint(editing.entry_listen_endpoint);
-        setWssPath(
+        fillWssPath(
           editing.transport === "wss_yamux"
             ? extractEndpointPath(editing.entry_listen_endpoint)
             : "",
         );
-        setEntryBindAddr(editing.entry_bind_addr ?? "");
+        fillEntryBindAddr(editing.entry_bind_addr ?? "");
         setBehindNginx443(loopbackBehindNginx);
         setSelectedNginxDomain(matchedDomain);
         setLocalPort(String(editing.entry_local_port));
@@ -692,12 +729,12 @@ export function NatTunnelOrchestrationForm({
 
     setName(draft.name);
     setEndpoint(draft.entry_listen_endpoint);
-    setWssPath(
+    fillWssPath(
       nextTransport === "wss_yamux"
         ? extractEndpointPath(draft.entry_listen_endpoint)
         : "",
     );
-    setEntryBindAddr(bindAddr);
+    if (!keepBind) fillEntryBindAddr(bindAddr);
     setEntryBindAddrEdited(keepBind);
     setBehindNginx443(hasLoopback);
     setSelectedNginxDomain(nextSiteDomain ?? domainsForEntry[0] ?? "");
@@ -752,13 +789,13 @@ export function NatTunnelOrchestrationForm({
       if (domain) {
         const nextEp = `wss://${domain}${generateTunnelWsPath()}`;
         setEndpoint(nextEp);
-        setWssPath(extractEndpointPath(nextEp));
+        fillWssPath(extractEndpointPath(nextEp));
       }
       if (!isLoopbackTunnelBindAddr(entryBindAddr)) {
-        setEntryBindAddr(draft.entry_bind_addr || "127.0.0.1:28443");
+        fillEntryBindAddr(draft.entry_bind_addr || "127.0.0.1:28443");
       }
     } else {
-      setEntryBindAddr("");
+      fillEntryBindAddr("");
       const draft = buildReverseTunnelDefaults({
         entryMachine: entryM,
         targetMachine: targetM,
@@ -772,7 +809,7 @@ export function NatTunnelOrchestrationForm({
       });
       if (!isEdit || isLoopbackTunnelBindAddr(entryBindAddr)) {
         setEndpoint(draft.entry_listen_endpoint);
-        setWssPath(extractEndpointPath(draft.entry_listen_endpoint));
+        fillWssPath(extractEndpointPath(draft.entry_listen_endpoint));
       }
       if (!isEdit || !certificateId) {
         setCertificateId(draft.certificate_id ?? "");
@@ -794,7 +831,7 @@ export function NatTunnelOrchestrationForm({
       }
       const nextPath = existingPath || generateTunnelWsPath();
       setEndpoint(`wss://${domain}${nextPath}`);
-      setWssPath(nextPath);
+      if (nextPath !== wssPath) fillWssPath(nextPath);
       if (!isLoopbackTunnelBindAddr(entryBindAddr)) {
         const entryM = machines.find((m) => m.id === entryMachineId);
         const draft = buildReverseTunnelDefaults({
@@ -807,13 +844,14 @@ export function NatTunnelOrchestrationForm({
           certificates,
           existingTunnels,
         });
-        setEntryBindAddr(draft.entry_bind_addr || "127.0.0.1:28443");
+        fillEntryBindAddr(draft.entry_bind_addr || "127.0.0.1:28443");
       }
     }
   };
 
   const handleWssPathChange = (rawPath: string) => {
     setWssPath(rawPath);
+    setWssPathChanged(rawPath !== automaticWssPath.current);
     const trimmed = rawPath.trim();
     const normalizedPath = trimmed
       ? trimmed.startsWith("/")
@@ -1015,7 +1053,7 @@ export function NatTunnelOrchestrationForm({
       return;
     }
 
-    setValidationField(null);
+    setValidationError(null);
     setSaving(true);
     try {
       if (editing) {
@@ -1042,26 +1080,20 @@ export function NatTunnelOrchestrationForm({
   const showAutoOutboundUI = !isEdit && autoCreateEntryOutbound;
   const advancedSettingsCount = countTunnelAdvancedSettings({
     transport, isEdit, lockAutoCreate, congestionControl, upMbps, downMbps, obfsPassword,
-    hasExistingObfs: Boolean(editing?.has_obfs_password) && !clearObfsPassword,
+    hasExistingObfs: Boolean(editing?.has_obfs_password),
     autoCreateTargetInbound, autoCreateEntryOutbound, localPort, protocols, entryBindAddr,
+    wssPathChanged: behindNginx443 && wssPathChanged,
+    wssBindChanged: behindNginx443 && wssBindChanged,
     tlsFingerprint, enabled,
   });
 
   return (
     <form
       onSubmit={(e) => void handleSubmit(e)}
-      onChangeCapture={(e) => {
-        const fieldId = (e.target as HTMLElement).id;
-        if (validationField === "bandwidth_required" && fieldId === "tunnel-down-mbps") {
-          setValidationField(null);
-        } else {
-          clearInvalid(fieldId);
-        }
-      }}
       onInvalidCapture={(e) => {
         const field = tunnelNativeValidationField((e.target as HTMLInputElement).id);
         if (field) {
-          setValidationField(field);
+          markInvalid(field);
           if (!advancedOpen) {
             e.preventDefault();
             revealValidationField(field);
@@ -1090,7 +1122,6 @@ export function NatTunnelOrchestrationForm({
                 value={targetMachineId}
                 onValueChange={(v) => {
                   const nextTarget = v ?? "";
-                  clearInvalid("tunnel-target", "tunnel-entry");
                   setTargetMachineId(nextTarget);
                   const nextEntry =
                     entryMachineId === nextTarget
@@ -1135,7 +1166,6 @@ export function NatTunnelOrchestrationForm({
                 value={entryMachineId}
                 onValueChange={(v) => {
                   const nextEntry = v ?? "";
-                  clearInvalid("tunnel-entry", "tunnel-target");
                   setEntryMachineId(nextEntry);
                   applyDefaultsForSelection({
                     nextEntryId: nextEntry,
@@ -1171,9 +1201,10 @@ export function NatTunnelOrchestrationForm({
                   key={card.value}
                   type="button"
                   onClick={() => {
-                    setEntryBindAddr(reverseTunnelBindAddrAfterTransportChange(entryBindAddr, transport, card.value));
+                    const nextBindAddr = reverseTunnelBindAddrAfterTransportChange(entryBindAddr, transport, card.value);
+                    if (nextBindAddr !== entryBindAddr) fillEntryBindAddr(nextBindAddr);
                     if (selected) return;
-                    setValidationField(null);
+                    setValidationError(null);
                     setEntryBindAddrEdited(false);
                     setTransport(card.value);
                     if (card.value !== "wss_yamux") {
@@ -1401,7 +1432,11 @@ export function NatTunnelOrchestrationForm({
               const nextEp = e.target.value;
               setEndpoint(nextEp);
               if (transport === "wss_yamux") {
-                setWssPath(extractEndpointPath(nextEp));
+                const nextPath = extractEndpointPath(nextEp);
+                if (nextPath !== wssPath) {
+                  setWssPath(nextPath);
+                  setWssPathChanged(false);
+                }
               }
             }}
             className="font-mono text-xs"
@@ -1464,8 +1499,6 @@ export function NatTunnelOrchestrationForm({
                     items={TUNNEL_CONGESTION_ITEMS}
                     value={congestionControl}
                     onValueChange={(v) => {
-                      if (validationField === "bandwidth_required") setValidationField(null);
-                      clearInvalid("tunnel-congestion-control");
                       setCongestionControl((v as TunnelCongestionControl) || "bbr");
                     }}
                   >
@@ -1670,7 +1703,6 @@ export function NatTunnelOrchestrationForm({
                     items={targetInboundItems}
                     value={targetInboundId}
                     onValueChange={(v) => {
-                      clearInvalid("tunnel-inbound");
                       setTargetInboundId(v ?? "");
                     }}
                   >
@@ -1718,7 +1750,6 @@ export function NatTunnelOrchestrationForm({
                       items={TUNNEL_PROTOCOL_ITEMS}
                       value={protocols}
                       onValueChange={(v) => {
-                        clearInvalid("tunnel-protocols");
                         setProtocols((v as TunnelProtocolMode) || "auto");
                       }}
                     >
@@ -1787,6 +1818,7 @@ export function NatTunnelOrchestrationForm({
                             onChange={(e) => {
                               setEntryBindAddrEdited(true);
                               setEntryBindAddr(e.target.value);
+                              setWssBindChanged(e.target.value !== automaticWssBind.current);
                             }}
                             placeholder="127.0.0.1:28443"
                             className="font-mono text-xs"
@@ -1811,7 +1843,6 @@ export function NatTunnelOrchestrationForm({
                         aria-invalid={isInvalid("tunnel-fingerprint-field")}
                         checked={tlsFingerprint !== ""}
                         onCheckedChange={(checked) => {
-                          clearInvalid("tunnel-fingerprint-field");
                           setTlsFingerprint(
                             checked ? preservedFingerprint || "chrome" : "",
                           );

@@ -905,24 +905,24 @@ function validateTunnelBindAddr(
 const RESERVED_OUTBOUND_TAGS = new Set(["direct", "block", "reject"]);
 const V2RAY_API_RESERVED_PORT = 10085;
 
-export function validateReverseTunnelDraft(
+export function validateReverseTunnelDraftIssue(
   draft: Partial<ReverseTunnelPayload>,
   options?: {
     entryInbounds?: readonly Hysteria2InboundLike[];
     hasExistingObfsPassword?: boolean;
   },
-): string | null {
+): { message: string; field: string } | null {
   if (!draft.name?.trim()) {
-    return "请输入反向隧道名称";
+    return { message: "请输入反向隧道名称", field: "" };
   }
   if (!draft.entry_machine_id?.trim()) {
-    return "请选择公网入口";
+    return { message: "请选择公网入口", field: "" };
   }
   if (!draft.target_machine_id?.trim()) {
-    return "请选择无公网主机";
+    return { message: "请选择无公网主机", field: "" };
   }
   if (draft.entry_machine_id === draft.target_machine_id) {
-    return "公网入口与无公网主机不能为同一台边缘服务器";
+    return { message: "公网入口与无公网主机不能为同一台边缘服务器", field: "" };
   }
 
   const autoCreateTarget = draft.auto_create_target_inbound === true;
@@ -933,7 +933,7 @@ export function validateReverseTunnelDraft(
         draft.inner_protocol !== "hysteria2" &&
         draft.inner_protocol !== "trojan"
       ) {
-        return "内层落地协议仅支持 vless、hysteria2 或 trojan";
+        return { message: "内层落地协议仅支持 vless、hysteria2 或 trojan", field: "" };
       }
     }
     if (draft.entry_local_port !== undefined) {
@@ -944,12 +944,12 @@ export function validateReverseTunnelDraft(
         port < 0 ||
         port > 65535
       ) {
-        return "入口本地转发端口必须在 0–65535 之间（0 表示自动分配）";
+        return { message: "入口本地转发端口必须在 0–65535 之间（0 表示自动分配）", field: "entry_local_port" };
       }
     }
   } else {
     if (!draft.target_inbound_id?.trim()) {
-      return "请选择无公网主机上的入站配置";
+      return { message: "请选择无公网主机上的入站配置", field: "target_inbound_id" };
     }
 
     const port = draft.entry_local_port;
@@ -959,13 +959,13 @@ export function validateReverseTunnelDraft(
       port < 1 ||
       port > 65535
     ) {
-      return "入口本地转发端口必须在 1–65535 之间";
+      return { message: "入口本地转发端口必须在 1–65535 之间", field: "entry_local_port" };
     }
   }
 
   if (draft.auto_create_entry_outbound === true && draft.entry_outbound_tag?.trim()) {
     if (RESERVED_OUTBOUND_TAGS.has(draft.entry_outbound_tag.trim().toLowerCase())) {
-      return "公网入口的出站名称不能使用保留名称 direct、block 或 reject";
+      return { message: "公网入口的出站名称不能使用保留名称 direct、block 或 reject", field: "" };
     }
   }
 
@@ -975,19 +975,19 @@ export function validateReverseTunnelDraft(
     transport !== "wss_yamux" &&
     transport !== "quic_mux"
   ) {
-    return "传输协议仅支持 wss_yamux、quic_mux 或 wireguard";
+    return { message: "传输协议仅支持 wss_yamux、quic_mux 或 wireguard", field: "" };
   }
 
   if (draft.protocols !== undefined && String(draft.protocols).trim() !== "") {
     if (!VALID_TUNNEL_PROTOCOLS.has(draft.protocols)) {
-      return "承载协议模式仅支持 auto、tcp、udp 或 tcp_udp";
+      return { message: "承载协议模式仅支持 auto、tcp、udp 或 tcp_udp", field: "protocols" };
     }
   }
 
   if (draft.tls_fingerprint !== undefined) {
     const fp = draft.tls_fingerprint.trim().toLowerCase();
     if (!VALID_TLS_FINGERPRINTS.has(fp)) {
-      return "TLS 指纹伪装仅支持 chrome、firefox、safari、ios、android、edge 或 randomized";
+      return { message: "TLS 指纹伪装仅支持 chrome、firefox、safari、ios、android、edge 或 randomized", field: "tls_fingerprint" };
     }
   }
 
@@ -996,7 +996,7 @@ export function validateReverseTunnelDraft(
     (draft.congestion_control as string) !== ""
   ) {
     if (!VALID_TUNNEL_CONGESTION_CONTROLS.has(draft.congestion_control)) {
-      return "拥塞控制模式仅支持 bbr、brutal 或 reno";
+      return { message: "拥塞控制模式仅支持 bbr、brutal 或 reno", field: "congestion_control" };
     }
   }
 
@@ -1007,7 +1007,7 @@ export function validateReverseTunnelDraft(
       draft.up_mbps < 0 ||
       draft.up_mbps > MAX_TUNNEL_BANDWIDTH_MBPS
     ) {
-      return "无公网主机上行带宽（up_mbps）必须为 0–10000 之间的整数（Mbps）";
+      return { message: "无公网主机上行带宽（up_mbps）必须为 0–10000 之间的整数（Mbps）", field: "up_mbps" };
     }
   }
 
@@ -1018,12 +1018,12 @@ export function validateReverseTunnelDraft(
       draft.down_mbps < 0 ||
       draft.down_mbps > MAX_TUNNEL_BANDWIDTH_MBPS
     ) {
-      return "公网入口下行带宽（down_mbps）必须为 0–10000 之间的整数（Mbps）";
+      return { message: "公网入口下行带宽（down_mbps）必须为 0–10000 之间的整数（Mbps）", field: "down_mbps" };
     }
   }
 
   if (draft.obfs_type !== undefined && !VALID_TUNNEL_OBFS_TYPES.has(draft.obfs_type)) {
-    return "QUIC 混淆类型仅支持留空（标准 HTTP/3）或 salamander";
+    return { message: "QUIC 混淆类型仅支持留空（标准 HTTP/3）或 salamander", field: "obfs_password" };
   }
 
   const trimmedObfsPassword = draft.obfs_password?.trim() ?? "";
@@ -1032,7 +1032,7 @@ export function validateReverseTunnelDraft(
     draft.obfs_password !== "" &&
     !trimmedObfsPassword
   ) {
-    return "Salamander 混淆密码不能为空白字符";
+    return { message: "Salamander 混淆密码不能为空白字符", field: "obfs_password" };
   }
 
   const effectiveCC: TunnelCongestionControl =
@@ -1056,7 +1056,7 @@ export function validateReverseTunnelDraft(
       effectiveObfsType === "salamander" ||
       trimmedObfsPassword !== ""
     ) {
-      return "仅 QUIC 隧道支持 Brutal 拥塞控制、带宽限速或 Salamander 混淆配置";
+      return { message: "仅 QUIC 隧道支持 Brutal 拥塞控制、带宽限速或 Salamander 混淆配置", field: "" };
     }
   } else {
     if (
@@ -1064,27 +1064,27 @@ export function validateReverseTunnelDraft(
       effectiveUpMbps === 0 &&
       effectiveDownMbps === 0
     ) {
-      return "Brutal 固定速率模式要求至少填写一个方向的带宽（无公网主机上行或公网入口下行大于 0 Mbps）";
+      return { message: "Brutal 固定速率模式要求至少填写一个方向的带宽（无公网主机上行或公网入口下行大于 0 Mbps）", field: "up_mbps" };
     }
     if (
       draft.obfs_type === "salamander" &&
       draft.clear_obfs_password === true &&
       !trimmedObfsPassword
     ) {
-      return "启用 Salamander 混淆时不能同时清除混淆密码";
+      return { message: "启用 Salamander 混淆时不能同时清除混淆密码", field: "obfs_password" };
     }
     if (
       effectiveObfsType === "salamander" &&
       !trimmedObfsPassword &&
       !options?.hasExistingObfsPassword
     ) {
-      return "启用 Salamander 混淆时必须填写混淆密码";
+      return { message: "启用 Salamander 混淆时必须填写混淆密码", field: "obfs_password" };
     }
   }
 
   const bindErr = validateTunnelBindAddr(transport, draft.entry_bind_addr);
   if (bindErr) {
-    return bindErr;
+    return { message: bindErr, field: "entry_bind_addr" };
   }
 
   const endpointErr = validateTunnelEndpointOnly(
@@ -1092,7 +1092,7 @@ export function validateReverseTunnelDraft(
     draft.entry_listen_endpoint ?? "",
   );
   if (endpointErr) {
-    return endpointErr;
+    return { message: endpointErr, field: "entry_listen_endpoint" };
   }
 
   if (
@@ -1102,16 +1102,16 @@ export function validateReverseTunnelDraft(
     try {
       const parsed = new URL((draft.entry_listen_endpoint ?? "").trim());
       if (parsed.search || parsed.hash) {
-        return "藏在 Nginx 443 后的 WSS 端点不能包含查询参数或锚点";
+        return { message: "藏在 Nginx 443 后的 WSS 端点不能包含查询参数或锚点", field: "wss_path" };
       }
       if (!parsed.pathname || parsed.pathname === "/") {
-        return "藏在 Nginx 443 后的 WSS 端点必须指定非根路径（例如 /el-tun-xxxx）";
+        return { message: "藏在 Nginx 443 后的 WSS 端点必须指定非根路径（例如 /el-tun-xxxx）", field: "wss_path" };
       }
       if (UNSAFE_TUNNEL_STR_RE.test(parsed.pathname)) {
-        return "WSS 隐藏路径包含非法字符";
+        return { message: "WSS 隐藏路径包含非法字符", field: "wss_path" };
       }
     } catch {
-      return "WSS 端点格式无效";
+      return { message: "WSS 端点格式无效", field: "" };
     }
   }
 
@@ -1131,12 +1131,18 @@ export function validateReverseTunnelDraft(
         options?.entryInbounds,
       );
       if (conflict) {
-        return `公网 UDP 端口 ${udpPort} 与公网入口 Hysteria2 入站「${conflict.inboundTag}」的监听/跳跃端口（${conflict.rangeText}）冲突，请更换端口`;
+        return { message: `公网 UDP 端口 ${udpPort} 与公网入口 Hysteria2 入站「${conflict.inboundTag}」的监听/跳跃端口（${conflict.rangeText}）冲突，请更换端口`, field: "" };
       }
     }
   }
 
   return null;
+}
+
+export function validateReverseTunnelDraft(
+  ...args: Parameters<typeof validateReverseTunnelDraftIssue>
+): string | null {
+  return validateReverseTunnelDraftIssue(...args)?.message ?? null;
 }
 
 export function resolveMachineCreateDefaults(networkMode: NetworkMode): {

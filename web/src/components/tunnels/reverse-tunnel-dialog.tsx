@@ -54,8 +54,9 @@ import {
   reverseTunnelBindAddrAfterTransportChange,
   reverseTunnelBindUpdate,
   suggestTunnelOutboundTag,
-  validateReverseTunnelDraft,
+  validateReverseTunnelDraftIssue,
 } from "@/lib/phase2-helpers";
+import { countTunnelAdvancedSettings, tunnelNativeValidationField, tunnelValidationFocus } from "@/lib/tunnel-form-advanced";
 import type {
   CertificateView,
   Inbound,
@@ -79,21 +80,21 @@ export const TUNNEL_TRANSPORT_CARDS: {
 }[] = [
   {
     value: "wss_yamux",
-    title: "HTTPS/WSS 伪装隧道（推荐跨境）",
+    title: "HTTPS/WSS 伪装隧道",
     description:
-      "伪装成标准 HTTPS 长连接，可藏在公网入口 Nginx 443 站点后，已针对高延迟链路优化 8 MiB 流控窗口，同时承载 TCP 与 UDP。",
+      "走 TCP，看起来像普通网站访问，可以藏在已有的 Nginx 网站后面。",
   },
   {
     value: "quic_mux",
-    title: "HY2 级高速 QUIC 隧道（BBR / Brutal，推荐主力）",
+    title: "QUIC 高速隧道",
     description:
-      "内置 Hysteria 2 同源 BBR / Brutal 拥塞控制与可选 Salamander 混淆，支持多台无公网主机共用单个入口 UDP 端口；搭配内层明文 VLESS 性能最佳。",
+      "走 UDP，速度最快，可以设固定带宽和混淆。",
   },
   {
     value: "wireguard",
-    title: "WireGuard（仅限海外互连）",
+    title: "WireGuard",
     description:
-      "传统 UDP 三层隧道，握手特征明显，仅建议用于同地区或海外机房之间互连。",
+      "走 UDP，特征明显，只建议海外机器之间用。",
   },
 ];
 
@@ -128,17 +129,17 @@ export const INNER_PROTOCOL_CARDS: {
   {
     value: "vless",
     label: "VLESS",
-    hint: "通用轻量 TCP/UDP 回环落地，免额外 TLS 与拥塞控制叠加（推荐搭配 QUIC / WSS 隧道）",
+    hint: "最轻，TCP 和 UDP 都能走。",
   },
   {
     value: "hysteria2",
     label: "Hysteria2",
-    hint: "自动启用回环自签 TLS 与 UDP 承载，已支持 QUIC 无序分片与 WSS 高窗传输",
+    hint: "隧道里再跑一层 Hysteria2，证书自动配好。",
   },
   {
     value: "trojan",
     label: "Trojan",
-    hint: "回环纯明文免密握手开销，兼容标准 Trojan 客户端",
+    hint: "和 VLESS 类似。",
   },
 ];
 
@@ -287,15 +288,36 @@ export function NatTunnelOrchestrationForm({
   const [clearObfsPassword, setClearObfsPassword] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedFocus, setAdvancedFocus] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const initSessionRef = useRef<string | null>(null);
   const appliedInitialMachinesRef = useRef(false);
 
+  const revealValidationField = (field: string) => {
+    const focusId = tunnelValidationFocus(field, transport);
+    if (!focusId) return;
+    setAdvancedOpen(true);
+    setAdvancedFocus(focusId);
+  };
+
+  useEffect(() => {
+    if (!open || !advancedOpen || !advancedFocus) return;
+    const frame = requestAnimationFrame(() => {
+      const field = document.getElementById(advancedFocus);
+      field?.focus({ preventScroll: true });
+      field?.scrollIntoView({ block: "center" });
+      if (field instanceof HTMLInputElement) field.reportValidity();
+      setAdvancedFocus(null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [open, advancedOpen, advancedFocus]);
+
   useEffect(() => {
     if (!open) {
       initSessionRef.current = null;
       appliedInitialMachinesRef.current = false;
+      setAdvancedFocus(null);
       return;
     }
 
@@ -959,14 +981,15 @@ export function NatTunnelOrchestrationForm({
             : {}),
         };
 
-    const validationError = validateReverseTunnelDraft(submitPayload, {
+    const validationError = validateReverseTunnelDraftIssue(submitPayload, {
       entryInbounds: inbounds,
       hasExistingObfsPassword: Boolean(
         isEdit && editing?.has_obfs_password && !clearObfsPassword,
       ),
     });
     if (validationError) {
-      toast.error(validationError);
+      toast.error(validationError.message);
+      revealValidationField(validationError.field);
       return;
     }
 
@@ -994,10 +1017,26 @@ export function NatTunnelOrchestrationForm({
 
   const showAutoTargetUI = !isEdit && autoCreateTargetInbound;
   const showAutoOutboundUI = !isEdit && autoCreateEntryOutbound;
+  const advancedSettingsCount = countTunnelAdvancedSettings({
+    transport, isEdit, lockAutoCreate, congestionControl, upMbps, downMbps, obfsPassword,
+    hasExistingObfs: Boolean(editing?.has_obfs_password) && !clearObfsPassword,
+    autoCreateTargetInbound, autoCreateEntryOutbound, localPort, protocols, entryBindAddr,
+    tlsFingerprint, enabled,
+  });
 
   return (
-    <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
-      <FieldGroup>
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      onInvalidCapture={(e) => {
+        const field = tunnelNativeValidationField((e.target as HTMLInputElement).id);
+        if (!advancedOpen && field) {
+          e.preventDefault();
+          revealValidationField(field);
+        }
+      }}
+      className="flex flex-col gap-4"
+    >
+      <FieldGroup className="gap-3">
         <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3">
           <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
             <span>连接方向</span>
@@ -1086,6 +1125,56 @@ export function NatTunnelOrchestrationForm({
           </div>
         </div>
 
+        <Field>
+          <FieldLabel>隧道传输引擎</FieldLabel>
+          <div className="grid gap-2 sm:grid-cols-3">
+            {TUNNEL_TRANSPORT_CARDS.map((card) => {
+              const selected = transport === card.value;
+              return (
+                <button
+                  key={card.value}
+                  type="button"
+                  onClick={() => {
+                    setEntryBindAddr(reverseTunnelBindAddrAfterTransportChange(entryBindAddr, transport, card.value));
+                    if (selected) return;
+                    setEntryBindAddrEdited(false);
+                    setTransport(card.value);
+                    if (card.value !== "wss_yamux") {
+                      setBehindNginx443(false);
+                    }
+                    if (card.value !== "quic_mux") {
+                      setClearObfsPassword(false);
+                    }
+                    applyDefaultsForSelection({
+                      nextEntryId: entryMachineId,
+                      nextTargetId: targetMachineId,
+                      nextTransport: card.value,
+                      nextInboundId: targetInboundId,
+                    });
+                  }}
+                  className={`flex flex-col gap-1 rounded-lg border p-2.5 text-left transition-colors ${
+                    selected
+                      ? "border-primary bg-primary/5"
+                      : "border-border hover:bg-muted/40"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium">{card.title}</span>
+                    {selected ? (
+                      <Badge variant="default" className="text-[10px]">
+                        已选
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    {card.description}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </Field>
+
         {showAutoTargetUI ? (
           <Field>
             <FieldLabel>内层协议</FieldLabel>
@@ -1149,56 +1238,6 @@ export function NatTunnelOrchestrationForm({
           ) : null}
         </div>
 
-        <Field>
-          <FieldLabel>隧道传输引擎</FieldLabel>
-          <div className="grid gap-2">
-            {TUNNEL_TRANSPORT_CARDS.map((card) => {
-              const selected = transport === card.value;
-              return (
-                <button
-                  key={card.value}
-                  type="button"
-                  onClick={() => {
-                    setEntryBindAddr(reverseTunnelBindAddrAfterTransportChange(entryBindAddr, transport, card.value));
-                    if (selected) return;
-                    setEntryBindAddrEdited(false);
-                    setTransport(card.value);
-                    if (card.value !== "wss_yamux") {
-                      setBehindNginx443(false);
-                    }
-                    if (card.value !== "quic_mux") {
-                      setClearObfsPassword(false);
-                    }
-                    applyDefaultsForSelection({
-                      nextEntryId: entryMachineId,
-                      nextTargetId: targetMachineId,
-                      nextTransport: card.value,
-                      nextInboundId: targetInboundId,
-                    });
-                  }}
-                  className={`flex flex-col gap-1 rounded-lg border p-3 text-left transition-colors ${
-                    selected
-                      ? "border-primary bg-primary/5"
-                      : "border-border hover:bg-muted/40"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-medium">{card.title}</span>
-                    {selected ? (
-                      <Badge variant="default" className="text-[10px]">
-                        当前选择
-                      </Badge>
-                    ) : null}
-                  </div>
-                  <span className="text-xs text-muted-foreground">
-                    {card.description}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </Field>
-
         {!isEdit &&
         transport === "quic_mux" &&
         autoCreateTargetInbound &&
@@ -1210,6 +1249,26 @@ export function NatTunnelOrchestrationForm({
               外层 QUIC 隧道已内置 Hysteria 2 同源 BBR / Brutal 拥塞控制与 TLS 1.3 加密；若内层继续选 Hysteria2，会产生双重加密与两套拥塞控制互相抢占带宽。若无特殊需求，建议上方内层协议改选 VLESS（本提示不阻止创建）。
             </AlertDescription>
           </Alert>
+        ) : null}
+
+        {transport === "wss_yamux" ? (
+          <Field orientation="horizontal">
+            <FieldContent>
+              <FieldLabel htmlFor="tunnel-behind-nginx">
+                藏在公网入口已有的 Nginx 443 网站后面
+              </FieldLabel>
+              <FieldDescription>
+                开：由 Nginx 接 443 再转给隧道。关：隧道自己监听一个端口。
+              </FieldDescription>
+            </FieldContent>
+            <Switch
+              id="tunnel-behind-nginx"
+              checked={behindNginx443}
+              onCheckedChange={(checked) =>
+                handleToggleBehindNginx443(Boolean(checked))
+              }
+            />
+          </Field>
         ) : null}
 
         {transport === "wss_yamux" && behindNginx443 ? (
@@ -1236,7 +1295,7 @@ export function NatTunnelOrchestrationForm({
               </Select>
             ) : (
               <div className="rounded-md border border-dashed bg-background px-3 py-2 text-xs text-muted-foreground">
-                该公网入口暂无启用的 Nginx 443 站点，可在下方直接填写连接地址或于高级参数关闭 Nginx 443 复用。
+                该公网入口暂无启用的 Nginx 443 站点，可在下方直接填写连接地址或用上方开关关闭 Nginx 443 复用。
               </div>
             )}
           </Field>
@@ -1292,7 +1351,7 @@ export function NatTunnelOrchestrationForm({
               </SelectContent>
             </Select>
             <FieldDescription>
-              已自动匹配入口域名的可用证书；选择泛域名证书时会保留匹配的具体子域名（遵循 RFC 6125，不会降级为裸根域名），留空则自动自签。
+              不选则自动自签。选泛域名证书时，连接地址会保留匹配的具体子域名。
             </FieldDescription>
           </Field>
         ) : null}
@@ -1358,136 +1417,6 @@ export function NatTunnelOrchestrationForm({
           ) : null}
         </Field>
 
-        {transport === "quic_mux" ? (
-          <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3.5">
-            <Field>
-              <FieldLabel htmlFor="tunnel-congestion-control">
-                QUIC 拥塞控制模式
-              </FieldLabel>
-              <Select
-                items={TUNNEL_CONGESTION_ITEMS}
-                value={congestionControl}
-                onValueChange={(v) =>
-                  setCongestionControl((v as TunnelCongestionControl) || "bbr")
-                }
-              >
-                <SelectTrigger id="tunnel-congestion-control" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  <SelectGroup>
-                    {TUNNEL_CONGESTION_ITEMS.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
-
-            <div className="flex flex-col gap-2">
-              <FieldGroup className="grid gap-3 sm:grid-cols-2">
-                <Field>
-                  <FieldLabel htmlFor="tunnel-up-mbps">
-                    无公网主机上行 Mbps（客户端下载）
-                  </FieldLabel>
-                  <Input
-                    id="tunnel-up-mbps"
-                    aria-describedby="tunnel-bandwidth-description"
-                    type="number"
-                    min={0}
-                    max={10000}
-                    step={1}
-                    value={upMbps}
-                    onChange={(e) => setUpMbps(e.target.value)}
-                    placeholder="0 或留空"
-                  />
-                </Field>
-
-                <Field>
-                  <FieldLabel htmlFor="tunnel-down-mbps">
-                    公网入口下行 Mbps（客户端上传）
-                  </FieldLabel>
-                  <Input
-                    id="tunnel-down-mbps"
-                    aria-describedby="tunnel-bandwidth-description"
-                    type="number"
-                    min={0}
-                    max={10000}
-                    step={1}
-                    value={downMbps}
-                    onChange={(e) => setDownMbps(e.target.value)}
-                    placeholder="0 或留空"
-                  />
-                </Field>
-              </FieldGroup>
-              <FieldDescription id="tunnel-bandwidth-description" aria-live="polite">
-                {getTunnelBandwidthDescription(congestionControl)}
-              </FieldDescription>
-            </div>
-
-            <Field>
-              <FieldLabel htmlFor="tunnel-obfs-password">
-                Salamander 混淆密码（可选）
-              </FieldLabel>
-              <Input
-                id="tunnel-obfs-password"
-                type="password"
-                autoComplete="new-password"
-                value={obfsPassword}
-                disabled={
-                  isEdit &&
-                  Boolean(editing?.has_obfs_password) &&
-                  clearObfsPassword
-                }
-                onChange={(e) => setObfsPassword(e.target.value)}
-                placeholder={
-                  isEdit && editing?.has_obfs_password
-                    ? "已配置混淆密码（留空保持不变）"
-                    : "留空使用标准 HTTP/3 QUIC 握手"
-                }
-              />
-              {reusableQuicInfo &&
-              currentEndpointPort === reusableQuicInfo.port &&
-              (reusableQuicInfo.tunnel.has_obfs_password ||
-                reusableQuicInfo.tunnel.obfs_type === "salamander") ? (
-                <FieldDescription>
-                  当前正在复用「{reusableQuicInfo.tunnel.name}」的 QUIC 端口 :{reusableQuicInfo.port}，该端口已启用 Salamander 混淆，请填写完全相同的混淆密码以避免端口共享冲突。
-                </FieldDescription>
-              ) : (
-                <FieldDescription>
-                  填写后将使用 Hysteria 2 Salamander 混淆 UDP 载荷特征；多条隧道共用同一入口 UDP 端口时需保持混淆开启状态与密码完全一致。
-                </FieldDescription>
-              )}
-            </Field>
-
-            {isEdit && Boolean(editing?.has_obfs_password) ? (
-              <Field orientation="horizontal">
-                <FieldContent>
-                  <FieldLabel htmlFor="tunnel-clear-obfs">
-                    清除混淆密码（恢复标准 HTTP/3）
-                  </FieldLabel>
-                  <FieldDescription>
-                    开启后保存将移除服务端已加密存储的 Salamander 混淆密钥。
-                  </FieldDescription>
-                </FieldContent>
-                <Switch
-                  id="tunnel-clear-obfs"
-                  checked={clearObfsPassword}
-                  onCheckedChange={(checked) => {
-                    const next = Boolean(checked);
-                    setClearObfsPassword(next);
-                    if (next) {
-                      setObfsPassword("");
-                    }
-                  }}
-                />
-              </Field>
-            ) : null}
-          </div>
-        ) : null}
-
         <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
           <CollapsibleTrigger
             render={
@@ -1500,146 +1429,233 @@ export function NatTunnelOrchestrationForm({
             }
           >
             <Settings2Icon data-icon="inline-start" />
-            高级参数
+            {advancedSettingsCount ? `高级参数（已设置 ${advancedSettingsCount} 项）` : "高级参数"}
             <ChevronDownIcon
               data-icon="inline-end"
               className={`transition-transform ${advancedOpen ? "rotate-180" : ""}`}
             />
           </CollapsibleTrigger>
 
-          <CollapsibleContent className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3.5 pt-3">
-            {!isEdit && !lockAutoCreate ? (
+          <CollapsibleContent keepMounted className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3.5 pt-3">
+            {transport === "quic_mux" ? (
               <div className="flex flex-col gap-3">
-                <Field orientation="horizontal">
-                  <FieldContent>
-                    <FieldLabel htmlFor="tunnel-auto-target">
-                      自动创建隧道专用入站
-                    </FieldLabel>
-                    <FieldDescription>
-                      自动在无公网主机生成 127.0.0.1 隧道专用入站，避免手动预先建入站。
-                    </FieldDescription>
-                  </FieldContent>
-                  <Switch
-                    id="tunnel-auto-target"
-                    checked={autoCreateTargetInbound}
-                    onCheckedChange={(checked) => {
-                      const nextAuto = Boolean(checked);
-                      setAutoCreateTargetInbound(nextAuto);
-                      if (nextAuto) {
-                        setTargetInboundId("");
-                        setLocalPort("0");
-                      } else {
-                        const firstInb = inbounds.find(
-                          (i) => i.machine_id === targetMachineId,
-                        );
-                        setTargetInboundId(firstInb?.id ?? "");
-                        if (localPort.trim() === "0" || localPort.trim() === "") {
-                          const fallbackDraft = buildReverseTunnelDefaults({
-                            entryMachine: machines.find((m) => m.id === entryMachineId),
-                            targetMachine: machines.find((m) => m.id === targetMachineId),
-                            targetInbound: firstInb,
-                            transport,
-                            entryInbounds: inbounds,
-                            existingTunnels,
-                          });
-                          setLocalPort(String(fallbackDraft.entry_local_port));
-                        }
-                      }
-                    }}
-                  />
-                </Field>
-
-                <Field orientation="horizontal">
-                  <FieldContent>
-                    <FieldLabel htmlFor="tunnel-auto-outbound">
-                      自动在公网入口生成对应出站
-                    </FieldLabel>
-                  </FieldContent>
-                  <Switch
-                    id="tunnel-auto-outbound"
-                    checked={autoCreateEntryOutbound}
-                    onCheckedChange={(checked) => {
-                      const nextAuto = Boolean(checked);
-                      setAutoCreateEntryOutbound(nextAuto);
-                      if (nextAuto && !outboundTagDirty) {
-                        const targetM = machines.find(
-                          (m) => m.id === targetMachineId,
-                        );
-                        setEntryOutboundTag(
-                          suggestTunnelOutboundTag(
-                            targetM?.name ?? "",
-                            innerProtocol,
-                            outbounds,
-                            entryMachineId,
-                          ),
-                        );
-                      }
-                    }}
-                  />
-                </Field>
-              </div>
-            ) : null}
-
-            {!showAutoTargetUI ? (
-              <Field>
-                <FieldLabel htmlFor="tunnel-inbound">无公网主机的入站配置</FieldLabel>
-                <Select
-                  items={targetInboundItems}
-                  value={targetInboundId}
-                  onValueChange={(v) => setTargetInboundId(v ?? "")}
-                >
-                  <SelectTrigger id="tunnel-inbound" className="w-full">
-                    <SelectValue placeholder="选择无公网主机上的代理入站" />
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false}>
-                    <SelectGroup>
-                      {targetInboundItems.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
-                          {item.label}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </Field>
-            ) : null}
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field>
-                <FieldLabel htmlFor="tunnel-local-port">
-                  入口本地转发端口 (127.0.0.1)
-                </FieldLabel>
-                <Input
-                  id="tunnel-local-port"
-                  type="number"
-                  min={showAutoTargetUI ? 0 : 1}
-                  max={65535}
-                  value={localPort}
-                  onChange={(e) => setLocalPort(e.target.value)}
-                />
-                {showAutoTargetUI ? (
-                  <FieldDescription>
-                    填 0 表示由中心节点自动分配空闲端口（18443+）。
-                  </FieldDescription>
-                ) : null}
-              </Field>
-
-              {transport !== "wireguard" ? (
+                <h3 className="text-xs font-medium">QUIC 控速与混淆</h3>
                 <Field>
-                  <FieldLabel htmlFor="tunnel-protocols">转发协议模式</FieldLabel>
+                  <FieldLabel htmlFor="tunnel-congestion-control">
+                    QUIC 拥塞控制模式
+                  </FieldLabel>
                   <Select
-                    items={TUNNEL_PROTOCOL_ITEMS}
-                    value={protocols}
+                    items={TUNNEL_CONGESTION_ITEMS}
+                    value={congestionControl}
                     onValueChange={(v) =>
-                      setProtocols((v as TunnelProtocolMode) || "auto")
+                      setCongestionControl((v as TunnelCongestionControl) || "bbr")
                     }
                   >
-                    <SelectTrigger id="tunnel-protocols" className="w-full">
+                    <SelectTrigger id="tunnel-congestion-control" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
                       <SelectGroup>
-                        {TUNNEL_PROTOCOL_ITEMS.map((item) => (
+                        {TUNNEL_CONGESTION_ITEMS.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+
+                <div className="flex flex-col gap-2">
+                  <FieldGroup className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="tunnel-up-mbps">
+                        无公网主机上行 Mbps（客户端下载）
+                      </FieldLabel>
+                      <Input
+                        id="tunnel-up-mbps"
+                        aria-describedby="tunnel-bandwidth-description"
+                        type="number"
+                        min={0}
+                        max={10000}
+                        step={1}
+                        value={upMbps}
+                        onChange={(e) => setUpMbps(e.target.value)}
+                        placeholder="0 或留空"
+                      />
+                    </Field>
+
+                    <Field>
+                      <FieldLabel htmlFor="tunnel-down-mbps">
+                        公网入口下行 Mbps（客户端上传）
+                      </FieldLabel>
+                      <Input
+                        id="tunnel-down-mbps"
+                        aria-describedby="tunnel-bandwidth-description"
+                        type="number"
+                        min={0}
+                        max={10000}
+                        step={1}
+                        value={downMbps}
+                        onChange={(e) => setDownMbps(e.target.value)}
+                        placeholder="0 或留空"
+                      />
+                    </Field>
+                  </FieldGroup>
+                  <FieldDescription id="tunnel-bandwidth-description" aria-live="polite">
+                    {getTunnelBandwidthDescription(congestionControl)}
+                  </FieldDescription>
+                </div>
+
+                <Field>
+                  <FieldLabel htmlFor="tunnel-obfs-password">
+                    Salamander 混淆密码（可选）
+                  </FieldLabel>
+                  <Input
+                    id="tunnel-obfs-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={obfsPassword}
+                    disabled={
+                      isEdit &&
+                      Boolean(editing?.has_obfs_password) &&
+                      clearObfsPassword
+                    }
+                    onChange={(e) => setObfsPassword(e.target.value)}
+                    placeholder={
+                      isEdit && editing?.has_obfs_password
+                        ? "已配置混淆密码（留空保持不变）"
+                        : "留空使用标准 HTTP/3 QUIC 握手"
+                    }
+                  />
+                  {reusableQuicInfo &&
+                  currentEndpointPort === reusableQuicInfo.port &&
+                  (reusableQuicInfo.tunnel.has_obfs_password ||
+                    reusableQuicInfo.tunnel.obfs_type === "salamander") ? (
+                    <FieldDescription>
+                      当前正在复用「{reusableQuicInfo.tunnel.name}」的 QUIC 端口 :{reusableQuicInfo.port}，该端口已启用 Salamander 混淆，请填写完全相同的混淆密码以避免端口共享冲突。
+                    </FieldDescription>
+                  ) : (
+                    <FieldDescription>
+                      填写后将使用 Hysteria 2 Salamander 混淆 UDP 载荷特征；多条隧道共用同一入口 UDP 端口时需保持混淆开启状态与密码完全一致。
+                    </FieldDescription>
+                  )}
+                </Field>
+
+                {isEdit && Boolean(editing?.has_obfs_password) ? (
+                  <Field orientation="horizontal">
+                    <FieldContent>
+                      <FieldLabel htmlFor="tunnel-clear-obfs">
+                        清除混淆密码（恢复标准 HTTP/3）
+                      </FieldLabel>
+                      <FieldDescription>
+                        开启后保存将移除服务端已加密存储的 Salamander 混淆密钥。
+                      </FieldDescription>
+                    </FieldContent>
+                    <Switch
+                      id="tunnel-clear-obfs"
+                      checked={clearObfsPassword}
+                      onCheckedChange={(checked) => {
+                        const next = Boolean(checked);
+                        setClearObfsPassword(next);
+                        if (next) {
+                          setObfsPassword("");
+                        }
+                      }}
+                    />
+                  </Field>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="flex flex-col gap-3 border-t pt-3">
+              <h3 className="text-xs font-medium">隧道专用入站与出站</h3>
+              {!isEdit && !lockAutoCreate ? (
+                <div className="flex flex-col gap-3">
+                  <Field orientation="horizontal">
+                    <FieldContent>
+                      <FieldLabel htmlFor="tunnel-auto-target">
+                        自动创建隧道专用入站
+                      </FieldLabel>
+                      <FieldDescription>
+                        自动在无公网主机生成 127.0.0.1 隧道专用入站，避免手动预先建入站。
+                      </FieldDescription>
+                    </FieldContent>
+                    <Switch
+                      id="tunnel-auto-target"
+                      checked={autoCreateTargetInbound}
+                      onCheckedChange={(checked) => {
+                        const nextAuto = Boolean(checked);
+                        setAutoCreateTargetInbound(nextAuto);
+                        if (nextAuto) {
+                          setTargetInboundId("");
+                          setLocalPort("0");
+                        } else {
+                          const firstInb = inbounds.find(
+                            (i) => i.machine_id === targetMachineId,
+                          );
+                          setTargetInboundId(firstInb?.id ?? "");
+                          if (localPort.trim() === "0" || localPort.trim() === "") {
+                            const fallbackDraft = buildReverseTunnelDefaults({
+                              entryMachine: machines.find((m) => m.id === entryMachineId),
+                              targetMachine: machines.find((m) => m.id === targetMachineId),
+                              targetInbound: firstInb,
+                              transport,
+                              entryInbounds: inbounds,
+                              existingTunnels,
+                            });
+                            setLocalPort(String(fallbackDraft.entry_local_port));
+                          }
+                        }
+                      }}
+                    />
+                  </Field>
+
+                  <Field orientation="horizontal">
+                    <FieldContent>
+                      <FieldLabel htmlFor="tunnel-auto-outbound">
+                        自动在公网入口生成对应出站
+                      </FieldLabel>
+                    </FieldContent>
+                    <Switch
+                      id="tunnel-auto-outbound"
+                      checked={autoCreateEntryOutbound}
+                      onCheckedChange={(checked) => {
+                        const nextAuto = Boolean(checked);
+                        setAutoCreateEntryOutbound(nextAuto);
+                        if (nextAuto && !outboundTagDirty) {
+                          const targetM = machines.find(
+                            (m) => m.id === targetMachineId,
+                          );
+                          setEntryOutboundTag(
+                            suggestTunnelOutboundTag(
+                              targetM?.name ?? "",
+                              innerProtocol,
+                              outbounds,
+                              entryMachineId,
+                            ),
+                          );
+                        }
+                      }}
+                    />
+                  </Field>
+                </div>
+              ) : null}
+
+              {!showAutoTargetUI ? (
+                <Field>
+                  <FieldLabel htmlFor="tunnel-inbound">无公网主机的入站配置</FieldLabel>
+                  <Select
+                    items={targetInboundItems}
+                    value={targetInboundId}
+                    onValueChange={(v) => setTargetInboundId(v ?? "")}
+                  >
+                    <SelectTrigger id="tunnel-inbound" className="w-full">
+                      <SelectValue placeholder="选择无公网主机上的代理入站" />
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectGroup>
+                        {targetInboundItems.map((item) => (
                           <SelectItem key={item.value} value={item.value}>
                             {item.label}
                           </SelectItem>
@@ -1649,96 +1665,130 @@ export function NatTunnelOrchestrationForm({
                   </Select>
                 </Field>
               ) : null}
-            </div>
 
-            {transport === "quic_mux" ? (
-              <Field>
-                <FieldLabel htmlFor="tunnel-quic-bind-addr">公网入口监听地址</FieldLabel>
-                <Input
-                  id="tunnel-quic-bind-addr"
-                  value={entryBindAddr}
-                  onChange={(e) => {
-                    setEntryBindAddrEdited(true);
-                    setEntryBindAddr(e.target.value);
-                  }}
-                  placeholder="例如 0.0.0.0:52443"
-                  className="font-mono text-xs"
-                />
-                <FieldDescription>留空使用入口监听端点的地址和端口。</FieldDescription>
-              </Field>
-            ) : null}
-
-            {transport === "wss_yamux" ? (
-              <div className="flex flex-col gap-3">
-                <Field orientation="horizontal">
-                  <FieldContent>
-                    <FieldLabel htmlFor="tunnel-behind-nginx">
-                      藏在公网入口已有 Nginx 443 伪装站后
-                    </FieldLabel>
-                    <FieldDescription>
-                      由 Nginx 443 站点接管外网 TLS 握手并反代至本机回环端口。
-                    </FieldDescription>
-                  </FieldContent>
-                  <Switch
-                    id="tunnel-behind-nginx"
-                    checked={behindNginx443}
-                    onCheckedChange={(checked) =>
-                      handleToggleBehindNginx443(Boolean(checked))
-                    }
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="tunnel-local-port">
+                    入口本地转发端口 (127.0.0.1)
+                  </FieldLabel>
+                  <Input
+                    id="tunnel-local-port"
+                    type="number"
+                    min={showAutoTargetUI ? 0 : 1}
+                    max={65535}
+                    value={localPort}
+                    onChange={(e) => setLocalPort(e.target.value)}
                   />
+                  {showAutoTargetUI ? (
+                    <FieldDescription>
+                      填 0 表示由中心节点自动分配空闲端口（18443+）。
+                    </FieldDescription>
+                  ) : null}
                 </Field>
 
-                {behindNginx443 ? (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <Field>
-                      <FieldLabel htmlFor="tunnel-wss-path">WSS 隐藏路径</FieldLabel>
-                      <Input
-                        id="tunnel-wss-path"
-                        value={wssPath}
-                        onChange={(e) => handleWssPathChange(e.target.value)}
-                        placeholder="/el-tun-xxxx"
-                        className="font-mono text-xs"
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="tunnel-bind-addr">
-                        入口本机回环监听地址
-                      </FieldLabel>
-                      <Input
-                        id="tunnel-bind-addr"
-                        value={entryBindAddr}
-                        onChange={(e) => {
-                          setEntryBindAddrEdited(true);
-                          setEntryBindAddr(e.target.value);
-                        }}
-                        placeholder="127.0.0.1:28443"
-                        className="font-mono text-xs"
+                {transport !== "wireguard" ? (
+                  <Field>
+                    <FieldLabel htmlFor="tunnel-protocols">转发协议模式</FieldLabel>
+                    <Select
+                      items={TUNNEL_PROTOCOL_ITEMS}
+                      value={protocols}
+                      onValueChange={(v) =>
+                        setProtocols((v as TunnelProtocolMode) || "auto")
+                      }
+                    >
+                      <SelectTrigger id="tunnel-protocols" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent alignItemWithTrigger={false}>
+                        <SelectGroup>
+                          {TUNNEL_PROTOCOL_ITEMS.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                ) : null}
+              </div>
+            </div>
+
+            {transport !== "wireguard" ? (
+              <div className="flex flex-col gap-3 border-t pt-3">
+                <h3 className="text-xs font-medium">监听与伪装</h3>
+                {transport === "quic_mux" ? (
+                  <Field>
+                    <FieldLabel htmlFor="tunnel-quic-bind-addr">公网入口监听地址</FieldLabel>
+                    <Input
+                      id="tunnel-quic-bind-addr"
+                      value={entryBindAddr}
+                      onChange={(e) => {
+                        setEntryBindAddrEdited(true);
+                        setEntryBindAddr(e.target.value);
+                      }}
+                      placeholder="例如 0.0.0.0:52443"
+                      className="font-mono text-xs"
+                    />
+                    <FieldDescription>留空使用入口监听端点的地址和端口。</FieldDescription>
+                  </Field>
+                ) : null}
+
+                {transport === "wss_yamux" ? (
+                  <div className="flex flex-col gap-3">
+                    {behindNginx443 ? (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <Field>
+                          <FieldLabel htmlFor="tunnel-wss-path">WSS 隐藏路径</FieldLabel>
+                          <Input
+                            id="tunnel-wss-path"
+                            value={wssPath}
+                            onChange={(e) => handleWssPathChange(e.target.value)}
+                            placeholder="/el-tun-xxxx"
+                            className="font-mono text-xs"
+                          />
+                        </Field>
+                        <Field>
+                          <FieldLabel htmlFor="tunnel-bind-addr">
+                            入口本机回环监听地址
+                          </FieldLabel>
+                          <Input
+                            id="tunnel-bind-addr"
+                            value={entryBindAddr}
+                            onChange={(e) => {
+                              setEntryBindAddrEdited(true);
+                              setEntryBindAddr(e.target.value);
+                            }}
+                            placeholder="127.0.0.1:28443"
+                            className="font-mono text-xs"
+                          />
+                        </Field>
+                      </div>
+                    ) : null}
+
+                    <Field orientation="horizontal" id="tunnel-fingerprint-field" tabIndex={-1}>
+                      <FieldContent>
+                        <FieldLabel htmlFor="tunnel-chrome-fp">
+                          启用 Chrome 浏览器 TLS 指纹伪装
+                        </FieldLabel>
+                        {tlsFingerprint && tlsFingerprint !== "chrome" ? (
+                          <FieldDescription>
+                            当前保留已配置的 TLS 指纹（{tlsFingerprint}）。
+                          </FieldDescription>
+                        ) : null}
+                      </FieldContent>
+                      <Switch
+                        id="tunnel-chrome-fp"
+                        checked={tlsFingerprint !== ""}
+                        onCheckedChange={(checked) =>
+                          setTlsFingerprint(
+                            checked ? preservedFingerprint || "chrome" : "",
+                          )
+                        }
                       />
                     </Field>
                   </div>
                 ) : null}
-
-                <Field orientation="horizontal">
-                  <FieldContent>
-                    <FieldLabel htmlFor="tunnel-chrome-fp">
-                      启用 Chrome 浏览器 TLS 指纹伪装
-                    </FieldLabel>
-                    {tlsFingerprint && tlsFingerprint !== "chrome" ? (
-                      <FieldDescription>
-                        当前保留已配置的 TLS 指纹（{tlsFingerprint}）。
-                      </FieldDescription>
-                    ) : null}
-                  </FieldContent>
-                  <Switch
-                    id="tunnel-chrome-fp"
-                    checked={tlsFingerprint !== ""}
-                    onCheckedChange={(checked) =>
-                      setTlsFingerprint(
-                        checked ? preservedFingerprint || "chrome" : "",
-                      )
-                    }
-                  />
-                </Field>
               </div>
             ) : null}
 

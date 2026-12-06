@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
+  CheckIcon,
   ChevronDownIcon,
-  Settings2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -289,16 +289,36 @@ export function NatTunnelOrchestrationForm({
   const [enabled, setEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedFocus, setAdvancedFocus] = useState<string | null>(null);
+  const [validationField, setValidationField] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const initSessionRef = useRef<string | null>(null);
   const appliedInitialMachinesRef = useRef(false);
 
+  const mainValidationFields: Record<string, string> = {
+    name: "tunnel-name",
+    entry_machine_id: "tunnel-entry",
+    target_machine_id: "tunnel-target",
+    entry_outbound_tag: "tunnel-outbound-tag",
+    entry_listen_endpoint: "tunnel-endpoint",
+  };
+  const validationFieldId = validationField
+    ? tunnelValidationFocus(validationField, transport) ?? mainValidationFields[validationField]
+    : undefined;
+  const isInvalid = (id: string) => validationFieldId === id || undefined;
+  const clearInvalid = (...fieldIds: string[]) => {
+    if (validationFieldId && fieldIds.includes(validationFieldId)) setValidationField(null);
+  };
+
   const revealValidationField = (field: string) => {
+    setValidationField(field);
     const focusId = tunnelValidationFocus(field, transport);
-    if (!focusId) return;
-    setAdvancedOpen(true);
-    setAdvancedFocus(focusId);
+    if (focusId) {
+      setAdvancedOpen(true);
+      setAdvancedFocus(focusId);
+    } else if (mainValidationFields[field]) {
+      document.getElementById(mainValidationFields[field])?.focus();
+    }
   };
 
   useEffect(() => {
@@ -318,6 +338,7 @@ export function NatTunnelOrchestrationForm({
       initSessionRef.current = null;
       appliedInitialMachinesRef.current = false;
       setAdvancedFocus(null);
+      setValidationField(null);
       return;
     }
 
@@ -942,6 +963,7 @@ export function NatTunnelOrchestrationForm({
       );
       if (duplicate) {
         toast.error(`公网入口已存在同名出站「${desiredTag}」，请换一个名称`);
+        revealValidationField("entry_outbound_tag");
         return;
       }
     }
@@ -993,6 +1015,7 @@ export function NatTunnelOrchestrationForm({
       return;
     }
 
+    setValidationField(null);
     setSaving(true);
     try {
       if (editing) {
@@ -1027,14 +1050,25 @@ export function NatTunnelOrchestrationForm({
   return (
     <form
       onSubmit={(e) => void handleSubmit(e)}
-      onInvalidCapture={(e) => {
-        const field = tunnelNativeValidationField((e.target as HTMLInputElement).id);
-        if (!advancedOpen && field) {
-          e.preventDefault();
-          revealValidationField(field);
+      onChangeCapture={(e) => {
+        const fieldId = (e.target as HTMLElement).id;
+        if (validationField === "bandwidth_required" && fieldId === "tunnel-down-mbps") {
+          setValidationField(null);
+        } else {
+          clearInvalid(fieldId);
         }
       }}
-      className="flex flex-col gap-4"
+      onInvalidCapture={(e) => {
+        const field = tunnelNativeValidationField((e.target as HTMLInputElement).id);
+        if (field) {
+          setValidationField(field);
+          if (!advancedOpen) {
+            e.preventDefault();
+            revealValidationField(field);
+          }
+        }
+      }}
+      className="flex flex-col gap-4 [&_[aria-invalid=true]:focus-visible]:border-destructive [&_[aria-invalid=true]:focus-visible]:ring-destructive/20"
     >
       <FieldGroup className="gap-3">
         <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3">
@@ -1056,6 +1090,7 @@ export function NatTunnelOrchestrationForm({
                 value={targetMachineId}
                 onValueChange={(v) => {
                   const nextTarget = v ?? "";
+                  clearInvalid("tunnel-target", "tunnel-entry");
                   setTargetMachineId(nextTarget);
                   const nextEntry =
                     entryMachineId === nextTarget
@@ -1078,7 +1113,7 @@ export function NatTunnelOrchestrationForm({
                   });
                 }}
               >
-                <SelectTrigger id="tunnel-target" className="w-full">
+                <SelectTrigger id="tunnel-target" aria-invalid={isInvalid("tunnel-target")} className="w-full">
                   <SelectValue placeholder="选择无公网主机" />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
@@ -1100,6 +1135,7 @@ export function NatTunnelOrchestrationForm({
                 value={entryMachineId}
                 onValueChange={(v) => {
                   const nextEntry = v ?? "";
+                  clearInvalid("tunnel-entry", "tunnel-target");
                   setEntryMachineId(nextEntry);
                   applyDefaultsForSelection({
                     nextEntryId: nextEntry,
@@ -1108,7 +1144,7 @@ export function NatTunnelOrchestrationForm({
                   });
                 }}
               >
-                <SelectTrigger id="tunnel-entry" className="w-full">
+                <SelectTrigger id="tunnel-entry" aria-invalid={isInvalid("tunnel-entry")} className="w-full">
                   <SelectValue placeholder="选择公网入口" />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
@@ -1137,6 +1173,7 @@ export function NatTunnelOrchestrationForm({
                   onClick={() => {
                     setEntryBindAddr(reverseTunnelBindAddrAfterTransportChange(entryBindAddr, transport, card.value));
                     if (selected) return;
+                    setValidationField(null);
                     setEntryBindAddrEdited(false);
                     setTransport(card.value);
                     if (card.value !== "wss_yamux") {
@@ -1152,20 +1189,15 @@ export function NatTunnelOrchestrationForm({
                       nextInboundId: targetInboundId,
                     });
                   }}
-                  className={`flex flex-col gap-1 rounded-lg border p-2.5 text-left transition-colors ${
+                  aria-pressed={selected}
+                  className={`relative flex flex-col gap-1 rounded-lg border p-2.5 text-left transition-colors ${
                     selected
                       ? "border-primary bg-primary/5"
                       : "border-border hover:bg-muted/40"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-medium">{card.title}</span>
-                    {selected ? (
-                      <Badge variant="default" className="text-[10px]">
-                        已选
-                      </Badge>
-                    ) : null}
-                  </div>
+                  <span className="text-sm font-medium">{card.title}</span>
+                  {selected && <CheckIcon aria-hidden="true" className="absolute top-2.5 right-2.5 size-4 text-primary" />}
                   <span className="text-[11px] leading-snug text-muted-foreground">
                     {card.description}
                   </span>
@@ -1186,20 +1218,15 @@ export function NatTunnelOrchestrationForm({
                     key={item.value}
                     type="button"
                     onClick={() => handleInnerProtocolChange(item.value)}
-                    className={`flex flex-col gap-1 rounded-lg border p-2.5 text-left transition-colors ${
+                    aria-pressed={active}
+                    className={`relative flex flex-col gap-1 rounded-lg border p-2.5 text-left transition-colors ${
                       active
                         ? "border-primary bg-primary/5"
                         : "border-border hover:bg-muted/40"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium">{item.label}</span>
-                      {active ? (
-                        <Badge variant="default" className="text-[10px]">
-                          已选
-                        </Badge>
-                      ) : null}
-                    </div>
+                    <span className="text-sm font-medium">{item.label}</span>
+                    {active && <CheckIcon aria-hidden="true" className="absolute top-2.5 right-2.5 size-4 text-primary" />}
                     <span className="text-[11px] leading-snug text-muted-foreground">
                       {item.hint}
                     </span>
@@ -1215,6 +1242,7 @@ export function NatTunnelOrchestrationForm({
             <FieldLabel htmlFor="tunnel-name">隧道名称</FieldLabel>
             <Input
               id="tunnel-name"
+              aria-invalid={isInvalid("tunnel-name")}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="例如: dallas-to-cmcc"
@@ -1226,6 +1254,7 @@ export function NatTunnelOrchestrationForm({
               <FieldLabel htmlFor="tunnel-outbound-tag">公网入口出站名称</FieldLabel>
               <Input
                 id="tunnel-outbound-tag"
+                aria-invalid={isInvalid("tunnel-outbound-tag")}
                 value={entryOutboundTag}
                 onChange={(e) => {
                   setOutboundTagDirty(true);
@@ -1367,7 +1396,7 @@ export function NatTunnelOrchestrationForm({
           <Input
             id="tunnel-endpoint"
             value={endpoint}
-            aria-invalid={Boolean(portHoppingConflict) || undefined}
+            aria-invalid={Boolean(portHoppingConflict) || isInvalid("tunnel-endpoint")}
             onChange={(e) => {
               const nextEp = e.target.value;
               setEndpoint(nextEp);
@@ -1418,25 +1447,12 @@ export function NatTunnelOrchestrationForm({
         </Field>
 
         <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-          <CollapsibleTrigger
-            render={
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                className="w-fit px-1.5 text-muted-foreground"
-              />
-            }
-          >
-            <Settings2Icon data-icon="inline-start" />
+          <CollapsibleTrigger render={<Button type="button" variant="outline" size="sm" />}>
+            <ChevronDownIcon data-icon="inline-start" />
             {advancedSettingsCount ? `高级参数（已设置 ${advancedSettingsCount} 项）` : "高级参数"}
-            <ChevronDownIcon
-              data-icon="inline-end"
-              className={`transition-transform ${advancedOpen ? "rotate-180" : ""}`}
-            />
           </CollapsibleTrigger>
 
-          <CollapsibleContent keepMounted className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3.5 pt-3">
+          <CollapsibleContent keepMounted className="mt-3 flex flex-col gap-3 rounded-lg border bg-muted/20 p-3.5 pt-3">
             {transport === "quic_mux" ? (
               <div className="flex flex-col gap-3">
                 <h3 className="text-xs font-medium">QUIC 控速与混淆</h3>
@@ -1447,11 +1463,13 @@ export function NatTunnelOrchestrationForm({
                   <Select
                     items={TUNNEL_CONGESTION_ITEMS}
                     value={congestionControl}
-                    onValueChange={(v) =>
-                      setCongestionControl((v as TunnelCongestionControl) || "bbr")
-                    }
+                    onValueChange={(v) => {
+                      if (validationField === "bandwidth_required") setValidationField(null);
+                      clearInvalid("tunnel-congestion-control");
+                      setCongestionControl((v as TunnelCongestionControl) || "bbr");
+                    }}
                   >
-                    <SelectTrigger id="tunnel-congestion-control" className="w-full">
+                    <SelectTrigger id="tunnel-congestion-control" aria-invalid={isInvalid("tunnel-congestion-control")} className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -1474,6 +1492,7 @@ export function NatTunnelOrchestrationForm({
                       </FieldLabel>
                       <Input
                         id="tunnel-up-mbps"
+                        aria-invalid={isInvalid("tunnel-up-mbps")}
                         aria-describedby="tunnel-bandwidth-description"
                         type="number"
                         min={0}
@@ -1491,6 +1510,7 @@ export function NatTunnelOrchestrationForm({
                       </FieldLabel>
                       <Input
                         id="tunnel-down-mbps"
+                        aria-invalid={isInvalid("tunnel-down-mbps")}
                         aria-describedby="tunnel-bandwidth-description"
                         type="number"
                         min={0}
@@ -1513,6 +1533,7 @@ export function NatTunnelOrchestrationForm({
                   </FieldLabel>
                   <Input
                     id="tunnel-obfs-password"
+                    aria-invalid={isInvalid("tunnel-obfs-password")}
                     type="password"
                     autoComplete="new-password"
                     value={obfsPassword}
@@ -1568,7 +1589,7 @@ export function NatTunnelOrchestrationForm({
               </div>
             ) : null}
 
-            <div className="flex flex-col gap-3 border-t pt-3">
+            <div className={transport === "quic_mux" ? "flex flex-col gap-3 border-t pt-3" : "flex flex-col gap-3"}>
               <h3 className="text-xs font-medium">隧道专用入站与出站</h3>
               {!isEdit && !lockAutoCreate ? (
                 <div className="flex flex-col gap-3">
@@ -1648,9 +1669,12 @@ export function NatTunnelOrchestrationForm({
                   <Select
                     items={targetInboundItems}
                     value={targetInboundId}
-                    onValueChange={(v) => setTargetInboundId(v ?? "")}
+                    onValueChange={(v) => {
+                      clearInvalid("tunnel-inbound");
+                      setTargetInboundId(v ?? "");
+                    }}
                   >
-                    <SelectTrigger id="tunnel-inbound" className="w-full">
+                    <SelectTrigger id="tunnel-inbound" aria-invalid={isInvalid("tunnel-inbound")} className="w-full">
                       <SelectValue placeholder="选择无公网主机上的代理入站" />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -1673,6 +1697,7 @@ export function NatTunnelOrchestrationForm({
                   </FieldLabel>
                   <Input
                     id="tunnel-local-port"
+                    aria-invalid={isInvalid("tunnel-local-port")}
                     type="number"
                     min={showAutoTargetUI ? 0 : 1}
                     max={65535}
@@ -1692,11 +1717,12 @@ export function NatTunnelOrchestrationForm({
                     <Select
                       items={TUNNEL_PROTOCOL_ITEMS}
                       value={protocols}
-                      onValueChange={(v) =>
-                        setProtocols((v as TunnelProtocolMode) || "auto")
-                      }
+                      onValueChange={(v) => {
+                        clearInvalid("tunnel-protocols");
+                        setProtocols((v as TunnelProtocolMode) || "auto");
+                      }}
                     >
-                      <SelectTrigger id="tunnel-protocols" className="w-full">
+                      <SelectTrigger id="tunnel-protocols" aria-invalid={isInvalid("tunnel-protocols")} className="w-full">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent alignItemWithTrigger={false}>
@@ -1716,12 +1742,13 @@ export function NatTunnelOrchestrationForm({
 
             {transport !== "wireguard" ? (
               <div className="flex flex-col gap-3 border-t pt-3">
-                <h3 className="text-xs font-medium">监听与伪装</h3>
+                <h3 className="text-xs font-medium">{transport === "quic_mux" ? "监听" : "监听与伪装"}</h3>
                 {transport === "quic_mux" ? (
                   <Field>
                     <FieldLabel htmlFor="tunnel-quic-bind-addr">公网入口监听地址</FieldLabel>
                     <Input
                       id="tunnel-quic-bind-addr"
+                      aria-invalid={isInvalid("tunnel-quic-bind-addr")}
                       value={entryBindAddr}
                       onChange={(e) => {
                         setEntryBindAddrEdited(true);
@@ -1742,6 +1769,7 @@ export function NatTunnelOrchestrationForm({
                           <FieldLabel htmlFor="tunnel-wss-path">WSS 隐藏路径</FieldLabel>
                           <Input
                             id="tunnel-wss-path"
+                            aria-invalid={isInvalid("tunnel-wss-path")}
                             value={wssPath}
                             onChange={(e) => handleWssPathChange(e.target.value)}
                             placeholder="/el-tun-xxxx"
@@ -1754,6 +1782,7 @@ export function NatTunnelOrchestrationForm({
                           </FieldLabel>
                           <Input
                             id="tunnel-bind-addr"
+                            aria-invalid={isInvalid("tunnel-bind-addr")}
                             value={entryBindAddr}
                             onChange={(e) => {
                               setEntryBindAddrEdited(true);
@@ -1779,12 +1808,14 @@ export function NatTunnelOrchestrationForm({
                       </FieldContent>
                       <Switch
                         id="tunnel-chrome-fp"
+                        aria-invalid={isInvalid("tunnel-fingerprint-field")}
                         checked={tlsFingerprint !== ""}
-                        onCheckedChange={(checked) =>
+                        onCheckedChange={(checked) => {
+                          clearInvalid("tunnel-fingerprint-field");
                           setTlsFingerprint(
                             checked ? preservedFingerprint || "chrome" : "",
-                          )
-                        }
+                          );
+                        }}
                       />
                     </Field>
                   </div>
@@ -1792,7 +1823,7 @@ export function NatTunnelOrchestrationForm({
               </div>
             ) : null}
 
-            <Field orientation="horizontal">
+            <Field orientation="horizontal" className="border-t pt-3">
               <FieldContent>
                 <FieldLabel htmlFor="tunnel-enabled">立即启用隧道</FieldLabel>
               </FieldContent>

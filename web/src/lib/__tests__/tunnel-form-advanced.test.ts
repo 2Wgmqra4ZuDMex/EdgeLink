@@ -37,7 +37,7 @@ test("validation can direct focus to collapsed tunnel fields", () => {
   const draft = { name: "Tunnel", entry_machine_id: "a", target_machine_id: "b", transport: "quic_mux" as const,
     congestion_control: "brutal" as const, entry_listen_endpoint: "quic://edge.example.com:29443", auto_create_target_inbound: true };
   const issue = validateReverseTunnelDraftIssue(draft);
-  assert.equal(issue?.field, "up_mbps");
+  assert.equal(issue?.field, "bandwidth_required");
   assert.equal(tunnelValidationFocus(issue!.field, "quic_mux"), "tunnel-up-mbps");
   assert.equal(tunnelValidationFocus("entry_bind_addr", "wss_yamux"), "tunnel-bind-addr");
   assert.equal(tunnelValidationFocus("wss_path", "wss_yamux"), "tunnel-wss-path");

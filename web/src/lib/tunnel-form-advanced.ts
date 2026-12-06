@@ -42,6 +42,7 @@ export function tunnelValidationFocus(field: string, transport: TunnelTransport)
     case "protocols": return "tunnel-protocols";
     case "tls_fingerprint": return "tunnel-fingerprint-field";
     case "congestion_control": return "tunnel-congestion-control";
+    case "bandwidth_required":
     case "up_mbps": return "tunnel-up-mbps";
     case "down_mbps": return "tunnel-down-mbps";
     case "obfs_password": return "tunnel-obfs-password";

@@ -319,6 +319,7 @@ export function InboundFormDialog({
   const [generatingKey, setGeneratingKey] = useState(false);
   const [keygenFailed, setKeygenFailed] = useState(false);
   const [advancedFocus, setAdvancedFocus] = useState<string | null>(null);
+  const [invalidField, setInvalidField] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const initSessionRef = useRef<string | null>(null);
@@ -334,6 +335,21 @@ export function InboundFormDialog({
   const revealAdvancedField = (field: string) => {
     setAdvancedOpen(true);
     setAdvancedFocus(field);
+  };
+
+  const isInvalid = (field: string) => invalidField === field || undefined;
+  const clearInvalid = (...fields: string[]) => {
+    setInvalidField((current) => current && fields.includes(current) ? null : current);
+  };
+
+  const showFieldError = (field: string, message: string) => {
+    setInvalidField(field);
+    toast.error(message);
+    if (inboundValidationSection(field) === "advanced") {
+      revealAdvancedField(field);
+    } else {
+      document.getElementById(field)?.focus();
+    }
   };
 
   useEffect(() => {
@@ -457,6 +473,7 @@ export function InboundFormDialog({
       setRawOpen(false);
       setKeygenFailed(false);
       setAdvancedFocus(null);
+      setInvalidField(null);
 
       if (inbound) {
         const s = safeJsonParse<Record<string, unknown>>(inbound.settings_json, {});
@@ -1179,6 +1196,7 @@ export function InboundFormDialog({
       setPrivateKey(kp.private_key);
       setPublicKey(kp.public_key);
       setShortId(kp.short_id);
+      clearInvalid("reality-priv", "reality-sid");
       setKeygenFailed(false);
       toast.success("已生成 X25519 Reality 密钥对与 Short ID");
     } catch (err) {
@@ -1195,7 +1213,7 @@ export function InboundFormDialog({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!machineId) {
-      toast.error("请选择所属边缘服务器");
+      showFieldError("inbound-machine", "请选择所属边缘服务器");
       return;
     }
     if (natBlocked) {
@@ -1203,12 +1221,12 @@ export function InboundFormDialog({
       return;
     }
     if (!tag.trim()) {
-      toast.error("请输入入站名称");
+      showFieldError("inbound-tag", "请输入入站名称");
       return;
     }
     const port = Number(listenPort);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      toast.error("监听端口必须为 1~65535 整数");
+      showFieldError("inbound-port", "监听端口必须为 1~65535 整数");
       return;
     }
     if (protocol === "hysteria2" && tlsMode !== "acme_cert") {
@@ -1217,26 +1235,22 @@ export function InboundFormDialog({
     }
     if (!useRawOverride && tlsMode === "reality") {
       if (!isEdit && !privateKey.trim()) {
-        toast.error("新建 Reality 入站必须填写或生成 Private Key");
-        revealAdvancedField("reality-priv");
+        showFieldError("reality-priv", "新建 Reality 入站必须填写或生成 Private Key");
         return;
       }
       if (!privateKey.trim() && !privateKeyEnc) {
-        toast.error("缺少 Reality Private Key，请点击生成密钥对");
-        revealAdvancedField("reality-priv");
+        showFieldError("reality-priv", "缺少 Reality Private Key，请点击生成密钥对");
         return;
       }
       if (!shortId.trim()) {
-        toast.error("Reality 入站必须包含 Short ID");
-        revealAdvancedField("reality-sid");
+        showFieldError("reality-sid", "Reality 入站必须包含 Short ID");
         return;
       }
     }
 
     const shouldAttachRoute = !isEdit && !allowAdvancedNatLoopback && !isNATMachine;
     if (shouldAttachRoute && autoPublishNode && !routeServerAddr.trim()) {
-      toast.error("入口地址不能为空；不想发布线路就关掉上面的开关");
-      document.getElementById("pub-route-addr")?.focus();
+      showFieldError("pub-route-addr", "入口地址不能为空；不想发布线路就关掉上面的开关");
       return;
     }
 
@@ -1252,6 +1266,7 @@ export function InboundFormDialog({
         ? certificateId
         : null;
 
+    setInvalidField(null);
     setSubmitting(true);
     try {
       const basePayload: InboundPayload = {
@@ -1348,8 +1363,8 @@ export function InboundFormDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-h-[calc(100dvh-2rem)] gap-3 overflow-y-auto sm:max-w-2xl">
-          <DialogHeader>
+        <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 p-0 sm:max-w-2xl">
+          <DialogHeader className="shrink-0 px-4 pt-4 pb-3">
             <DialogTitle>{isEdit ? "编辑入站" : "新增入站"}</DialogTitle>
             <DialogDescription>
               配置边缘服务器上的 VLESS、Hysteria2 或 Trojan 代理入站，创建时可同步绑定路由出口与订阅线路。
@@ -1358,25 +1373,31 @@ export function InboundFormDialog({
 
           <form
             onSubmit={(e) => void handleSubmit(e)}
+            onChangeCapture={(e) => clearInvalid((e.target as HTMLElement).id)}
             onInvalidCapture={(e) => {
               const field = e.target as HTMLInputElement;
+              setInvalidField(field.id);
               if (!advancedOpen && inboundValidationSection(field.id) === "advanced") {
                 e.preventDefault();
                 revealAdvancedField(field.id);
               }
             }}
-            className="flex flex-col gap-4"
+            className="flex min-h-0 flex-col [&_[aria-invalid=true]:focus-visible]:border-destructive [&_[aria-invalid=true]:focus-visible]:ring-destructive/20"
           >
-            <FieldGroup className="gap-2">
+            <div className="min-h-0 overflow-y-auto">
+              <FieldGroup className="gap-4 px-4 pt-1 pb-4">
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="inbound-machine">所属边缘服务器</FieldLabel>
                   <Select
                     items={machineItems}
                     value={machineId}
-                    onValueChange={(v) => handleMachineSelect(v ?? "")}
+                    onValueChange={(v) => {
+                      clearInvalid("inbound-machine", "pub-route-addr");
+                      handleMachineSelect(v ?? "");
+                    }}
                   >
-                    <SelectTrigger id="inbound-machine" className="w-full">
+                  <SelectTrigger id="inbound-machine" aria-invalid={isInvalid("inbound-machine")} className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -1396,6 +1417,7 @@ export function InboundFormDialog({
                     <FieldLabel htmlFor="inbound-tag">入站名称</FieldLabel>
                     <Input
                       id="inbound-tag"
+                      aria-invalid={isInvalid("inbound-tag")}
                       value={tag}
                       onChange={(e) => {
                         tagDirtyRef.current = true;
@@ -1507,6 +1529,7 @@ export function InboundFormDialog({
                       <FieldLabel htmlFor="inbound-port">监听端口</FieldLabel>
                       <Input
                         id="inbound-port"
+                        aria-invalid={isInvalid("inbound-port")}
                         type="number"
                         min={1}
                         max={65535}
@@ -1559,12 +1582,12 @@ export function InboundFormDialog({
                           placeholder="www.microsoft.com"
                         />
                       </Field>
-                      <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground" aria-live="polite">
+                        <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground" aria-live="polite">
                         {generatingKey ? "正在生成密钥…" : isEdit ? "密钥已设置" : keygenFailed ? (
                           <span className="text-destructive">密钥自动生成失败，请在高级参数里手动生成</span>
                         ) : privateKey || publicKey ? "密钥已自动生成" : null}
                         {!generatingKey && !keygenFailed && (isEdit || privateKey || publicKey) ? (
-                          <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={() => revealAdvancedField("inbound-reality-key-group")}>
+                          <Button type="button" variant="link" className="h-auto p-0 text-sm underline underline-offset-4" onClick={() => revealAdvancedField("inbound-reality-key-group")}>
                             查看 / 重新生成
                           </Button>
                         ) : null}
@@ -1573,7 +1596,7 @@ export function InboundFormDialog({
                   ) : null}
 
                   {tlsMode === "acme_cert" ? (
-                    <div className="flex flex-col gap-4 rounded-lg border p-4">
+                    <div className="flex flex-col gap-3">
                       <div className="grid gap-4 sm:grid-cols-2">
                         <Field>
                           <FieldLabel htmlFor="tls-cert-select">绑定已管理证书</FieldLabel>
@@ -1630,9 +1653,6 @@ export function InboundFormDialog({
                               </SelectGroup>
                             </SelectContent>
                           </Select>
-                          <FieldDescription>
-                            选择证书后中心节点将自动加密下发到该边缘服务器，到期自动续签同步。
-                          </FieldDescription>
                         </Field>
 
                         <Field>
@@ -1647,6 +1667,12 @@ export function InboundFormDialog({
                             placeholder="sg.example.com"
                           />
                         </Field>
+                      </div>
+                      <div>
+                        <FieldDescription>证书由中心自动下发到这台边缘服务器并续签。</FieldDescription>
+                        {protocol === "hysteria2" ? (
+                          <FieldDescription>Hysteria2 只能用 TLS 证书；不选证书时用边缘服务器自带的自签证书。</FieldDescription>
+                        ) : null}
                       </div>
 
                       {!certificateId || certificateId === NO_CERT_VALUE ? (
@@ -1670,9 +1696,6 @@ export function InboundFormDialog({
                             />
                           </Field>
                         </div>
-                      ) : null}
-                      {protocol === "hysteria2" ? (
-                        <FieldDescription className="text-xs">Hysteria2 只能用 TLS 证书。不选证书时用边缘服务器自带的自签证书。</FieldDescription>
                       ) : null}
                     </div>
                   ) : null}
@@ -1716,6 +1739,7 @@ export function InboundFormDialog({
                           <FieldLabel htmlFor="hy2-hop-interval">跳跃间隔 (秒，可选)</FieldLabel>
                           <Input
                             id="hy2-hop-interval"
+                            aria-invalid={isInvalid("hy2-hop-interval")}
                             type="number"
                             min={5}
                             value={hopInterval}
@@ -1778,7 +1802,10 @@ export function InboundFormDialog({
                         <Switch
                           id="auto-publish-route"
                           checked={autoPublishNode}
-                          onCheckedChange={(c) => setAutoPublishNode(Boolean(c))}
+                          onCheckedChange={(c) => {
+                            clearInvalid("pub-route-addr", "pub-route-rate");
+                            setAutoPublishNode(Boolean(c));
+                          }}
                         />
                       </Field>
 
@@ -1801,6 +1828,7 @@ export function InboundFormDialog({
                               <FieldLabel htmlFor="pub-route-addr">入口地址 / IP</FieldLabel>
                               <Input
                                 id="pub-route-addr"
+                                aria-invalid={isInvalid("pub-route-addr")}
                                 value={routeServerAddr}
                                 onChange={(e) => setRouteServerAddr(e.target.value)}
                                 placeholder="公网入口 IP 或域名"
@@ -1810,6 +1838,7 @@ export function InboundFormDialog({
                               <FieldLabel htmlFor="pub-route-rate">流量倍率</FieldLabel>
                               <Input
                                 id="pub-route-rate"
+                                aria-invalid={isInvalid("pub-route-rate")}
                                 type="number"
                                 step="0.1"
                                 min="0.1"
@@ -1820,9 +1849,9 @@ export function InboundFormDialog({
                           </div>
 
                           {groups.length > 0 ? (
-                            <Field>
-                              <FieldLabel>自动授权给用户组</FieldLabel>
-                              <div className="flex flex-wrap gap-3 pt-1">
+                            <Field className="flex-row flex-wrap items-baseline gap-x-3 gap-y-2 [&>*]:w-auto">
+                              <FieldLabel id="pub-route-groups-label" className="shrink-0">自动授权给用户组</FieldLabel>
+                              <div role="group" aria-labelledby="pub-route-groups-label" className="flex min-w-0 flex-1 flex-wrap gap-3">
                                 {groups.map((g) => {
                                   const checked = selectedGroupIds.includes(g.id);
                                   return (
@@ -1889,6 +1918,7 @@ export function InboundFormDialog({
                               <FieldLabel htmlFor="inbound-route-priority">路由规则优先级</FieldLabel>
                               <Input
                                 id="inbound-route-priority"
+                                aria-invalid={isInvalid("inbound-route-priority")}
                                 type="number"
                                 min={0}
                                 value={routePriority}
@@ -1934,6 +1964,7 @@ export function InboundFormDialog({
                             <FieldLabel htmlFor="reality-hs-port">回源握手端口</FieldLabel>
                             <Input
                               id="reality-hs-port"
+                              aria-invalid={isInvalid("reality-hs-port")}
                               type="number"
                               value={handshakePort}
                               onChange={(e) => setHandshakePort(e.target.value)}
@@ -1945,6 +1976,7 @@ export function InboundFormDialog({
                             </FieldLabel>
                             <Input
                               id="reality-priv"
+                              aria-invalid={isInvalid("reality-priv")}
                               value={privateKey}
                               onChange={(e) => setPrivateKey(e.target.value)}
                               placeholder={
@@ -1970,6 +2002,7 @@ export function InboundFormDialog({
                               <InputGroup>
                                 <InputGroupInput
                                   id="reality-sid"
+                                  aria-invalid={isInvalid("reality-sid")}
                                   value={shortId}
                                   onChange={(e) => setShortId(e.target.value)}
                                   placeholder="8~16位十六进制"
@@ -2018,6 +2051,7 @@ export function InboundFormDialog({
                               <FieldLabel htmlFor="hy2-up">上行带宽 (Mbps)</FieldLabel>
                               <Input
                                 id="hy2-up"
+                                aria-invalid={isInvalid("hy2-up")}
                                 type="number"
                                 min={0}
                                 disabled={ignoreBandwidth}
@@ -2030,6 +2064,7 @@ export function InboundFormDialog({
                               <FieldLabel htmlFor="hy2-down">下行带宽 (Mbps)</FieldLabel>
                               <Input
                                 id="hy2-down"
+                                aria-invalid={isInvalid("hy2-down")}
                                 type="number"
                                 min={0}
                                 disabled={ignoreBandwidth}
@@ -2185,9 +2220,10 @@ export function InboundFormDialog({
                   </Collapsible>
                 </>
               ) : null}
-            </FieldGroup>
+              </FieldGroup>
+            </div>
 
-            <DialogFooter className="py-3">
+            <DialogFooter className="mx-0 mb-0 shrink-0 py-3">
               <Button
                 type="button"
                 variant="outline"

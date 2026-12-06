@@ -913,16 +913,16 @@ export function validateReverseTunnelDraftIssue(
   },
 ): { message: string; field: string } | null {
   if (!draft.name?.trim()) {
-    return { message: "请输入反向隧道名称", field: "" };
+    return { message: "请输入反向隧道名称", field: "name" };
   }
   if (!draft.entry_machine_id?.trim()) {
-    return { message: "请选择公网入口", field: "" };
+    return { message: "请选择公网入口", field: "entry_machine_id" };
   }
   if (!draft.target_machine_id?.trim()) {
-    return { message: "请选择无公网主机", field: "" };
+    return { message: "请选择无公网主机", field: "target_machine_id" };
   }
   if (draft.entry_machine_id === draft.target_machine_id) {
-    return { message: "公网入口与无公网主机不能为同一台边缘服务器", field: "" };
+    return { message: "公网入口与无公网主机不能为同一台边缘服务器", field: "entry_machine_id" };
   }
 
   const autoCreateTarget = draft.auto_create_target_inbound === true;
@@ -965,7 +965,7 @@ export function validateReverseTunnelDraftIssue(
 
   if (draft.auto_create_entry_outbound === true && draft.entry_outbound_tag?.trim()) {
     if (RESERVED_OUTBOUND_TAGS.has(draft.entry_outbound_tag.trim().toLowerCase())) {
-      return { message: "公网入口的出站名称不能使用保留名称 direct、block 或 reject", field: "" };
+      return { message: "公网入口的出站名称不能使用保留名称 direct、block 或 reject", field: "entry_outbound_tag" };
     }
   }
 
@@ -1064,7 +1064,7 @@ export function validateReverseTunnelDraftIssue(
       effectiveUpMbps === 0 &&
       effectiveDownMbps === 0
     ) {
-      return { message: "Brutal 固定速率模式要求至少填写一个方向的带宽（无公网主机上行或公网入口下行大于 0 Mbps）", field: "up_mbps" };
+      return { message: "Brutal 固定速率模式要求至少填写一个方向的带宽（无公网主机上行或公网入口下行大于 0 Mbps）", field: "bandwidth_required" };
     }
     if (
       draft.obfs_type === "salamander" &&
@@ -1111,7 +1111,7 @@ export function validateReverseTunnelDraftIssue(
         return { message: "WSS 隐藏路径包含非法字符", field: "wss_path" };
       }
     } catch {
-      return { message: "WSS 端点格式无效", field: "" };
+      return { message: "WSS 端点格式无效", field: "entry_listen_endpoint" };
     }
   }
 
@@ -1131,7 +1131,10 @@ export function validateReverseTunnelDraftIssue(
         options?.entryInbounds,
       );
       if (conflict) {
-        return { message: `公网 UDP 端口 ${udpPort} 与公网入口 Hysteria2 入站「${conflict.inboundTag}」的监听/跳跃端口（${conflict.rangeText}）冲突，请更换端口`, field: "" };
+        return {
+          message: `公网 UDP 端口 ${udpPort} 与公网入口 Hysteria2 入站「${conflict.inboundTag}」的监听/跳跃端口（${conflict.rangeText}）冲突，请更换端口`,
+          field: transport === "quic_mux" && draft.entry_bind_addr?.trim() ? "entry_bind_addr" : "entry_listen_endpoint",
+        };
       }
     }
   }

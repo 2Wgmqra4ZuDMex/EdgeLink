@@ -2650,6 +2650,32 @@ function ruleTargetsInboundTag(
   return false;
 }
 
+// Match the fields that buildRouteConfig and normalizeAndCollectRuleSets discard.
+function isAdditionalRouteMatchCondition([key, value]: [string, unknown]): boolean {
+  switch (key) {
+    case "inbound":
+    case "action":
+    case "outbound":
+      return false;
+    case "rule_set":
+    case "geosite":
+    case "geoip":
+      return value !== null && !(Array.isArray(value) && value.length === 0);
+    case "rule_set_urls":
+      if (value === null) {
+        return false;
+      }
+      if (typeof value !== "object" || Array.isArray(value)) {
+        return true;
+      }
+      return Object.entries(value).some(([tag, url]) =>
+        !tag.trim() || typeof url !== "string" || !url.trim(),
+      );
+    default:
+      return true;
+  }
+}
+
 export function compareRouteRules<
   TRule extends Pick<RouteRule, "priority"> &
     Partial<Pick<RouteRule, "created_at" | "id">>,
@@ -2763,10 +2789,11 @@ export function resolveInboundRouteSummary<
     .sort(compareRouteRules);
 
   let matchedRule: TRule | null = null;
-  let hasPartialRules = false;
+  const partialOutboundTags: string[] = [];
   const cleanTag = inbound.tag.trim();
   for (const rule of sortedRules) {
-    const matchObj = parseJsonObjectSafe(rule.match_json || "{}");
+    const rawMatch = rule.match_json?.trim() ?? "";
+    const matchObj = rawMatch === "" || rawMatch === "null" ? {} : parseJsonObjectSafe(rawMatch);
     if (!matchObj) {
       continue;
     }
@@ -2774,15 +2801,17 @@ export function resolveInboundRouteSummary<
     if (hasInboundCondition && (!cleanTag || !ruleTargetsInboundTag(matchObj, cleanTag))) {
       continue;
     }
-    if (Object.keys(matchObj).every((key) => key === "inbound")) {
+    if (!Object.entries(matchObj).some(isAdditionalRouteMatchCondition)) {
       matchedRule = rule;
       break;
     }
-    hasPartialRules = true;
+    partialOutboundTags.push(rule.outbound_tag.trim());
   }
 
+  const outboundTag = matchedRule?.outbound_tag.trim() || "direct";
+  const hasDifferentPartialOutbound = partialOutboundTags.some((tag) => tag !== outboundTag);
   const label = (outbound: string) =>
-    `出口：${outbound}${hasPartialRules ? "（部分流量另走）" : ""}`;
+    `出口：${outbound}${hasDifferentPartialOutbound ? "（部分流量另走）" : ""}`;
   if (!matchedRule) {
     return {
       kind: "direct",
@@ -2798,7 +2827,6 @@ export function resolveInboundRouteSummary<
     };
   }
 
-  const outboundTag = matchedRule.outbound_tag.trim() || "direct";
   const lowerTag = outboundTag.toLowerCase();
 
   if (lowerTag === "direct") {

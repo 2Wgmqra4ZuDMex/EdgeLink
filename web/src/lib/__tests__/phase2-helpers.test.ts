@@ -1309,6 +1309,82 @@ test("resolveInboundRouteSummary notes conditional rules only ahead of the first
   assert.equal(resolve([conditional]).label, "出口：本机直出（部分流量另走）");
 });
 
+const matchNormalizationInbound = { id: "in", machine_id: "m", tag: "hy2" };
+const matchNormalizationRule = {
+  machine_id: "m", priority: 1, enabled: true, outbound_tag: "block",
+};
+
+for (const [name, match, outboundTag, expectedLabel] of [
+  ["empty rule_set array", { rule_set: [] }, "block", "阻断"],
+  ["null rule_set", { rule_set: null }, "block", "阻断"],
+  ["empty geosite array", { geosite: [] }, "block", "阻断"],
+  ["null geosite", { geosite: null }, "block", "阻断"],
+  ["empty geoip array", { geoip: [] }, "block", "阻断"],
+  ["null geoip", { geoip: null }, "block", "阻断"],
+  ["empty rule_set_urls object", { rule_set_urls: {} }, "block", "阻断"],
+  ["null rule_set_urls", { rule_set_urls: null }, "block", "阻断"],
+  ["unused rule_set_urls entries", { rule_set_urls: { custom: "https://example.com/custom.srs" } }, "block", "阻断"],
+  ["action overwritten by reject", { action: "route" }, "block", "阻断"],
+  ["action overwritten by route", { action: "reject" }, "direct", "本机直出"],
+  ["outbound deleted by reject", { outbound: "direct" }, "block", "阻断"],
+  ["outbound overwritten by route", { outbound: "block" }, "direct", "本机直出"],
+] as const) {
+  test(`resolveInboundRouteSummary treats ${name} like the center`, () => {
+    const rule = {
+      ...matchNormalizationRule, outbound_tag: outboundTag,
+      match_json: JSON.stringify({ inbound: ["hy2"], ...match }),
+    };
+    const summary = resolveInboundRouteSummary(matchNormalizationInbound, [rule], [], [], []);
+    assert.equal(summary.rule, rule);
+    assert.equal(summary.label, `出口：${expectedLabel}`);
+  });
+}
+
+for (const [name, matchJson] of [["blank", "  "], ["JSON null", " null "]] as const) {
+  test(`resolveInboundRouteSummary treats a ${name} match as a catch-all`, () => {
+    const rule = { ...matchNormalizationRule, match_json: matchJson };
+    const summary = resolveInboundRouteSummary(matchNormalizationInbound, [rule], [], [], []);
+    assert.equal(summary.label, "出口：阻断");
+  });
+}
+
+test("resolveInboundRouteSummary only removes valid, compiler-discarded match fields", () => {
+  for (const match of [
+    { rule_set: ["geosite-openai"], rule_set_urls: {} },
+    { geosite: "openai" },
+    { geoip: "private" },
+    { geoip: ["cn"] },
+    { domain_suffix: [] },
+    { domain: null },
+    { strategy: "" },
+    { rule_set: "" },
+    { geosite: [" "] },
+    { geoip: {} },
+    { rule_set_urls: { custom: " " } },
+  ]) {
+    const rule = { ...matchNormalizationRule, match_json: JSON.stringify({ inbound: ["hy2"], ...match }) };
+    const summary = resolveInboundRouteSummary(matchNormalizationInbound, [rule], [], [], []);
+    assert.equal(summary.label, "出口：本机直出（部分流量另走）", JSON.stringify(match));
+  }
+});
+
+test("resolveInboundRouteSummary adds the split notice only for an earlier different outbound", () => {
+  const conditional = {
+    ...matchNormalizationRule, match_json: '{"domain_suffix":["example.com"]}', outbound_tag: " direct ",
+  };
+  const full = {
+    ...matchNormalizationRule, match_json: '{"inbound":["hy2"]}', outbound_tag: "direct", priority: 100,
+  };
+  const different = { ...conditional, match_json: '{"ip_cidr":["192.0.2.0/24"]}', outbound_tag: "block", priority: 2 };
+  const resolve = (rules: (typeof conditional)[]) =>
+    resolveInboundRouteSummary(matchNormalizationInbound, rules, [], [], []).label;
+
+  assert.equal(resolve([conditional, full]), "出口：本机直出");
+  assert.equal(resolve([conditional]), "出口：本机直出");
+  assert.equal(resolve([conditional, { ...different, enabled: false }, full]), "出口：本机直出");
+  assert.equal(resolve([conditional, different, full]), "出口：本机直出（部分流量另走）");
+});
+
 test("resolveSuggestedNodeName picks target machine for NAT tunnel outbounds and entry machine otherwise", () => {
   const machines = [
     { id: "m-entry", name: "达拉斯" },

@@ -24,6 +24,9 @@ const (
 	defaultEdgeLogDir     = "/var/log/edgelink/nginx"
 )
 
+// ErrConfigTest identifies a failed nginx -t before reload or start.
+var ErrConfigTest = errors.New("nginx -t failed")
+
 // ApplyOutcome reports the actions taken during HostManager.Apply.
 type ApplyOutcome struct {
 	Changed       bool
@@ -418,7 +421,7 @@ func (m *HostManager) testConfig(ctx context.Context, nginxBin string) error {
 		if msg == "" {
 			msg = err.Error()
 		}
-		return fmt.Errorf("nginx -t failed: %s", msg)
+		return fmt.Errorf("%w: %s", ErrConfigTest, msg)
 	}
 	return nil
 }

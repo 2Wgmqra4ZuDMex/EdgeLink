@@ -50,6 +50,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api-client";
 import { safeJsonParse } from "@/lib/format";
+import { countInboundAdvancedSettings, inboundValidationSection } from "@/lib/inbound-form-advanced";
 import {
   buildStructuredTransport as buildTransportObj,
   supportsStructuredTransport,
@@ -310,11 +311,14 @@ export function InboundFormDialog({
 
   // Optional advanced params & JSON override
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [rawOpen, setRawOpen] = useState(false);
   const [useRawOverride, setUseRawOverride] = useState(false);
   const [rawSettingsJson, setRawSettingsJson] = useState("{}");
   const [rawTransportJson, setRawTransportJson] = useState("{}");
 
   const [generatingKey, setGeneratingKey] = useState(false);
+  const [keygenFailed, setKeygenFailed] = useState(false);
+  const [advancedFocus, setAdvancedFocus] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const initSessionRef = useRef<string | null>(null);
@@ -326,6 +330,23 @@ export function InboundFormDialog({
   const tagDirtyRef = useRef(false);
   const sniDirtyRef = useRef(false);
   const nodeNameDirtyRef = useRef(false);
+
+  const revealAdvancedField = (field: string) => {
+    setAdvancedOpen(true);
+    setAdvancedFocus(field);
+  };
+
+  useEffect(() => {
+    if (!open || !advancedOpen || !advancedFocus) return;
+    const frame = requestAnimationFrame(() => {
+      const field = document.getElementById(advancedFocus);
+      field?.focus({ preventScroll: true });
+      field?.scrollIntoView({ block: "center" });
+      if (field instanceof HTMLInputElement) field.reportValidity();
+      setAdvancedFocus(null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [open, advancedOpen, advancedFocus]);
 
   const machineItems = useMemo(
     () => [
@@ -433,6 +454,9 @@ export function InboundFormDialog({
       autoKeygenAttemptedRef.current = false;
       setAllowAdvancedNatLoopback(false);
       setUseRawOverride(false);
+      setRawOpen(false);
+      setKeygenFailed(false);
+      setAdvancedFocus(null);
 
       if (inbound) {
         const s = safeJsonParse<Record<string, unknown>>(inbound.settings_json, {});
@@ -696,6 +720,11 @@ export function InboundFormDialog({
     [machines, machineId],
   );
   const isNATMachine = selectedMachine?.network_mode === "nat_reverse";
+  const advancedSettingsCount = countInboundAdvancedSettings({
+    protocol, tlsMode, isNATMachine, showRoutePriority: !isEdit && !allowAdvancedNatLoopback && !isNATMachine,
+    listen, routePriority, handshakePort, fingerprint, ignoreBandwidth, upMbps, downMbps,
+    salamanderPassword, flow, transportType,
+  });
 
   const natBoundItems = useMemo(
     () =>
@@ -774,6 +803,7 @@ export function InboundFormDialog({
     autoKeygenAttemptedRef.current = true;
     const seq = ++keygenSeqRef.current;
     setGeneratingKey(true);
+    setKeygenFailed(false);
     void api.inbounds
       .generateRealityKeypair()
       .then((kp) => {
@@ -785,7 +815,7 @@ export function InboundFormDialog({
         setShortId(kp.short_id);
       })
       .catch(() => {
-        // Allow manual fallback via generate button
+        if (keygenSeqRef.current === seq) setKeygenFailed(true);
       })
       .finally(() => {
         if (keygenSeqRef.current === seq) {
@@ -801,6 +831,10 @@ export function InboundFormDialog({
     privateKey,
     publicKey,
   ]);
+
+  useEffect(() => {
+    if (open && tlsMode === "reality" && keygenFailed) setAdvancedOpen(true);
+  }, [open, tlsMode, keygenFailed]);
 
   const handleMachineSelect = (nextMachId: string) => {
     setMachineId(nextMachId);
@@ -1164,6 +1198,7 @@ export function InboundFormDialog({
       setPrivateKey(kp.private_key);
       setPublicKey(kp.public_key);
       setShortId(kp.short_id);
+      setKeygenFailed(false);
       toast.success("已生成 X25519 Reality 密钥对与 Short ID");
     } catch (err) {
       if (keygenSeqRef.current === seq) {
@@ -1202,14 +1237,17 @@ export function InboundFormDialog({
     if (!useRawOverride && tlsMode === "reality") {
       if (!isEdit && !privateKey.trim()) {
         toast.error("新建 Reality 入站必须填写或生成 Private Key");
+        revealAdvancedField("reality-priv");
         return;
       }
       if (!privateKey.trim() && !privateKeyEnc) {
         toast.error("缺少 Reality Private Key，请点击生成密钥对");
+        revealAdvancedField("reality-priv");
         return;
       }
       if (!shortId.trim()) {
         toast.error("Reality 入站必须包含 Short ID");
+        revealAdvancedField("reality-sid");
         return;
       }
     }
@@ -1331,8 +1369,18 @@ export function InboundFormDialog({
             </DialogDescription>
           </DialogHeader>
 
-          <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
-            <FieldGroup>
+          <form
+            onSubmit={(e) => void handleSubmit(e)}
+            onInvalidCapture={(e) => {
+              const field = e.target as HTMLInputElement;
+              if (!advancedOpen && inboundValidationSection(field.id) === "advanced") {
+                e.preventDefault();
+                revealAdvancedField(field.id);
+              }
+            }}
+            className="flex flex-col gap-4"
+          >
+            <FieldGroup className="gap-3">
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="inbound-machine">所属边缘服务器</FieldLabel>
@@ -1485,143 +1533,54 @@ export function InboundFormDialog({
                     </Field>
                   </div>
 
-                  <Field>
-                    <FieldTitle id="inbound-tls-label">传输加密方式</FieldTitle>
-                    <ToggleGroup
-                      aria-labelledby="inbound-tls-label"
-                      variant="outline"
-                      spacing={2}
-                      value={[tlsMode]}
-                      onValueChange={(vals) => {
-                        if (vals[0]) {
-                          handleTlsModeChange(vals[0] as TLSMode);
-                        }
-                      }}
-                    >
-                      <ToggleGroupItem value="reality" disabled={protocol === "hysteria2"}>
-                        Reality 伪装
-                      </ToggleGroupItem>
-                      <ToggleGroupItem value="acme_cert">TLS 证书</ToggleGroupItem>
-                      <ToggleGroupItem value="none" disabled={protocol === "hysteria2"}>
-                        无加密
-                      </ToggleGroupItem>
-                    </ToggleGroup>
-                    {protocol === "hysteria2" ? (
-                      <FieldDescription>
-                        Hysteria2 基于 QUIC 协议必须启用 TLS 证书（留空不选证书时，边缘服务器将自动使用默认自签证书）。
-                      </FieldDescription>
-                    ) : null}
-                  </Field>
+                  {protocol !== "hysteria2" ? (
+                    <Field>
+                      <FieldTitle id="inbound-tls-label">传输加密方式</FieldTitle>
+                      <ToggleGroup
+                        aria-labelledby="inbound-tls-label"
+                        variant="outline"
+                        spacing={2}
+                        value={[tlsMode]}
+                        onValueChange={(vals) => {
+                          if (vals[0]) {
+                            handleTlsModeChange(vals[0] as TLSMode);
+                          }
+                        }}
+                      >
+                        <ToggleGroupItem value="reality">
+                          Reality 伪装
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="acme_cert">TLS 证书</ToggleGroupItem>
+                        <ToggleGroupItem value="none">
+                          无加密
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </Field>
+                  ) : null}
 
                   {tlsMode === "reality" ? (
-                    <div className="flex flex-col gap-4 rounded-lg border p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-sm font-medium">Reality 密钥与伪装参数</span>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={generatingKey}
-                          onClick={() => void handleGenerateKeypair()}
-                        >
-                          {generatingKey ? (
-                            <Spinner data-icon="inline-start" />
-                          ) : privateKey ? (
-                            <RefreshCwIcon data-icon="inline-start" />
-                          ) : (
-                            <KeyRoundIcon data-icon="inline-start" />
-                          )}
-                          {privateKey ? "重新生成" : "生成 Reality 密钥对"}
-                        </Button>
-                      </div>
-
-                      {isEdit && privateKeyEnc && !privateKey ? (
-                        <Alert>
-                          <AlertTitle>已保留服务端加密私钥</AlertTitle>
-                          <AlertDescription>
-                            私钥已加密存储在中心节点中；仅在需要轮换密钥时点击「生成 Reality 密钥对」或输入新私钥。
-                          </AlertDescription>
-                        </Alert>
-                      ) : null}
-
-                      <div className="grid gap-4 sm:grid-cols-2">
-                        <Field>
-                          <FieldLabel htmlFor="reality-sni">伪装域名 (server_name)</FieldLabel>
-                          <Input
-                            id="reality-sni"
-                            value={serverName}
-                            onChange={(e) => {
-                              sniDirtyRef.current = true;
-                              setServerName(e.target.value);
-                            }}
-                            placeholder="www.microsoft.com"
-                          />
-                        </Field>
-                        <Field>
-                          <FieldLabel htmlFor="reality-hs-port">回源握手端口</FieldLabel>
-                          <Input
-                            id="reality-hs-port"
-                            type="number"
-                            value={handshakePort}
-                            onChange={(e) => setHandshakePort(e.target.value)}
-                          />
-                        </Field>
-                      </div>
-
+                    <div className="flex flex-col gap-2">
                       <Field>
-                        <FieldLabel htmlFor="reality-priv">
-                          Private Key {isEdit && privateKeyEnc ? "(留空保持不变)" : "(必填)"}
-                        </FieldLabel>
+                        <FieldLabel htmlFor="reality-sni">伪装域名 (server_name)</FieldLabel>
                         <Input
-                          id="reality-priv"
-                          value={privateKey}
-                          onChange={(e) => setPrivateKey(e.target.value)}
-                          placeholder={
-                            isEdit && privateKeyEnc
-                              ? "已加密保存，无需重复填写"
-                              : "自动生成或粘贴 X25519 私钥"
-                          }
+                          id="reality-sni"
+                          value={serverName}
+                          onChange={(e) => {
+                            sniDirtyRef.current = true;
+                            setServerName(e.target.value);
+                          }}
+                          placeholder="www.microsoft.com"
                         />
                       </Field>
-
-                      <div className="grid gap-4 sm:grid-cols-3">
-                        <Field>
-                          <FieldLabel htmlFor="reality-pub">Public Key (供订阅生成)</FieldLabel>
-                          <Input
-                            id="reality-pub"
-                            value={publicKey}
-                            onChange={(e) => setPublicKey(e.target.value)}
-                            placeholder="X25519 公钥"
-                          />
-                        </Field>
-                        <Field>
-                          <FieldLabel htmlFor="reality-sid">Short ID</FieldLabel>
-                          <InputGroup>
-                            <InputGroupInput
-                              id="reality-sid"
-                              value={shortId}
-                              onChange={(e) => setShortId(e.target.value)}
-                              placeholder="8~16位十六进制"
-                            />
-                            <InputGroupAddon align="inline-end">
-                              <InputGroupButton
-                                onClick={() => void handleGenerateKeypair()}
-                                disabled={generatingKey}
-                              >
-                                轮换
-                              </InputGroupButton>
-                            </InputGroupAddon>
-                          </InputGroup>
-                        </Field>
-                        <Field>
-                          <FieldLabel htmlFor="reality-fp">uTLS Fingerprint</FieldLabel>
-                          <Input
-                            id="reality-fp"
-                            value={fingerprint}
-                            onChange={(e) => setFingerprint(e.target.value)}
-                            placeholder="chrome"
-                          />
-                        </Field>
+                      <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground" aria-live="polite">
+                        {generatingKey ? "正在生成密钥…" : isEdit ? "密钥已设置" : keygenFailed ? (
+                          <span className="text-destructive">密钥自动生成失败，请在高级参数里手动生成</span>
+                        ) : privateKey || publicKey ? "密钥已自动生成" : null}
+                        {!generatingKey && !keygenFailed && (isEdit || privateKey || publicKey) ? (
+                          <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={() => revealAdvancedField("inbound-reality-key-group")}>
+                            查看 / 重新生成
+                          </Button>
+                        ) : null}
                       </div>
                     </div>
                   ) : null}
@@ -1725,12 +1684,14 @@ export function InboundFormDialog({
                           </Field>
                         </div>
                       ) : null}
+                      {protocol === "hysteria2" ? (
+                        <FieldDescription className="text-xs">Hysteria2 只能用 TLS 证书。不选证书时用边缘服务器自带的自签证书。</FieldDescription>
+                      ) : null}
                     </div>
                   ) : null}
 
                   {protocol === "hysteria2" ? (
-                    <div className="flex flex-col gap-4 rounded-lg border p-4">
-                      <span className="text-sm font-medium">Hysteria2 端口跳跃、拥塞控制与混淆</span>
+                    <div className="grid gap-4 sm:grid-cols-2">
                       <Field>
                         <FieldLabel htmlFor="hy2-masquerade">伪装站</FieldLabel>
                         <Select
@@ -1751,19 +1712,19 @@ export function InboundFormDialog({
                         </Select>
                         <FieldDescription>只显示同机启用的托管站点。HY2 证书须覆盖站点域名。</FieldDescription>
                       </Field>
-                      <div className="grid gap-4 sm:grid-cols-2">
-                        <Field>
-                          <FieldLabel htmlFor="hy2-port-hopping">端口跳跃范围 (Port Hopping，可选)</FieldLabel>
-                          <Input
-                            id="hy2-port-hopping"
-                            value={portHopping}
-                            onChange={(e) => setPortHopping(e.target.value)}
-                            placeholder="例如: 20000-40000 或 20000-30000,40000-50000"
-                          />
-                          <FieldDescription>
-                            边缘服务器将自动配置 nftables/iptables UDP 转发，并在客户端订阅中自动生效。
-                          </FieldDescription>
-                        </Field>
+                      <Field>
+                        <FieldLabel htmlFor="hy2-port-hopping">端口跳跃范围 (Port Hopping，可选)</FieldLabel>
+                        <Input
+                          id="hy2-port-hopping"
+                          value={portHopping}
+                          onChange={(e) => setPortHopping(e.target.value)}
+                          placeholder="例如: 20000-40000 或 20000-30000,40000-50000"
+                        />
+                        <FieldDescription>
+                          边缘服务器将自动配置 nftables/iptables UDP 转发，并在客户端订阅中自动生效。
+                        </FieldDescription>
+                      </Field>
+                      {portHopping.trim() ? (
                         <Field>
                           <FieldLabel htmlFor="hy2-hop-interval">跳跃间隔 (秒，可选)</FieldLabel>
                           <Input
@@ -1775,59 +1736,7 @@ export function InboundFormDialog({
                             placeholder="30"
                           />
                         </Field>
-                      </div>
-                      <Field orientation="horizontal">
-                        <FieldContent>
-                          <FieldLabel htmlFor="hy2-ignore-bw">忽略客户端带宽声明 (ignore_client_bandwidth)</FieldLabel>
-                          <FieldDescription>
-                            启用后服务端将以 BBR 自适应速率运行，不可同时设置上下行限速。
-                          </FieldDescription>
-                        </FieldContent>
-                        <Switch
-                          id="hy2-ignore-bw"
-                          checked={ignoreBandwidth}
-                          onCheckedChange={(c) => setIgnoreBandwidth(Boolean(c))}
-                        />
-                      </Field>
-
-                      <div className="grid gap-4 sm:grid-cols-3">
-                        <Field data-disabled={ignoreBandwidth ? true : undefined}>
-                          <FieldLabel htmlFor="hy2-up">上行带宽 (Mbps)</FieldLabel>
-                          <Input
-                            id="hy2-up"
-                            type="number"
-                            min={0}
-                            disabled={ignoreBandwidth}
-                            value={upMbps}
-                            onChange={(e) => setUpMbps(e.target.value)}
-                            placeholder="可选"
-                          />
-                        </Field>
-                        <Field data-disabled={ignoreBandwidth ? true : undefined}>
-                          <FieldLabel htmlFor="hy2-down">下行带宽 (Mbps)</FieldLabel>
-                          <Input
-                            id="hy2-down"
-                            type="number"
-                            min={0}
-                            disabled={ignoreBandwidth}
-                            value={downMbps}
-                            onChange={(e) => setDownMbps(e.target.value)}
-                            placeholder="可选"
-                          />
-                        </Field>
-                        <Field>
-                          <FieldLabel htmlFor="hy2-obfs">Salamander 混淆密码</FieldLabel>
-                          <Input
-                            id="hy2-obfs"
-                            value={salamanderPassword}
-                            onChange={(e) => setSalamanderPassword(e.target.value)}
-                            placeholder="留空不启用混淆"
-                          />
-                        </Field>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        留空则回退 BBR；服务端上行 (up_mbps) 对应客户端下载速率，服务端下行 (down_mbps) 对应客户端上传速率。
-                      </p>
+                      ) : null}
                     </div>
                   ) : null}
 
@@ -1973,113 +1882,276 @@ export function InboundFormDialog({
                   <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
                     <CollapsibleTrigger render={<Button type="button" variant="outline" size="sm" />}>
                       <ChevronDownIcon data-icon="inline-start" />
-                      高级参数
+                      {advancedSettingsCount ? `高级参数（已设置 ${advancedSettingsCount} 项）` : "高级参数"}
                     </CollapsibleTrigger>
-                    <CollapsibleContent className="mt-3 flex flex-col gap-4 rounded-lg border p-3">
-                      <div className="grid gap-4 sm:grid-cols-2">
-                        <Field>
-                          <FieldLabel htmlFor="inbound-listen">监听地址</FieldLabel>
-                          <Input
-                            id="inbound-listen"
-                            value={listen}
-                            onChange={(e) => setListen(e.target.value)}
-                            placeholder="0.0.0.0"
-                          />
-                        </Field>
-                        {!isEdit && !allowAdvancedNatLoopback && !isNATMachine ? (
+                    <CollapsibleContent keepMounted className="mt-3 flex flex-col gap-4 rounded-lg border p-3">
+                      <div className="flex flex-col gap-3">
+                        <h3 className="text-xs font-medium">监听与路由</h3>
+                        <div className="grid gap-4 sm:grid-cols-2">
                           <Field>
-                            <FieldLabel htmlFor="inbound-route-priority">路由规则优先级</FieldLabel>
+                            <FieldLabel htmlFor="inbound-listen">监听地址</FieldLabel>
                             <Input
-                              id="inbound-route-priority"
-                              type="number"
-                              min={0}
-                              value={routePriority}
-                              onChange={(e) => setRoutePriority(e.target.value)}
-                              placeholder="100"
+                              id="inbound-listen"
+                              value={listen}
+                              onChange={(e) => setListen(e.target.value)}
+                              placeholder="0.0.0.0"
                             />
                           </Field>
-                        ) : null}
-                        {protocol === "vless" ? (
-                          <Field>
-                            <FieldLabel htmlFor="vless-flow">VLESS Flow</FieldLabel>
-                            <Input
-                              id="vless-flow"
-                              value={flow}
-                              onChange={(e) => setFlow(e.target.value)}
-                              placeholder={tlsMode === "reality" ? "xtls-rprx-vision" : "留空"}
-                            />
-                          </Field>
-                        ) : null}
+                          {!isEdit && !allowAdvancedNatLoopback && !isNATMachine ? (
+                            <Field>
+                              <FieldLabel htmlFor="inbound-route-priority">路由规则优先级</FieldLabel>
+                              <Input
+                                id="inbound-route-priority"
+                                type="number"
+                                min={0}
+                                value={routePriority}
+                                onChange={(e) => setRoutePriority(e.target.value)}
+                                placeholder="100"
+                              />
+                            </Field>
+                          ) : null}
+                        </div>
                       </div>
+                      {tlsMode === "reality" ? (
+                        <div id="inbound-reality-key-group" tabIndex={-1} className="flex flex-col gap-3 border-t pt-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-xs font-medium">Reality 密钥</h3>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={generatingKey}
+                              onClick={() => void handleGenerateKeypair()}
+                            >
+                              {generatingKey ? (
+                                <Spinner data-icon="inline-start" />
+                              ) : privateKey ? (
+                                <RefreshCwIcon data-icon="inline-start" />
+                              ) : (
+                                <KeyRoundIcon data-icon="inline-start" />
+                              )}
+                              {privateKey ? "重新生成" : "生成 Reality 密钥对"}
+                            </Button>
+                          </div>
 
-                      {supportsStructuredTransport(protocol) ? (
-                        <div className="flex flex-col gap-3 rounded-md border p-3">
-                          <span className="text-xs font-medium">
-                            {protocol === "vless" ? "VLESS" : "Trojan"} 传输层配置 (Transport)
-                          </span>
+                          {isEdit && privateKeyEnc && !privateKey ? (
+                            <Alert>
+                              <AlertTitle>已保留服务端加密私钥</AlertTitle>
+                              <AlertDescription>
+                                私钥已加密存储在中心节点中；仅在需要轮换密钥时点击「生成 Reality 密钥对」或输入新私钥。
+                              </AlertDescription>
+                            </Alert>
+                          ) : null}
+
+                          <Field>
+                            <FieldLabel htmlFor="reality-hs-port">回源握手端口</FieldLabel>
+                            <Input
+                              id="reality-hs-port"
+                              type="number"
+                              value={handshakePort}
+                              onChange={(e) => setHandshakePort(e.target.value)}
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="reality-priv">
+                              Private Key {isEdit && privateKeyEnc ? "(留空保持不变)" : "(必填)"}
+                            </FieldLabel>
+                            <Input
+                              id="reality-priv"
+                              value={privateKey}
+                              onChange={(e) => setPrivateKey(e.target.value)}
+                              placeholder={
+                                isEdit && privateKeyEnc
+                                  ? "已加密保存，无需重复填写"
+                                  : "自动生成或粘贴 X25519 私钥"
+                              }
+                            />
+                          </Field>
+
                           <div className="grid gap-4 sm:grid-cols-3">
                             <Field>
-                              <FieldLabel htmlFor="trojan-transport">传输方式</FieldLabel>
-                              <Select
-                                items={transportItems}
-                                value={transportType}
-                                onValueChange={(v) => setTransportType((v as TransportType) || "tcp")}
-                              >
-                                <SelectTrigger id="trojan-transport" className="w-full">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent alignItemWithTrigger={false}>
-                                  <SelectGroup>
-                                    {transportItems.map((item) => (
-                                      <SelectItem key={item.value} value={item.value}>
-                                        {item.label}
-                                      </SelectItem>
-                                    ))}
-                                  </SelectGroup>
-                                </SelectContent>
-                              </Select>
+                              <FieldLabel htmlFor="reality-pub">Public Key (供订阅生成)</FieldLabel>
+                              <Input
+                                id="reality-pub"
+                                value={publicKey}
+                                onChange={(e) => setPublicKey(e.target.value)}
+                                placeholder="X25519 公钥"
+                              />
                             </Field>
-
-                            {transportType === "ws" ||
-                            transportType === "httpupgrade" ||
-                            transportType === "http" ? (
-                              <>
-                                <Field>
-                                  <FieldLabel htmlFor="transport-path">路径 (Path)</FieldLabel>
-                                  <Input
-                                    id="transport-path"
-                                    value={transportPath}
-                                    onChange={(e) => setTransportPath(e.target.value)}
-                                    placeholder="/ws"
-                                  />
-                                </Field>
-                                <Field>
-                                  <FieldLabel htmlFor="transport-host">Host (可选)</FieldLabel>
-                                  <Input
-                                    id="transport-host"
-                                    value={transportHost}
-                                    onChange={(e) => setTransportHost(e.target.value)}
-                                    placeholder="cdn.example.com"
-                                  />
-                                </Field>
-                              </>
-                            ) : null}
-
-                            {transportType === "grpc" ? (
-                              <Field>
-                                <FieldLabel htmlFor="transport-grpc">gRPC Service Name</FieldLabel>
-                                <Input
-                                  id="transport-grpc"
-                                  value={grpcServiceName}
-                                  onChange={(e) => setGrpcServiceName(e.target.value)}
-                                  placeholder="grpc"
+                            <Field>
+                              <FieldLabel htmlFor="reality-sid">Short ID</FieldLabel>
+                              <InputGroup>
+                                <InputGroupInput
+                                  id="reality-sid"
+                                  value={shortId}
+                                  onChange={(e) => setShortId(e.target.value)}
+                                  placeholder="8~16位十六进制"
                                 />
-                              </Field>
-                            ) : null}
+                                <InputGroupAddon align="inline-end">
+                                  <InputGroupButton
+                                    onClick={() => void handleGenerateKeypair()}
+                                    disabled={generatingKey}
+                                  >
+                                    轮换
+                                  </InputGroupButton>
+                                </InputGroupAddon>
+                              </InputGroup>
+                            </Field>
+                            <Field>
+                              <FieldLabel htmlFor="reality-fp">uTLS Fingerprint</FieldLabel>
+                              <Input
+                                id="reality-fp"
+                                value={fingerprint}
+                                onChange={(e) => setFingerprint(e.target.value)}
+                                placeholder="chrome"
+                              />
+                            </Field>
                           </div>
                         </div>
                       ) : null}
+                      {protocol === "hysteria2" ? (
+                        <div className="flex flex-col gap-3 border-t pt-3">
+                          <h3 className="text-xs font-medium">Hysteria2 限速与混淆</h3>
+                          <Field orientation="horizontal">
+                            <FieldContent>
+                              <FieldLabel htmlFor="hy2-ignore-bw">忽略客户端带宽声明 (ignore_client_bandwidth)</FieldLabel>
+                              <FieldDescription>
+                                启用后服务端将以 BBR 自适应速率运行，不可同时设置上下行限速。
+                              </FieldDescription>
+                            </FieldContent>
+                            <Switch
+                              id="hy2-ignore-bw"
+                              checked={ignoreBandwidth}
+                              onCheckedChange={(c) => setIgnoreBandwidth(Boolean(c))}
+                            />
+                          </Field>
 
+                          <div className="grid gap-4 sm:grid-cols-3">
+                            <Field data-disabled={ignoreBandwidth ? true : undefined}>
+                              <FieldLabel htmlFor="hy2-up">上行带宽 (Mbps)</FieldLabel>
+                              <Input
+                                id="hy2-up"
+                                type="number"
+                                min={0}
+                                disabled={ignoreBandwidth}
+                                value={upMbps}
+                                onChange={(e) => setUpMbps(e.target.value)}
+                                placeholder="可选"
+                              />
+                            </Field>
+                            <Field data-disabled={ignoreBandwidth ? true : undefined}>
+                              <FieldLabel htmlFor="hy2-down">下行带宽 (Mbps)</FieldLabel>
+                              <Input
+                                id="hy2-down"
+                                type="number"
+                                min={0}
+                                disabled={ignoreBandwidth}
+                                value={downMbps}
+                                onChange={(e) => setDownMbps(e.target.value)}
+                                placeholder="可选"
+                              />
+                            </Field>
+                            <Field>
+                              <FieldLabel htmlFor="hy2-obfs">Salamander 混淆密码</FieldLabel>
+                              <Input
+                                id="hy2-obfs"
+                                value={salamanderPassword}
+                                onChange={(e) => setSalamanderPassword(e.target.value)}
+                                placeholder="留空不启用混淆"
+                              />
+                            </Field>
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            留空则回退 BBR；服务端上行 (up_mbps) 对应客户端下载速率，服务端下行 (down_mbps) 对应客户端上传速率。
+                          </p>
+                        </div>
+                      ) : null}
+                      {supportsStructuredTransport(protocol) ? (
+                        <div className="flex flex-col gap-3 border-t pt-3">
+                          <h3 className="text-xs font-medium">传输层</h3>
+                          {protocol === "vless" ? (
+                            <Field>
+                              <FieldLabel htmlFor="vless-flow">VLESS Flow</FieldLabel>
+                              <Input
+                                id="vless-flow"
+                                value={flow}
+                                onChange={(e) => setFlow(e.target.value)}
+                                placeholder={tlsMode === "reality" ? "xtls-rprx-vision" : "留空"}
+                              />
+                            </Field>
+                          ) : null}
+                          <div className="flex flex-col gap-3 rounded-md border p-3">
+                              <div className="grid gap-4 sm:grid-cols-3">
+                                <Field>
+                                  <FieldLabel htmlFor="trojan-transport">传输方式</FieldLabel>
+                                  <Select
+                                    items={transportItems}
+                                    value={transportType}
+                                    onValueChange={(v) => setTransportType((v as TransportType) || "tcp")}
+                                  >
+                                    <SelectTrigger id="trojan-transport" className="w-full">
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent alignItemWithTrigger={false}>
+                                      <SelectGroup>
+                                        {transportItems.map((item) => (
+                                          <SelectItem key={item.value} value={item.value}>
+                                            {item.label}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectGroup>
+                                    </SelectContent>
+                                  </Select>
+                                </Field>
+
+                                {transportType === "ws" ||
+                                transportType === "httpupgrade" ||
+                                transportType === "http" ? (
+                                  <>
+                                    <Field>
+                                      <FieldLabel htmlFor="transport-path">路径 (Path)</FieldLabel>
+                                      <Input
+                                        id="transport-path"
+                                        value={transportPath}
+                                        onChange={(e) => setTransportPath(e.target.value)}
+                                        placeholder="/ws"
+                                      />
+                                    </Field>
+                                    <Field>
+                                      <FieldLabel htmlFor="transport-host">Host (可选)</FieldLabel>
+                                      <Input
+                                        id="transport-host"
+                                        value={transportHost}
+                                        onChange={(e) => setTransportHost(e.target.value)}
+                                        placeholder="cdn.example.com"
+                                      />
+                                    </Field>
+                                  </>
+                                ) : null}
+
+                                {transportType === "grpc" ? (
+                                  <Field>
+                                    <FieldLabel htmlFor="transport-grpc">gRPC Service Name</FieldLabel>
+                                    <Input
+                                      id="transport-grpc"
+                                      value={grpcServiceName}
+                                      onChange={(e) => setGrpcServiceName(e.target.value)}
+                                      placeholder="grpc"
+                                    />
+                                  </Field>
+                                ) : null}
+                              </div>
+                            </div>
+                        </div>
+                      ) : null}
+                    </CollapsibleContent>
+                  </Collapsible>
+                  <Collapsible open={rawOpen} onOpenChange={setRawOpen}>
+                    <CollapsibleTrigger render={<Button type="button" variant="outline" size="sm" />}>
+                      <ChevronDownIcon data-icon="inline-start" />
+                      {useRawOverride ? "原始 JSON（已手动覆盖）" : "原始 JSON"}
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="mt-3 flex flex-col gap-4 rounded-lg border p-3">
                       <Field orientation="horizontal">
                         <FieldContent>
                           <FieldLabel htmlFor="inbound-raw-override">手动覆盖 JSON 字符串</FieldLabel>

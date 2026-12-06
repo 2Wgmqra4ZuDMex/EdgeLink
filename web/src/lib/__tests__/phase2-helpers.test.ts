@@ -2077,5 +2077,5 @@ test("formatTunnelCongestionLabel formats BBR, Brutal, Reno, and fallback labels
 test("QUIC bandwidth guidance explains both inactive directions in Reno mode", () => {
   assert.match(getTunnelBandwidthDescription("reno"), /上传和下载的带宽设置均不生效/);
   assert.match(getTunnelBandwidthDescription("bbr"), /留空或填 0/);
-  assert.match(getTunnelBandwidthDescription("brutal"), /至少填写一个方向/);
+  assert.equal(getTunnelBandwidthDescription("brutal"), "Brutal 至少要填一个方向的带宽；没填的方向用 BBR。");
 });

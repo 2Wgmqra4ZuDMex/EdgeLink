@@ -1481,7 +1481,7 @@ export function NatTunnelOrchestrationForm({
                         step={1}
                         value={upMbps}
                         onChange={(e) => setUpMbps(e.target.value)}
-                        placeholder="0 或留空"
+                        placeholder={congestionControl === "brutal" ? "至少填一个方向" : "0 或留空"}
                       />
                     </Field>
 
@@ -1498,7 +1498,7 @@ export function NatTunnelOrchestrationForm({
                         step={1}
                         value={downMbps}
                         onChange={(e) => setDownMbps(e.target.value)}
-                        placeholder="0 或留空"
+                        placeholder={congestionControl === "brutal" ? "至少填一个方向" : "0 或留空"}
                       />
                     </Field>
                   </FieldGroup>

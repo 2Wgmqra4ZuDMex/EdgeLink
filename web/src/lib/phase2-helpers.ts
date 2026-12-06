@@ -1277,7 +1277,7 @@ export function getTunnelBandwidthDescription(mode: TunnelCongestionControl): st
     case "reno":
       return "Reno 兼容模式下，上传和下载的带宽设置均不生效。切回 BBR 或 Brutal 后可继续使用原来填写的数值。";
     case "brutal":
-      return "至少填写一个方向的带宽（1–10000 Mbps）。另一个方向留空或填 0 时使用 BBR 自动控速。";
+      return "Brutal 至少要填一个方向的带宽；没填的方向用 BBR。";
     default:
       return "每个方向留空或填 0 时使用 BBR 自动控速，填写正整数则在该方向使用 Brutal 固定速率。";
   }
@@ -2310,9 +2310,10 @@ export function formatTLSModeLabel(mode?: TLSMode | string): string {
 export function suggestFreeInboundPort(
   machineId: string,
   protocol: InboundProtocol | string,
-  existingInbounds: readonly Pick<Inbound, "machine_id" | "listen_port">[],
+  existingInbounds: readonly (Pick<Inbound, "machine_id" | "listen_port"> & Partial<Pick<Inbound, "listen">>)[],
   options?: {
     machine?: Pick<Machine, "edge_443_mode"> | null;
+    loopback?: boolean;
     nginxConfigs?: readonly Pick<
       NginxConfig,
       "machine_id" | "kind" | "listen_ports" | "enabled"
@@ -2330,6 +2331,9 @@ export function suggestFreeInboundPort(
   const usedPorts = new Set<number>([V2RAY_API_RESERVED_PORT]);
   for (const inb of existingInbounds) {
     if (machineId && inb.machine_id !== machineId) {
+      continue;
+    }
+    if (options?.loopback && inb.listen && !["127.0.0.1", "localhost", "0.0.0.0", "::"].includes(inb.listen.trim().toLowerCase())) {
       continue;
     }
     if (Number.isInteger(inb.listen_port) && inb.listen_port > 0) {
@@ -2407,11 +2411,11 @@ export function suggestFreeInboundPort(
   }
 
   const normalizedProto = String(protocol || "").trim().toLowerCase();
-  if (normalizedProto !== "hysteria2" && !usedPorts.has(443)) {
+  if (!options?.loopback && normalizedProto !== "hysteria2" && !usedPorts.has(443)) {
     return 443;
   }
 
-  let port = 8443;
+  let port = options?.loopback ? 10443 : 8443;
   while (usedPorts.has(port) && port < 65535) {
     port += 1;
   }

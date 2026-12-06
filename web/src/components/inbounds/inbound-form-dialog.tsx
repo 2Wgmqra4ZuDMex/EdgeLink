@@ -567,13 +567,12 @@ export function InboundFormDialog({
         appliedInitialMachineRef.current = Boolean(initMach);
         const isInitNAT = initMach?.network_mode === "nat_reverse";
         const natDefaults = resolveInboundDefaultsForMachine(initMach, "vless");
-        const freePort = isInitNAT
-          ? 10443
-          : suggestFreeInboundPort(initMachId, "vless", inbounds, {
-              machine: initMach,
-              nginxConfigs,
-              reverseTunnels,
-            });
+        const freePort = suggestFreeInboundPort(initMachId, "vless", inbounds, {
+          machine: initMach,
+          loopback: isInitNAT,
+          nginxConfigs,
+          reverseTunnels,
+        });
         const initOutboundTag = defaultOutboundTag?.trim() || "direct";
 
         setMachineId(initMachId);
@@ -657,13 +656,12 @@ export function InboundFormDialog({
         setRouteServerAddr(natDefaults.routeServerAddr);
         setFlow(protocol === "vless" && natDefaults.tlsMode === "reality" ? "xtls-rprx-vision" : "");
         if (!portDirtyRef.current) {
-          const freePort = isInitNAT
-            ? 10443
-            : suggestFreeInboundPort(initMachId, protocol, inbounds, {
-                machine: initMach,
-                nginxConfigs,
-                reverseTunnels,
-              });
+          const freePort = suggestFreeInboundPort(initMachId, protocol, inbounds, {
+            machine: initMach,
+            loopback: isInitNAT,
+            nginxConfigs,
+            reverseTunnels,
+          });
           setListenPort(String(freePort));
           if (!tagDirtyRef.current) {
             setTag(
@@ -863,22 +861,13 @@ export function InboundFormDialog({
           : "",
       );
 
-      const nextPort = portDirtyRef.current
-        ? Number(listenPort) ||
-          (isNextNAT
-            ? 10443
-            : suggestFreeInboundPort(nextMachId, protocol, inbounds, {
-                machine: m,
-                nginxConfigs,
-                reverseTunnels,
-              }))
-        : isNextNAT
-          ? 10443
-          : suggestFreeInboundPort(nextMachId, protocol, inbounds, {
-              machine: m,
-              nginxConfigs,
-              reverseTunnels,
-            });
+      const nextPort = (portDirtyRef.current && Number(listenPort)) ||
+        suggestFreeInboundPort(nextMachId, protocol, inbounds, {
+          machine: m,
+          loopback: isNextNAT,
+          nginxConfigs,
+          reverseTunnels,
+        });
       if (!portDirtyRef.current) {
         setListenPort(String(nextPort));
       }
@@ -935,22 +924,13 @@ export function InboundFormDialog({
     }
 
     if (!isEdit) {
-      const nextPort = portDirtyRef.current
-        ? Number(listenPort) ||
-          (isNatLoopback
-            ? 10443
-            : suggestFreeInboundPort(machineId, nextProto, inbounds, {
-                machine: m,
-                nginxConfigs,
-                reverseTunnels,
-              }))
-        : isNatLoopback
-          ? 10443
-          : suggestFreeInboundPort(machineId, nextProto, inbounds, {
-              machine: m,
-              nginxConfigs,
-              reverseTunnels,
-            });
+      const nextPort = (portDirtyRef.current && Number(listenPort)) ||
+        suggestFreeInboundPort(machineId, nextProto, inbounds, {
+          machine: m,
+          loopback: isNatLoopback,
+          nginxConfigs,
+          reverseTunnels,
+        });
       if (!portDirtyRef.current) {
         setListenPort(String(nextPort));
       }
@@ -1000,6 +980,7 @@ export function InboundFormDialog({
         Number(listenPort) ||
         suggestFreeInboundPort(machineId, protocol, inbounds, {
           machine: m,
+          loopback: isNATMachine,
           nginxConfigs,
           reverseTunnels,
         });
@@ -1252,6 +1233,13 @@ export function InboundFormDialog({
       }
     }
 
+    const shouldAttachRoute = !isEdit && !allowAdvancedNatLoopback && !isNATMachine;
+    if (shouldAttachRoute && autoPublishNode && !routeServerAddr.trim()) {
+      toast.error("入口地址不能为空；不想发布线路就关掉上面的开关");
+      document.getElementById("pub-route-addr")?.focus();
+      return;
+    }
+
     const finalSettings = useRawOverride
       ? rawSettingsJson.trim() || "{}"
       : JSON.stringify(buildStructuredSettings());
@@ -1283,8 +1271,7 @@ export function InboundFormDialog({
         await api.inbounds.update(inbound.id, basePayload);
         toast.success(`入站 ${basePayload.tag} 已更新`);
       } else {
-        const shouldAttachRoute = !allowAdvancedNatLoopback && !isNATMachine;
-        const parsedPrio = Number(routePriority);
+        const parsedPrio = Number(routePriority.trim() || "100");
         const effectivePrio =
           Number.isInteger(parsedPrio) && parsedPrio >= 0 ? parsedPrio : 100;
         const effectiveOutboundTag = routeOutboundTag.trim() || "direct";
@@ -1718,7 +1705,7 @@ export function InboundFormDialog({
                           id="hy2-port-hopping"
                           value={portHopping}
                           onChange={(e) => setPortHopping(e.target.value)}
-                          placeholder="例如: 20000-40000 或 20000-30000,40000-50000"
+                          placeholder="例如 20000-40000"
                         />
                         <FieldDescription>
                           边缘服务器将自动配置 nftables/iptables UDP 转发，并在客户端订阅中自动生效。

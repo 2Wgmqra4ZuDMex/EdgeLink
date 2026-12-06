@@ -2218,6 +2218,9 @@ export function InboundFormDialog({
                           checked={useRawOverride}
                           onCheckedChange={(checked) => {
                             const next = Boolean(checked);
+                            if (invalidFieldId && inboundValidationSection(invalidFieldId) === "raw") {
+                              setInvalidField(null);
+                            }
                             if (next && !useRawOverride) {
                               setRawSettingsJson(computedSettingsJson);
                               setRawTransportJson(computedTransportJson);
@@ -2230,7 +2233,7 @@ export function InboundFormDialog({
                         <FieldLabel htmlFor="raw-settings-json">settings_json</FieldLabel>
                         <Textarea
                           id="raw-settings-json"
-                          aria-invalid={isInvalid("raw-settings-json")}
+                          aria-invalid={useRawOverride ? isInvalid("raw-settings-json") : undefined}
                           className="font-mono text-xs"
                           rows={5}
                           readOnly={!useRawOverride}
@@ -2242,7 +2245,7 @@ export function InboundFormDialog({
                         <FieldLabel htmlFor="raw-transport-json">transport_json</FieldLabel>
                         <Textarea
                           id="raw-transport-json"
-                          aria-invalid={isInvalid("raw-transport-json")}
+                          aria-invalid={useRawOverride ? isInvalid("raw-transport-json") : undefined}
                           className="font-mono text-xs"
                           rows={3}
                           readOnly={!useRawOverride}

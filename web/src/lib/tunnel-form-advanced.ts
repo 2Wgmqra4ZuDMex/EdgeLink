@@ -1,5 +1,19 @@
 import type { TunnelTransport } from "../types/api.ts";
 
+export function extractEndpointPath(rawEndpoint: string): string {
+  try {
+    return new URL(rawEndpoint.trim()).pathname || "/";
+  } catch {
+    return "";
+  }
+}
+
+export function getNginxWssPath(endpoint: string, generatePath: () => string) {
+  const path = extractEndpointPath(endpoint);
+  if (path && path !== "/") return { path, generated: false };
+  return { path: generatePath(), generated: true };
+}
+
 export function countTunnelAdvancedSettings(values: {
   transport: TunnelTransport;
   isEdit: boolean;

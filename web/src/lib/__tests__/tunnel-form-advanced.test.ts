@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { TunnelTransport } from "../../types/api.ts";
 import { validateReverseTunnelDraftIssue } from "../phase2-helpers.ts";
-import { countTunnelAdvancedSettings, tunnelNativeValidationField, tunnelValidationFocus } from "../tunnel-form-advanced.ts";
+import { countTunnelAdvancedSettings, getNginxWssPath, tunnelNativeValidationField, tunnelValidationFocus } from "../tunnel-form-advanced.ts";
 
 const defaults = {
   transport: "quic_mux" as TunnelTransport,
@@ -51,4 +51,19 @@ test("new WSS tunnels count hand-edited advanced values only", () => {
     wssPathChanged: true, wssBindChanged: true };
   assert.equal(countTunnelAdvancedSettings(wss), 2);
   assert.equal(countTunnelAdvancedSettings({ ...wss, isEdit: true }), 0);
+});
+
+test("switching Nginx domains preserves a usable path and its manual edit marker", () => {
+  const result = getNginxWssPath(" wss://dls.example.com/manual-path?x=1 ", () => {
+    assert.fail("the current path should be reused");
+  });
+  assert.deepEqual(result, { path: "/manual-path", generated: false });
+});
+
+test("switching Nginx domains replaces an unavailable path with an automatic one", () => {
+  for (const endpoint of ["wss://dls.example.com/", "wss://dls.example.com", "missing endpoint"]) {
+    assert.deepEqual(getNginxWssPath(endpoint, () => "/el-tun-test"), {
+      path: "/el-tun-test", generated: true,
+    });
+  }
 });

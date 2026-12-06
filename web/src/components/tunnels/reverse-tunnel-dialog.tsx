@@ -56,7 +56,13 @@ import {
   suggestTunnelOutboundTag,
   validateReverseTunnelDraftIssue,
 } from "@/lib/phase2-helpers";
-import { countTunnelAdvancedSettings, tunnelNativeValidationField, tunnelValidationFocus } from "@/lib/tunnel-form-advanced";
+import {
+  countTunnelAdvancedSettings,
+  extractEndpointPath,
+  getNginxWssPath,
+  tunnelNativeValidationField,
+  tunnelValidationFocus,
+} from "@/lib/tunnel-form-advanced";
 import type {
   CertificateView,
   Inbound,
@@ -158,15 +164,6 @@ export function extractEndpointHost(rawEndpoint: string): string {
   try {
     const parsed = new URL(trimmed);
     return parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
-export function extractEndpointPath(rawEndpoint: string): string {
-  try {
-    const parsed = new URL(rawEndpoint.trim());
-    return parsed.pathname || "/";
   } catch {
     return "";
   }
@@ -820,18 +817,13 @@ export function NatTunnelOrchestrationForm({
   const handleSelectNginxDomain = (domain: string) => {
     setSelectedNginxDomain(domain);
     if (domain) {
-      let existingPath = "";
-      try {
-        const parsed = new URL(endpoint.trim());
-        if (parsed.pathname && parsed.pathname !== "/") {
-          existingPath = parsed.pathname;
-        }
-      } catch {
-        // ignore invalid current endpoint
+      const { path, generated } = getNginxWssPath(endpoint, generateTunnelWsPath);
+      setEndpoint(`wss://${domain}${path}`);
+      if (generated) {
+        fillWssPath(path);
+      } else {
+        setWssPath(path);
       }
-      const nextPath = existingPath || generateTunnelWsPath();
-      setEndpoint(`wss://${domain}${nextPath}`);
-      if (nextPath !== wssPath) fillWssPath(nextPath);
       if (!isLoopbackTunnelBindAddr(entryBindAddr)) {
         const entryM = machines.find((m) => m.id === entryMachineId);
         const draft = buildReverseTunnelDefaults({

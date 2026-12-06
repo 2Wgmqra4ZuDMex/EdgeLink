@@ -127,7 +127,7 @@ const TEMPLATE_OPTIONS: TemplateOption[] = [
     highlights: [
       "自动生成 http_site 与 stream_sni_router",
       "支持 TLS 证书绑定或 DNS-01 自动签发",
-      "适合拥有域名与独立公网 IP 的主力节点",
+      "适合拥有域名与独立公网 IP 的主力边缘服务器",
     ],
   },
   {
@@ -144,12 +144,12 @@ const TEMPLATE_OPTIONS: TemplateOption[] = [
   },
   {
     id: "nat_reverse_landing",
-    title: "无公网 NAT 反向落地",
+    title: "无公网主机反向隧道",
     badge: "P2P 反向隧道",
     description:
-      "针对家庭宽带或无公网 IP 边缘服务器，通过 WireGuard 或 WSS+Yamux 直连公网入口边缘服务器，流量不经中心节点中转。",
+      "针对家庭宽带或无公网 IP 边缘服务器，通过 WireGuard 或 WSS+Yamux 直连公网入口，流量不经中心节点中转。",
     highlights: [
-      "落地入站仅监听 127.0.0.1",
+      "隧道专用入站仅监听 127.0.0.1",
       "支持入口 443 SNI 分流、直转端口或出站路由",
       "自动防端口与隧道端点冲突",
     ],
@@ -471,7 +471,7 @@ export function WizardPage() {
       const payload = buildWizardRequestPayload(draft, origin);
       const res = await api.wizard.provision(payload);
       setProvisionResult(res);
-      toast.success("新节点与关联资源已下发完成");
+      toast.success("新边缘服务器与关联资源已下发完成");
       for (const warning of res.warnings ?? []) {
         toast.warning(warning);
       }
@@ -504,7 +504,7 @@ export function WizardPage() {
   ];
 
   const entryMachineSelectItems = [
-    { value: "", label: "请选择公网入口边缘服务器" },
+    { value: "", label: "请选择公网入口" },
     ...publicEntryMachines.map((m) => ({
       value: m.id,
       label: `${m.name} (${m.public_ip || "无 IP"} · ${m.edge_443_mode})`,
@@ -646,7 +646,7 @@ export function WizardPage() {
       {step === 1 ? (
         <Card>
           <CardHeader>
-            <CardTitle>第 1 步：选择边缘节点部署模板</CardTitle>
+            <CardTitle>第 1 步：选择边缘服务器部署模板</CardTitle>
             <CardDescription>
               根据边缘服务器的公网连通性与 443 端口规划选择最合适的编排架构。
             </CardDescription>
@@ -784,7 +784,7 @@ export function WizardPage() {
                     <AlertTriangleIcon />
                     <AlertTitle>暂无与当前模板兼容的已有边缘服务器</AlertTitle>
                     <AlertDescription>
-                      请切换回「新建边缘服务器」，或先在边缘服务器管理页面调整目标节点的 network_mode / edge_443_mode。
+                      请切换回「新建边缘服务器」，或先在边缘服务器管理页面调整目标边缘服务器的 network_mode / edge_443_mode。
                     </AlertDescription>
                   </Alert>
                 ) : null}
@@ -841,7 +841,7 @@ export function WizardPage() {
                       }
                       placeholder={
                         draft.template === "nat_reverse_landing"
-                          ? "NAT 节点可留空"
+                          ? "无公网主机可留空"
                           : "例如: 45.58.52.188"
                       }
                     />
@@ -877,7 +877,7 @@ export function WizardPage() {
                     </ToggleGroupItem>
                   </ToggleGroup>
                   <FieldDescription>
-                    向导默认启用 Unbound 本地递归 DNS（仅监听 127.0.0.1:53），边缘节点上线时自动按需安装并做本地健康探测。
+                    向导默认启用 Unbound 本地递归 DNS（仅监听 127.0.0.1:53），边缘服务器上线时自动按需安装并做本地健康探测。
                   </FieldDescription>
                 </Field>
 
@@ -1071,16 +1071,16 @@ export function WizardPage() {
                       公网入口与点对点反向隧道 (Entry ↔ NAT Target)
                     </h3>
                     <p className="text-xs text-muted-foreground">
-                      NAT 边缘服务器主动向外连接下方选择的公网入口边缘服务器，代理数据直连互传，不经中心节点。
+                      无公网主机主动向外连接下方选择的公网入口，代理数据直连互传，不经中心节点。
                     </p>
                   </div>
 
                   {publicEntryMachines.length === 0 ? (
                     <Alert variant="destructive">
                       <AlertTriangleIcon />
-                      <AlertTitle>尚无公网入口边缘服务器</AlertTitle>
+                      <AlertTitle>尚无公网入口</AlertTitle>
                       <AlertDescription>
-                        使用「无公网 NAT 反向落地」模板前，请至少先上线一台 network_mode=public 的公网边缘服务器作为入口。
+                        使用「无公网主机反向隧道」模板前，请至少先上线一台 network_mode=public 的公网入口。
                       </AlertDescription>
                     </Alert>
                   ) : null}
@@ -1088,7 +1088,7 @@ export function WizardPage() {
                   <div className="grid gap-4 sm:grid-cols-2">
                     <Field>
                       <FieldLabel htmlFor="wizard-entry-machine">
-                        公网入口边缘服务器 (entry_machine_id) *
+                        公网入口 (entry_machine_id) *
                       </FieldLabel>
                       <Select
                         items={entryMachineSelectItems}
@@ -1106,7 +1106,7 @@ export function WizardPage() {
                         }}
                       >
                         <SelectTrigger id="wizard-entry-machine" className="w-full">
-                          <SelectValue placeholder="请选择公网入口边缘服务器" />
+                          <SelectValue placeholder="请选择公网入口" />
                         </SelectTrigger>
                         <SelectContent alignItemWithTrigger={false}>
                           <SelectGroup>
@@ -1133,7 +1133,7 @@ export function WizardPage() {
                             tunnel_name: e.target.value,
                           }))
                         }
-                        placeholder="留空自动生成 <节点名>-rev"
+                        placeholder="留空自动生成 <边缘服务器名称>-rev"
                       />
                     </Field>
                   </div>
@@ -1220,7 +1220,7 @@ export function WizardPage() {
                         }
                       />
                       <FieldDescription>
-                        公网入口在本机 127.0.0.1:{draft.entry_local_port || "?"} 暴露落地入站，已自动避开现有隧道端口。
+                        公网入口在本机 127.0.0.1:{draft.entry_local_port || "?"} 暴露隧道专用入站，已自动避开现有隧道端口。
                       </FieldDescription>
                     </Field>
                   </div>
@@ -1275,7 +1275,7 @@ export function WizardPage() {
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="wizard-domain">
-                    节点具体域名 / SNI
+                    边缘服务器具体域名 / SNI
                     {draft.template === "public_nginx_stream_sni" ? " *" : ""}
                   </FieldLabel>
                   <Input
@@ -1960,18 +1960,18 @@ export function WizardPage() {
                 <div className="flex items-center gap-2">
                   <GitForkIcon className="size-4 text-primary" />
                   <h3 className="text-sm font-semibold">
-                    NAT 落地入站与公网入口转发编排
+                    隧道专用入站与公网入口转发编排
                   </h3>
                 </div>
 
                 <div className="flex flex-col gap-3 rounded-lg border p-4">
                   <span className="text-sm font-medium">
-                    1) NAT 边缘服务器本地落地入站 (127.0.0.1)
+                    1) 无公网主机的隧道专用入站 (127.0.0.1)
                   </span>
                   <div className="grid gap-3 sm:grid-cols-4">
                     <Field>
                       <FieldTitle id="wizard-landing-proto-label">
-                        落地协议
+                        内层协议
                       </FieldTitle>
                       <ToggleGroup
                         aria-labelledby="wizard-landing-proto-label"
@@ -2082,7 +2082,7 @@ export function WizardPage() {
                           <FieldLabel htmlFor="wizard-landing-sni">
                             {draft.landing_tls_mode === "reality"
                               ? "Reality 伪装 SNI"
-                              : "落地证书 SNI"}
+                              : "隧道专用入站证书 SNI"}
                           </FieldLabel>
                           <Input
                             id="wizard-landing-sni"
@@ -2108,7 +2108,7 @@ export function WizardPage() {
 
                 <div className="flex flex-col gap-3 rounded-lg border p-4">
                   <span className="text-sm font-medium">
-                    2) 公网入口边缘服务器暴露与转发方式 (
+                    2) 公网入口暴露与转发方式 (
                     {selectedEntryMachine?.name || "未选择入口"})
                   </span>
                   <Field>
@@ -2286,7 +2286,7 @@ export function WizardPage() {
               <div className="flex items-center gap-2">
                 <NetworkIcon className="size-4 text-primary" />
                 <h3 className="text-sm font-semibold">
-                  订阅逻辑节点与用户组授权
+                  订阅线路与用户组授权
                 </h3>
               </div>
 
@@ -2311,7 +2311,7 @@ export function WizardPage() {
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="wizard-node-rate">
-                    计费倍率 (rate)
+                    流量倍率
                   </FieldLabel>
                   <Input
                     id="wizard-node-rate"
@@ -2754,7 +2754,7 @@ export function WizardPage() {
                       render={<Link to="/inbounds" />}
                     >
                       <RadioIcon data-icon="inline-start" />
-                      查看协议与线路
+                      查看入站
                     </Button>
                   </div>
                 </div>

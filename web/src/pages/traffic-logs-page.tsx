@@ -217,9 +217,9 @@ export function TrafficLogsPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">流量审计 (Traffic Audit)</h1>
+          <h1 className="text-xl font-semibold tracking-tight">流量审计</h1>
           <p className="text-sm text-muted-foreground">
-            默认按时段与「用户 / 边缘服务器 / 代理线路」聚合展示，避免每 30 秒上报刷屏。
+            默认按时段与「用户 / 边缘服务器 / 订阅线路」聚合展示，避免每 30 秒上报刷屏。
           </p>
         </div>
 
@@ -335,7 +335,7 @@ export function TrafficLogsPage() {
             <CardHeader>
               <CardTitle>时段流量趋势</CardTitle>
               <CardDescription>
-                {range === "24h" ? "按小时分桶统计" : "按自然日分桶统计"}（已按节点倍率折算）
+                {range === "24h" ? "按小时分桶统计" : "按自然日分桶统计"}（已按线路倍率折算）
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -407,7 +407,7 @@ export function TrafficLogsPage() {
                     </EmptyMedia>
                     <EmptyTitle>暂无聚合流量记录</EmptyTitle>
                     <EmptyDescription>
-                      调整上方时间范围或筛选条件，或等待边缘节点上报流量。
+                      调整上方时间范围或筛选条件，或等待边缘服务器上报流量。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
@@ -417,7 +417,7 @@ export function TrafficLogsPage() {
                     <TableRow>
                       <TableHead>用户</TableHead>
                       <TableHead>边缘服务器</TableHead>
-                      <TableHead>代理线路</TableHead>
+                      <TableHead>线路</TableHead>
                       <TableHead>上行流量</TableHead>
                       <TableHead>下行流量</TableHead>
                       <TableHead className="min-w-40">合计 / 占比</TableHead>
@@ -478,7 +478,7 @@ export function TrafficLogsPage() {
               <div>
                 <CardTitle>原始采集流水（调试与排障）</CardTitle>
                 <CardDescription>
-                  边缘节点每次增量上报落库的明细记录（当前展示 {visibleLogs.length} / {logs.length} 条）
+                  边缘服务器每次增量上报落库的明细记录（当前展示 {visibleLogs.length} / {logs.length} 条）
                 </CardDescription>
               </div>
               <div className="flex flex-wrap items-center gap-3">
@@ -539,7 +539,7 @@ export function TrafficLogsPage() {
                     <EmptyDescription>
                       {hideTiny
                         ? "已开启「隐藏 < 10 KB 微量记录」，可关闭开关查看所有心跳级采样。"
-                        : "当边缘节点上报 traffic.report 后，原始明细将展示于此。"}
+                        : "当边缘服务器上报 traffic.report 后，原始明细将展示于此。"}
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
@@ -551,7 +551,7 @@ export function TrafficLogsPage() {
                       <TableHead>入账时间</TableHead>
                       <TableHead>用户</TableHead>
                       <TableHead>边缘服务器</TableHead>
-                      <TableHead>代理线路</TableHead>
+                      <TableHead>线路</TableHead>
                       <TableHead>上行流量</TableHead>
                       <TableHead>下行流量</TableHead>
                       <TableHead>应用倍率</TableHead>

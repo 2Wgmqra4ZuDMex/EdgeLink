@@ -445,7 +445,7 @@ export function NginxPage() {
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">Nginx 反代与 SNI</h1>
           <p className="text-sm text-muted-foreground">
-            管理边缘服务器上的 HTTPS 伪装站、WS / gRPC / XHTTP 代理反代与 443 Stream SNI 分流配置（隔离托管于 /etc/edgelink/nginx）。
+            边缘服务器上的伪装站和反代配置，以及访问日志和黑名单。
           </p>
         </div>
 
@@ -639,7 +639,7 @@ export function NginxPage() {
                 <EmptyTitle>暂无 Nginx 配置</EmptyTitle>
                 <EmptyDescription>
                   {machines.length === 0
-                    ? "请先在「边缘服务器」中添加至少一台节点后再创建 Nginx 配置。"
+                    ? "请先在「边缘服务器」中添加至少一台边缘服务器后再创建 Nginx 配置。"
                     : "无 Nginx 配置的纯代理边缘服务器不会安装 Nginx。点击「新增 Nginx 配置」即可通过图形化模板部署伪装站、反代或 443 SNI 分流。"}
                 </EmptyDescription>
               </EmptyHeader>

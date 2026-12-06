@@ -499,7 +499,7 @@ export function DeploymentDialog({
             {sourceDeployment ? "复制 / 新建证书分发目标" : "新增证书分发目标"}
           </DialogTitle>
           <DialogDescription>
-            除「协议与线路」自动同步外，可将证书分发至边缘服务器、云平台 SSL/CDN/SLB、SSH 主机、Webhook 或中心服务器本地目录。
+            除「入站」自动同步外，可将证书分发至边缘服务器、云平台 SSL/CDN/SLB、SSH 主机、Webhook 或中心服务器本地目录。
           </DialogDescription>
         </DialogHeader>
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
+  ChevronDownIcon,
   NetworkIcon,
   PencilIcon,
   PlusIcon,
@@ -19,6 +20,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Empty,
   EmptyContent,
@@ -54,6 +56,7 @@ import {
   formatTLSModeLabel,
   resolveInboundRouteSummary,
 } from "@/lib/phase2-helpers";
+import { resolveSubscriptionLineOutbound } from "@/lib/subscription-line-outbound";
 import type {
   CertificateView,
   Inbound,
@@ -228,6 +231,19 @@ export function InboundsPage() {
     return map;
   }, [nodes]);
 
+  const inboundCards = filteredInbounds.map((inbound) => {
+    const routes = nodesByInbound.get(inbound.id) ?? [];
+    const routeSummary = resolveInboundRouteSummary(
+      inbound, routeRules, outbounds, reverseTunnels, machines,
+    );
+    const isLoopbackReceiver = routeSummary.isTunnelReceiver ||
+      (inbound.listen === "127.0.0.1" &&
+        reverseTunnels.some((t) => t.target_inbound_id === inbound.id));
+    const tunnelOnly = isLoopbackReceiver && routes.length === 0;
+    return { inbound, routes, routeSummary, isLoopbackReceiver, tunnelOnly };
+  });
+  const tunnelOnlyInbounds = inboundCards.filter((entry) => entry.tunnelOnly);
+
   const handleDeleteInbound = async () => {
     if (!deleting) {
       return;
@@ -262,13 +278,254 @@ export function InboundsPage() {
     }
   };
 
+  const renderInbound = ({
+    inbound: inb, routes, routeSummary, isLoopbackReceiver, tunnelOnly,
+  }: typeof inboundCards[number]) => {
+    const mach = machineMap.get(inb.machine_id);
+    const cert = inb.certificate_id ? certMap.get(inb.certificate_id) : undefined;
+    const hopping = inb.protocol === "hysteria2" ? extractPortHopping(inb.settings_json) : "";
+    const hasLineOutbounds = inb.protocol === "hysteria2" &&
+      routes.some((line) => line.outbound_tag?.trim());
+
+    return (
+      <Card key={inb.id}>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-4">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <ProtocolBadge protocol={inb.protocol} />
+              <CardTitle className="text-base">{inb.tag}</CardTitle>
+              <Badge variant={inb.enabled ? "default" : "secondary"}>
+                {inb.enabled ? "已启用" : "已停用"}
+              </Badge>
+              {hopping ? (
+                <Badge variant="outline">端口跳跃 {hopping}</Badge>
+              ) : null}
+              {cert ? (
+                <Badge variant="outline">
+                  <ShieldCheckIcon data-icon="inline-start" />
+                  {formatTLSModeLabel(inb.tls_mode)} · {cert.domains[0] ?? cert.id}
+                </Badge>
+              ) : (
+                <Badge variant="outline">
+                  {formatTLSModeLabel(inb.tls_mode)}
+                </Badge>
+              )}
+              {isLoopbackReceiver && !hasLineOutbounds ? (
+                <Badge
+                  variant="secondary"
+                  render={
+                    <Link
+                      to={`/outbounds?tab=tunnels&machine=${encodeURIComponent(inb.machine_id)}`}
+                    />
+                  }
+                >
+                  隧道专用入站
+                </Badge>
+              ) : (
+                <Badge
+                  variant={
+                    !hasLineOutbounds && routeSummary.kind === "nat_tunnel"
+                      ? "default"
+                      : !hasLineOutbounds && routeSummary.kind === "block"
+                        ? "destructive"
+                        : "outline"
+                  }
+                  render={
+                    <Link
+                      to={`/routes?machine=${encodeURIComponent(inb.machine_id)}`}
+                    />
+                  }
+                >
+                  {hasLineOutbounds ? "出口：按线路分别指定" : routeSummary.label}
+                </Badge>
+              )}
+            </div>
+            <CardDescription>
+              边缘服务器： {mach?.name ?? inb.machine_id}
+              {mach?.region ? ` [${mach.region}]` : ""} · 监听{" "}
+              <code className="font-mono text-xs">
+                {inb.listen}:{inb.listen_port}
+              </code>
+            </CardDescription>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {!tunnelOnly ? (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setEditingNode(null);
+                  setDefaultNodeInboundId(inb.id);
+                  setNodeFormOpen(true);
+                }}
+              >
+                <PlusIcon data-icon="inline-start" />
+                发布订阅线路
+              </Button>
+            ) : null}
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={`编辑入站 ${inb.tag}`}
+              onClick={() => {
+                setEditing(inb);
+                setFormDefaultMachineId(undefined);
+                setFormDefaultOutboundTag(undefined);
+                setFormOpen(true);
+              }}
+            >
+              <PencilIcon />
+            </Button>
+            <Button
+              variant="destructive"
+              size="icon-xs"
+              aria-label={`删除入站 ${inb.tag}`}
+              onClick={() => setDeleting(inb)}
+            >
+              <Trash2Icon />
+            </Button>
+          </div>
+        </CardHeader>
+
+        <CardContent>
+          {routes.length === 0 ? (
+            isLoopbackReceiver ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed bg-muted/20 px-4 py-3 text-xs text-muted-foreground">
+                <span className="flex items-center gap-2">
+                  <NetworkIcon className="size-4 shrink-0" />
+                  隧道专用入站
+                  {routeSummary.tunnel
+                    ? `：仅供公网入口（${routeSummary.entryMachine?.name ?? routeSummary.tunnel.entry_machine_id}）通过反向隧道「${routeSummary.tunnel.name}」转发，无需单独发布订阅线路。`
+                    : "：仅供反向隧道转发，无需单独发布订阅线路。"}
+                </span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  nativeButton={false}
+                  render={
+                    <Link
+                      to={`/outbounds?tab=tunnels&machine=${encodeURIComponent(inb.machine_id)}`}
+                    />
+                  }
+                >
+                  查看反向隧道
+                </Button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between rounded-md border border-dashed px-4 py-3 text-xs text-muted-foreground">
+                <span className="flex items-center gap-2">
+                  <NetworkIcon className="size-4" />
+                  该入站暂未发布客户端订阅线路。
+                </span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    setEditingNode(null);
+                    setDefaultNodeInboundId(inb.id);
+                    setNodeFormOpen(true);
+                  }}
+                >
+                  发布订阅线路
+                </Button>
+              </div>
+            )
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>订阅线路</TableHead>
+                  <TableHead>客户端连接地址</TableHead>
+                  <TableHead>出口</TableHead>
+                  <TableHead>倍率 / 状态</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {routes.map((route) => {
+                  const outbound = resolveSubscriptionLineOutbound(
+                    route, inb, outbounds, reverseTunnels, machines, routeRules,
+                  );
+                  const entryMach = route.entry_machine_id
+                    ? machineMap.get(route.entry_machine_id)?.name ?? route.entry_machine_id
+                    : null;
+                  return (
+                    <TableRow key={route.id}>
+                      <TableCell className="font-medium">
+                        <div className="flex flex-col gap-0.5">
+                          <span>{route.name}</span>
+                          {entryMach ? (
+                            <span className="text-xs text-muted-foreground">
+                              公网入口: {entryMach}
+                            </span>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {route.server_addr}:{route.server_port}
+                        {route.sni ? ` (SNI: ${route.sni})` : ""}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-0.5">
+                          <span className={outbound.kind === "unavailable" ? "text-destructive" : undefined}>
+                            {outbound.label}
+                          </span>
+                          {outbound.detail ? (
+                            <span className="text-xs text-muted-foreground">{outbound.detail}</span>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant="secondary">{route.rate}x</Badge>
+                          <Badge variant={route.visible ? "default" : "outline"}>
+                            {route.visible ? "订阅可见" : "隐藏"}
+                          </Badge>
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`编辑线路 ${route.name}`}
+                            onClick={() => {
+                              setEditingNode(route);
+                              setDefaultNodeInboundId(undefined);
+                              setNodeFormOpen(true);
+                            }}
+                          >
+                            <PencilIcon />
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            size="icon-xs"
+                            aria-label={`删除线路 ${route.name}`}
+                            onClick={() => setDeletingNode(route)}
+                          >
+                            <Trash2Icon />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">入站</h1>
           <p className="text-sm text-muted-foreground">
-            管理边缘服务器上的代理协议入站，绑定路由出口与客户端订阅线路。
+            用户连到边缘服务器的入口。每个入站下面可以发布多条订阅线路。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -359,240 +616,20 @@ export function InboundsPage() {
         </Card>
       ) : (
         <div className="flex flex-col gap-4">
-          {filteredInbounds.map((inb) => {
-            const mach = machineMap.get(inb.machine_id);
-            const cert = inb.certificate_id ? certMap.get(inb.certificate_id) : undefined;
-            const hopping = inb.protocol === "hysteria2" ? extractPortHopping(inb.settings_json) : "";
-            const routes = nodesByInbound.get(inb.id) ?? [];
-            const routeSummary = resolveInboundRouteSummary(
-              inb,
-              routeRules,
-              outbounds,
-              reverseTunnels,
-              machines,
-            );
-            const isLoopbackReceiver =
-              routeSummary.isTunnelReceiver ||
-              (inb.listen === "127.0.0.1" &&
-                reverseTunnels.some((t) => t.target_inbound_id === inb.id));
-
-            return (
-              <Card key={inb.id}>
-                <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-4">
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <ProtocolBadge protocol={inb.protocol} />
-                      <CardTitle className="text-base">{inb.tag}</CardTitle>
-                      <Badge variant={inb.enabled ? "default" : "secondary"}>
-                        {inb.enabled ? "已启用" : "已停用"}
-                      </Badge>
-                      {hopping ? (
-                        <Badge variant="outline">端口跳跃 {hopping}</Badge>
-                      ) : null}
-                      {cert ? (
-                        <Badge variant="outline">
-                          <ShieldCheckIcon data-icon="inline-start" />
-                          {formatTLSModeLabel(inb.tls_mode)} · {cert.domains[0] ?? cert.id}
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline">
-                          {formatTLSModeLabel(inb.tls_mode)}
-                        </Badge>
-                      )}
-                      {isLoopbackReceiver ? (
-                        <Badge
-                          variant="secondary"
-                          render={
-                            <Link
-                              to={`/outbounds?tab=tunnels&machine=${encodeURIComponent(inb.machine_id)}`}
-                            />
-                          }
-                        >
-                          隧道内部接应
-                        </Badge>
-                      ) : (
-                        <Badge
-                          variant={
-                            routeSummary.kind === "nat_tunnel"
-                              ? "default"
-                              : routeSummary.kind === "block"
-                                ? "destructive"
-                                : "outline"
-                          }
-                          render={
-                            <Link
-                              to={`/routes?machine=${encodeURIComponent(inb.machine_id)}`}
-                            />
-                          }
-                        >
-                          {routeSummary.label}
-                        </Badge>
-                      )}
-                    </div>
-                    <CardDescription>
-                      所属服务器: {mach?.name ?? inb.machine_id}
-                      {mach?.region ? ` [${mach.region}]` : ""} · 监听{" "}
-                      <code className="font-mono text-xs">
-                        {inb.listen}:{inb.listen_port}
-                      </code>
-                    </CardDescription>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {!(isLoopbackReceiver && routes.length === 0) ? (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        onClick={() => {
-                          setEditingNode(null);
-                          setDefaultNodeInboundId(inb.id);
-                          setNodeFormOpen(true);
-                        }}
-                      >
-                        <PlusIcon data-icon="inline-start" />
-                        发布订阅线路
-                      </Button>
-                    ) : null}
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={`编辑入站 ${inb.tag}`}
-                      onClick={() => {
-                        setEditing(inb);
-                        setFormDefaultMachineId(undefined);
-                        setFormDefaultOutboundTag(undefined);
-                        setFormOpen(true);
-                      }}
-                    >
-                      <PencilIcon />
-                    </Button>
-                    <Button
-                      variant="destructive"
-                      size="icon-xs"
-                      aria-label={`删除入站 ${inb.tag}`}
-                      onClick={() => setDeleting(inb)}
-                    >
-                      <Trash2Icon />
-                    </Button>
-                  </div>
-                </CardHeader>
-
-                <CardContent>
-                  {routes.length === 0 ? (
-                    isLoopbackReceiver ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed bg-muted/20 px-4 py-3 text-xs text-muted-foreground">
-                        <span className="flex items-center gap-2">
-                          <NetworkIcon className="size-4 shrink-0" />
-                          隧道内部接应
-                          {routeSummary.tunnel
-                            ? `：仅供反向隧道「${routeSummary.tunnel.name}」从入口服务器（${routeSummary.entryMachine?.name ?? routeSummary.tunnel.entry_machine_id}）回连转发，无需单独发布订阅线路。`
-                            : "：该回环入站仅供反向隧道内部接应转发，无需单独发布订阅线路。"}
-                        </span>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          nativeButton={false}
-                          render={
-                            <Link
-                              to={`/outbounds?tab=tunnels&machine=${encodeURIComponent(inb.machine_id)}`}
-                            />
-                          }
-                        >
-                          查看回连隧道
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center justify-between rounded-md border border-dashed px-4 py-3 text-xs text-muted-foreground">
-                        <span className="flex items-center gap-2">
-                          <NetworkIcon className="size-4" />
-                          该入站暂未发布客户端订阅线路。
-                        </span>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() => {
-                            setEditingNode(null);
-                            setDefaultNodeInboundId(inb.id);
-                            setNodeFormOpen(true);
-                          }}
-                        >
-                          发布订阅线路
-                        </Button>
-                      </div>
-                    )
-                  ) : (
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>订阅线路名称</TableHead>
-                          <TableHead>客户端连接端点</TableHead>
-                          <TableHead>倍率 / 状态</TableHead>
-                          <TableHead className="text-right">操作</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {routes.map((route) => {
-                          const entryMach = route.entry_machine_id
-                            ? machineMap.get(route.entry_machine_id)?.name ?? route.entry_machine_id
-                            : null;
-                          return (
-                            <TableRow key={route.id}>
-                              <TableCell className="font-medium">
-                                <div className="flex flex-col gap-0.5">
-                                  <span>{route.name}</span>
-                                  {entryMach ? (
-                                    <span className="text-xs text-muted-foreground">
-                                      中转入口: {entryMach}
-                                    </span>
-                                  ) : null}
-                                </div>
-                              </TableCell>
-                              <TableCell className="font-mono text-xs">
-                                {route.server_addr}:{route.server_port}
-                                {route.sni ? ` (SNI: ${route.sni})` : ""}
-                              </TableCell>
-                              <TableCell>
-                                <div className="flex items-center gap-1.5">
-                                  <Badge variant="secondary">{route.rate}x</Badge>
-                                  <Badge variant={route.visible ? "default" : "outline"}>
-                                    {route.visible ? "订阅可见" : "隐藏"}
-                                  </Badge>
-                                </div>
-                              </TableCell>
-                              <TableCell className="text-right">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={`编辑线路 ${route.name}`}
-                                    onClick={() => {
-                                      setEditingNode(route);
-                                      setDefaultNodeInboundId(undefined);
-                                      setNodeFormOpen(true);
-                                    }}
-                                  >
-                                    <PencilIcon />
-                                  </Button>
-                                  <Button
-                                    variant="destructive"
-                                    size="icon-xs"
-                                    aria-label={`删除线路 ${route.name}`}
-                                    onClick={() => setDeletingNode(route)}
-                                  >
-                                    <Trash2Icon />
-                                  </Button>
-                                </div>
-                              </TableCell>
-                            </TableRow>
-                          );
-                        })}
-                      </TableBody>
-                    </Table>
-                  )}
-                </CardContent>
-              </Card>
-            );
-          })}
+          {inboundCards.filter((entry) => !entry.tunnelOnly).map(renderInbound)}
+          {tunnelOnlyInbounds.length > 0 ? (
+            <Collapsible>
+              <CollapsibleTrigger
+                render={<Button variant="outline" className="group h-auto w-full justify-between gap-2 py-2 text-left whitespace-normal" />}
+              >
+                隧道专用入站（{tunnelOnlyInbounds.length} 个，不对外，不用发布订阅线路）
+                <ChevronDownIcon className="shrink-0 group-data-[panel-open]:rotate-180" data-icon="inline-end" />
+              </CollapsibleTrigger>
+              <CollapsibleContent className="flex flex-col gap-4 pt-4">
+                {tunnelOnlyInbounds.map(renderInbound)}
+              </CollapsibleContent>
+            </Collapsible>
+          ) : null}
         </div>
       )}
 

@@ -334,7 +334,7 @@ export function UserFormDialog({
               <FieldContent>
                 <FieldLabel htmlFor="user-banned">封禁账号</FieldLabel>
                 <FieldDescription>
-                  封禁后将从边缘节点踢出并立即返回订阅 403 Forbidden。
+                  封禁后将从边缘服务器踢出并立即返回订阅 403 Forbidden。
                 </FieldDescription>
               </FieldContent>
               <Switch

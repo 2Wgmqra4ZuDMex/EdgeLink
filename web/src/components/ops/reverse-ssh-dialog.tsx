@@ -152,7 +152,7 @@ export function ReverseSSHDialog({
           <AlertTitle>双开关安全提示与护栏</AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
             <span>
-              边缘节点仅允许转发至本机 <code className="font-mono">127.0.0.1:22</code>，凭据有效期受限于 60–3600 秒并自动记入审计日志。发起会话需<strong>同时</strong>在面板开启「允许远程运维」，并在边缘服务器本地环境文件中启用{" "}
+              边缘服务器仅允许转发至本机 <code className="font-mono">127.0.0.1:22</code>，凭据有效期受限于 60–3600 秒并自动记入审计日志。发起会话需<strong>同时</strong>在面板开启「允许远程运维」，并在边缘服务器本地环境文件中启用{" "}
               <code className="font-mono">ALLOW_OPS_SSH=true</code>：
             </span>
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-2.5 py-1.5">

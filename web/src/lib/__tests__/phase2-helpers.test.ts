@@ -1135,7 +1135,7 @@ test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, pri
     machines,
   );
   assert.equal(rxSummary.kind, "tunnel_receiver");
-  assert.equal(rxSummary.label, "隧道内部接应");
+  assert.equal(rxSummary.label, "隧道专用入站");
   assert.equal(rxSummary.isTunnelReceiver, true);
   assert.equal(rxSummary.entryMachine?.id, "m-entry");
 
@@ -1209,7 +1209,7 @@ test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, pri
     machines,
   );
   assert.equal(natSummary.kind, "nat_tunnel");
-  assert.equal(natSummary.label, "出口 → 落地：中国移动 (HY2)");
+  assert.equal(natSummary.label, "出口：中国移动-hy2（经 中国移动 · HY2）");
   assert.equal(natSummary.targetMachine?.id, "m-nat");
 
   // 3. Fallback to catch-all {} when no inbound-specific rule matches

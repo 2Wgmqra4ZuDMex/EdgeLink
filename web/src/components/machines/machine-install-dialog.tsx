@@ -43,7 +43,7 @@ export function MachineInstallDialog({
     >
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>边缘节点接入凭证 ({created?.name ?? ""})</DialogTitle>
+          <DialogTitle>边缘服务器接入凭证 ({created?.name ?? ""})</DialogTitle>
           <DialogDescription>
             此 machine_token 仅展示一次，中心节点数据库仅保存其哈希值。
           </DialogDescription>
@@ -54,7 +54,7 @@ export function MachineInstallDialog({
             <TerminalIcon />
             <AlertTitle>请立即保存安装命令或 Token</AlertTitle>
             <AlertDescription>
-              在目标 Linux 边缘节点以 root 权限执行下方命令完成 systemd 部署。
+              在目标 Linux 边缘服务器以 root 权限执行下方命令完成 systemd 部署。
             </AlertDescription>
           </Alert>
 

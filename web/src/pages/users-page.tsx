@@ -162,7 +162,7 @@ export function UsersPage() {
     try {
       const updated = await api.users.resetTraffic(resettingUser.id, "manual");
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-      toast.success(`已清零用户「${updated.username}」的当期流量并同步边缘节点`);
+      toast.success(`已清零用户「${updated.username}」的当期流量并同步边缘服务器`);
       setResettingUser(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "清零流量失败");
@@ -206,9 +206,9 @@ export function UsersPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">用户管理 (Users)</h1>
+          <h1 className="text-xl font-semibold tracking-tight">用户管理</h1>
           <p className="text-sm text-muted-foreground">
-            管理代理用户套餐分配、月度重置周期、手动清零、到期时间及纯节点订阅链接。
+            管理代理用户套餐分配、月度重置周期、手动清零、到期时间及订阅链接。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -251,7 +251,7 @@ export function UsersPage() {
                 <EmptyDescription>
                   {assignableGroups.length === 0
                     ? "请先在“用户组”页面创建至少一个普通用户组。"
-                    : "点击新增用户创建订阅凭证并下发边缘节点鉴权。"}
+                    : "点击新增用户创建订阅凭证并下发边缘服务器鉴权。"}
                 </EmptyDescription>
               </EmptyHeader>
               {assignableGroups.length > 0 ? (
@@ -563,7 +563,7 @@ export function UsersPage() {
           }
         }}
         title="删除用户"
-        description={`确认删除用户「${deleting?.username ?? ""}」吗？该用户的订阅与边缘节点权限将被立即移除。`}
+        description={`确认删除用户「${deleting?.username ?? ""}」吗？该用户的订阅与边缘服务器权限将被立即移除。`}
         confirmLabel="确认删除"
         pending={deletePending}
         onConfirm={handleDelete}

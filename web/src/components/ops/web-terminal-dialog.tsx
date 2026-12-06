@@ -329,7 +329,7 @@ export function WebTerminalDialog({
           <AlertTitle>双开关安全提示</AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
             <span>
-              为防止单侧失守，远程终端需<strong>同时</strong>满足：1) 中心面板已开启该节点的「允许远程运维」；2) 目标边缘服务器本地配置文件中已放行{" "}
+              为防止单侧失守，远程终端需<strong>同时</strong>满足：1) 中心面板已开启该边缘服务器的「允许远程运维」；2) 目标边缘服务器本地配置文件中已放行{" "}
               <code className="font-mono">ALLOW_OPS_SSH=true</code>。若连接被拒绝，可在目标服务器上执行以下命令一键放行：
             </span>
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-2.5 py-1.5">

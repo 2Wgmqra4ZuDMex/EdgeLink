@@ -122,7 +122,7 @@ export function buildMachineOutboundSelectItems(params: {
           ? targetInbound?.protocol ?? "隧道"
           : out.type;
       items.push({
-        label: `${cleanTag} (落地：${targetMachine?.name || matchedTunnel.target_machine_id} · ${formatShortOutboundProto(proto)})`,
+        label: `${cleanTag} (经 ${targetMachine?.name || matchedTunnel.target_machine_id} · ${formatShortOutboundProto(proto)})`,
         value: cleanTag,
       });
     } else {
@@ -426,7 +426,7 @@ export function RouteRuleDialog({
 
     const targetTag = outboundTag.trim();
     if (!targetTag) {
-      toast.error("请选择目标出站");
+      toast.error("请选择出站");
       return;
     }
 
@@ -488,7 +488,7 @@ export function RouteRuleDialog({
           <div className="flex flex-col gap-1">
             <DialogTitle>{isEdit ? "编辑路由规则" : "添加路由规则"}</DialogTitle>
             <DialogDescription>
-              将入站流量或指定分流条件导向目标出站；按需从右上角「规则选项」开启更多条件。
+              将入站流量或指定分流条件导向出站；按需从右上角「规则选项」开启更多条件。
             </DialogDescription>
           </div>
 
@@ -601,7 +601,7 @@ export function RouteRuleDialog({
               </Field>
 
               <Field>
-                <FieldLabel htmlFor="rule-outbound">目标出站</FieldLabel>
+                <FieldLabel htmlFor="rule-outbound">出站</FieldLabel>
                 <Select
                   items={outboundTagItems}
                   value={outboundTag}

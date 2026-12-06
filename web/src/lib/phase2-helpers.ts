@@ -2733,7 +2733,7 @@ export function resolveInboundRouteSummary<
       machines.find((m) => m.id === receiverTunnel.entry_machine_id) ?? null;
     return {
       kind: "tunnel_receiver",
-      label: "隧道内部接应",
+      label: "隧道专用入站",
       outboundTag: null,
       isTunnelReceiver: true,
       isDefaultDirect: false,
@@ -2852,7 +2852,7 @@ export function resolveInboundRouteSummary<
           : formatShortProtocolLabel(matchedOutbound.type);
       return {
         kind: "nat_tunnel",
-        label: `出口 → 落地：${targetName} (${protoBadge})`,
+        label: `出口：${outboundTag}（经 ${targetName} · ${protoBadge}）`,
         outboundTag,
         isTunnelReceiver: false,
         isDefaultDirect: false,

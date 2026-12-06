@@ -1487,7 +1487,7 @@ export function AlertsPage() {
                   id="rule-name"
                   value={ruleName}
                   onChange={(e) => setRuleName(e.target.value)}
-                  placeholder="例如：边缘节点离线告警"
+                  placeholder="例如：边缘服务器离线告警"
                   required
                 />
               </Field>

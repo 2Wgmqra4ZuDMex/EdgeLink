@@ -479,7 +479,7 @@ test("validateRelayChainDraft enforces self-loop, reality protocol, reverse tunn
   otherTunnelDraft.reverse_tunnel_id = "tun-other-entry";
   assert.ok(
     validateRelayChainDraft(otherTunnelDraft, ctx).some((e) =>
-      e.includes("不属于当前入口"),
+      e.includes("不属于当前公网入口"),
     ),
   );
 
@@ -700,7 +700,7 @@ test("validateRelayChainDraft rejects empty existing landing_inbound_id, hysteri
   crossHopDraft.hops = [crossHop];
   assert.ok(
     validateRelayChainDraft(crossHopDraft, ctx).some((e) =>
-      e.includes("不属于当前入口边缘服务器或不存在"),
+      e.includes("不属于当前公网入口或不存在"),
     ),
   );
 });

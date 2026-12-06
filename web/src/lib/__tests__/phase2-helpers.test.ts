@@ -1076,7 +1076,7 @@ test("listNATBoundOutbounds returns active outbounds paired with enabled tunnels
   assert.deepEqual(listNATBoundOutbounds("", tunnels, outbounds, machines), []);
 });
 
-test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, priority, and exit kinds", () => {
+test("resolveInboundRouteSummary handles tunnel receivers, rule order, and exit kinds", () => {
   const machines = [
     { id: "m-entry", name: "达拉斯" },
     { id: "m-nat", name: "中国移动" },
@@ -1135,7 +1135,7 @@ test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, pri
     machines,
   );
   assert.equal(rxSummary.kind, "tunnel_receiver");
-  assert.equal(rxSummary.label, "隧道内部接应");
+  assert.equal(rxSummary.label, "隧道专用入站");
   assert.equal(rxSummary.isTunnelReceiver, true);
   assert.equal(rxSummary.entryMachine?.id, "m-entry");
 
@@ -1150,7 +1150,7 @@ test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, pri
   assert.equal(nginxLoopbackPublic.label, "出口：本机直出");
   assert.equal(nginxLoopbackPublic.isDefaultDirect, true);
 
-  // 2. Pure {"inbound":[tag]} rule beats earlier partial split rule and catch-all {}
+  // 2. The inbound rule handles remaining traffic after earlier partial rules.
   const rules = [
     {
       id: "r-disabled",
@@ -1209,10 +1209,10 @@ test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, pri
     machines,
   );
   assert.equal(natSummary.kind, "nat_tunnel");
-  assert.equal(natSummary.label, "出口 → 落地：中国移动 (HY2)");
+  assert.equal(natSummary.label, "出口：中国移动-hy2（经 中国移动 · HY2）（部分流量另走）");
   assert.equal(natSummary.targetMachine?.id, "m-nat");
 
-  // 3. Fallback to catch-all {} when no inbound-specific rule matches
+  // 3. The catch-all handles remaining traffic after the domain-only rule.
   const catchAllSummary = resolveInboundRouteSummary(
     { id: "inb-other", machine_id: "m-entry", tag: "hy2-main" },
     rules,
@@ -1221,7 +1221,7 @@ test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, pri
     machines,
   );
   assert.equal(catchAllSummary.kind, "outbound");
-  assert.equal(catchAllSummary.label, "出口：warp-out");
+  assert.equal(catchAllSummary.label, "出口：warp-out（部分流量另走）");
 
   // 4. Block / reject / direct outbound resolution
   const blockSummary = resolveInboundRouteSummary(
@@ -1262,6 +1262,127 @@ test("resolveInboundRouteSummary handles tunnel receivers, rule specificity, pri
   assert.equal(trueDirectOutSummary.kind, "direct");
   assert.equal(trueDirectOutSummary.label, "出口：本机直出");
   assert.equal(trueDirectOutSummary.isDefaultDirect, false);
+});
+
+test("resolveInboundRouteSummary follows priority, creation time and ID for full matches", () => {
+  const inbound = { id: "in", machine_id: "m", tag: "hy2" };
+  const catchAll = {
+    id: "a-block", priority: 1, machine_id: "m", match_json: "{}",
+    outbound_tag: "block", enabled: true, created_at: "2026-12-01T00:00:00Z",
+  };
+  const direct = {
+    ...catchAll, id: "z-direct", priority: 100,
+    match_json: '{"inbound":["hy2"]}', outbound_tag: "direct",
+  };
+  const resolve = (rules: (typeof catchAll)[]) =>
+    resolveInboundRouteSummary(inbound, rules, [], [], []);
+
+  assert.equal(resolve([direct, catchAll]).rule?.id, catchAll.id);
+  assert.equal(resolve([direct, { ...catchAll, enabled: false }]).rule?.id, direct.id);
+  assert.equal(resolve([direct, { ...catchAll, machine_id: "other" }]).rule?.id, direct.id);
+  assert.equal(resolve([{ ...direct, priority: 1 }, catchAll]).rule?.id, catchAll.id);
+  assert.equal(resolve([
+    { ...direct, id: "0-direct", priority: 1, created_at: "2026-12-01T00:00:00.000001Z" },
+    catchAll,
+  ]).rule?.id, catchAll.id);
+});
+
+test("resolveInboundRouteSummary notes conditional rules only ahead of the first full match", () => {
+  const inbound = { id: "in", machine_id: "m", tag: "hy2" };
+  const conditional = {
+    id: "conditional", priority: 1, machine_id: "m", match_json: '{"domain_suffix":["example.com"]}',
+    outbound_tag: "block", enabled: true,
+  };
+  const full = {
+    ...conditional, id: "full", priority: 100, match_json: '{"inbound":"hy2"}', outbound_tag: "direct",
+  };
+  const resolve = (rules: (typeof conditional)[]) =>
+    resolveInboundRouteSummary(inbound, rules, [], [], []);
+
+  assert.equal(resolve([full, conditional]).label, "出口：本机直出（部分流量另走）");
+  assert.equal(resolve([full, conditional]).rule?.id, full.id);
+  assert.equal(resolve([full, { ...conditional, priority: 200 }]).label, "出口：本机直出");
+  assert.equal(resolve([
+    full, { ...conditional, match_json: '{"inbound":["other"],"ip_cidr":["192.0.2.0/24"]}' },
+  ]).label, "出口：本机直出");
+  assert.equal(resolve([{ ...conditional, match_json: '{"inbound":["hy2"],"ip_cidr":["192.0.2.0/24"]}' }]).isDefaultDirect, true);
+  assert.equal(resolve([conditional]).label, "出口：本机直出（部分流量另走）");
+});
+
+const matchNormalizationInbound = { id: "in", machine_id: "m", tag: "hy2" };
+const matchNormalizationRule = {
+  machine_id: "m", priority: 1, enabled: true, outbound_tag: "block",
+};
+
+for (const [name, match, outboundTag, expectedLabel] of [
+  ["empty rule_set array", { rule_set: [] }, "block", "阻断"],
+  ["null rule_set", { rule_set: null }, "block", "阻断"],
+  ["empty geosite array", { geosite: [] }, "block", "阻断"],
+  ["null geosite", { geosite: null }, "block", "阻断"],
+  ["empty geoip array", { geoip: [] }, "block", "阻断"],
+  ["null geoip", { geoip: null }, "block", "阻断"],
+  ["empty rule_set_urls object", { rule_set_urls: {} }, "block", "阻断"],
+  ["null rule_set_urls", { rule_set_urls: null }, "block", "阻断"],
+  ["unused rule_set_urls entries", { rule_set_urls: { custom: "https://example.com/custom.srs" } }, "block", "阻断"],
+  ["action overwritten by reject", { action: "route" }, "block", "阻断"],
+  ["action overwritten by route", { action: "reject" }, "direct", "本机直出"],
+  ["outbound deleted by reject", { outbound: "direct" }, "block", "阻断"],
+  ["outbound overwritten by route", { outbound: "block" }, "direct", "本机直出"],
+] as const) {
+  test(`resolveInboundRouteSummary treats ${name} like the center`, () => {
+    const rule = {
+      ...matchNormalizationRule, outbound_tag: outboundTag,
+      match_json: JSON.stringify({ inbound: ["hy2"], ...match }),
+    };
+    const summary = resolveInboundRouteSummary(matchNormalizationInbound, [rule], [], [], []);
+    assert.equal(summary.rule, rule);
+    assert.equal(summary.label, `出口：${expectedLabel}`);
+  });
+}
+
+for (const [name, matchJson] of [["blank", "  "], ["JSON null", " null "]] as const) {
+  test(`resolveInboundRouteSummary treats a ${name} match as a catch-all`, () => {
+    const rule = { ...matchNormalizationRule, match_json: matchJson };
+    const summary = resolveInboundRouteSummary(matchNormalizationInbound, [rule], [], [], []);
+    assert.equal(summary.label, "出口：阻断");
+  });
+}
+
+test("resolveInboundRouteSummary only removes valid, compiler-discarded match fields", () => {
+  for (const match of [
+    { rule_set: ["geosite-openai"], rule_set_urls: {} },
+    { geosite: "openai" },
+    { geoip: "private" },
+    { geoip: ["cn"] },
+    { domain_suffix: [] },
+    { domain: null },
+    { strategy: "" },
+    { rule_set: "" },
+    { geosite: [" "] },
+    { geoip: {} },
+    { rule_set_urls: { custom: " " } },
+  ]) {
+    const rule = { ...matchNormalizationRule, match_json: JSON.stringify({ inbound: ["hy2"], ...match }) };
+    const summary = resolveInboundRouteSummary(matchNormalizationInbound, [rule], [], [], []);
+    assert.equal(summary.label, "出口：本机直出（部分流量另走）", JSON.stringify(match));
+  }
+});
+
+test("resolveInboundRouteSummary adds the split notice only for an earlier different outbound", () => {
+  const conditional = {
+    ...matchNormalizationRule, match_json: '{"domain_suffix":["example.com"]}', outbound_tag: " direct ",
+  };
+  const full = {
+    ...matchNormalizationRule, match_json: '{"inbound":["hy2"]}', outbound_tag: "direct", priority: 100,
+  };
+  const different = { ...conditional, match_json: '{"ip_cidr":["192.0.2.0/24"]}', outbound_tag: "block", priority: 2 };
+  const resolve = (rules: (typeof conditional)[]) =>
+    resolveInboundRouteSummary(matchNormalizationInbound, rules, [], [], []).label;
+
+  assert.equal(resolve([conditional, full]), "出口：本机直出");
+  assert.equal(resolve([conditional]), "出口：本机直出");
+  assert.equal(resolve([conditional, { ...different, enabled: false }, full]), "出口：本机直出");
+  assert.equal(resolve([conditional, different, full]), "出口：本机直出（部分流量另走）");
 });
 
 test("resolveSuggestedNodeName picks target machine for NAT tunnel outbounds and entry machine otherwise", () => {

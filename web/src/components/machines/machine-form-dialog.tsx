@@ -191,7 +191,7 @@ export function MachineFormDialog({
     e.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
-      toast.error("请输入边缘节点名称");
+      toast.error("请输入边缘服务器名称");
       return;
     }
 
@@ -213,17 +213,17 @@ export function MachineFormDialog({
       };
       if (machine) {
         const updated = await api.machines.update(machine.id, payload);
-        toast.success(`边缘节点 ${updated.name} 已更新`);
+        toast.success(`边缘服务器 ${updated.name} 已更新`);
         onOpenChange(false);
         onUpdated(updated);
       } else {
         const created = await api.machines.create(payload);
-        toast.success(`边缘节点 ${created.name} 已创建`);
+        toast.success(`边缘服务器 ${created.name} 已创建`);
         onOpenChange(false);
         onCreated(created);
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存边缘节点失败");
+      toast.error(err instanceof Error ? err.message : "保存边缘服务器失败");
     } finally {
       setSubmitting(false);
     }
@@ -238,7 +238,7 @@ export function MachineFormDialog({
             <DialogDescription>
               {isEdit
                 ? "修改边缘服务器配置后将自动递增配置版本并下发增量同步。"
-                : "创建边缘服务器后将生成一次性接入密钥，用于一键安装边缘节点客户端。"}
+                : "创建边缘服务器后将生成一次性接入密钥，用于一键安装 Agent。"}
             </DialogDescription>
           </DialogHeader>
 
@@ -297,14 +297,14 @@ export function MachineFormDialog({
                   }}
                 >
                   <ToggleGroupItem value="public">公网直连（有独立公网 IP）</ToggleGroupItem>
-                  <ToggleGroupItem value="nat_reverse">NAT 反向中转（无公网 IP）</ToggleGroupItem>
+                  <ToggleGroupItem value="nat_reverse">无公网主机</ToggleGroupItem>
                 </ToggleGroup>
               </Field>
 
               {networkMode === "nat_reverse" && !isEdit ? (
                 <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3 text-xs">
                   <div className="text-muted-foreground">
-                    NAT 反向中转节点无需公网 443 分流，已自动设为「代理核心直接监听（回环端口）」，通过反向隧道与入口服务器对接。
+                    无公网主机无需公网 443 分流，已自动设为「代理核心直接监听（回环端口）」，通过反向隧道与公网入口对接。
                   </div>
                   <Collapsible
                     open={nat443OverrideOpen}
@@ -532,7 +532,7 @@ export function MachineFormDialog({
                   <ToggleGroupItem value="bbr_cake">抗拥堵低延迟（BBR + CAKE）</ToggleGroupItem>
                 </ToggleGroup>
                 <FieldDescription>
-                  免换内核、免重启，边缘节点按可用内存自动计算安全缓冲并原子回滚保护；若内核不支持 CAKE 会自动降级为 FQ。
+                  免换内核、免重启，边缘服务器按可用内存自动计算安全缓冲并原子回滚保护；若内核不支持 CAKE 会自动降级为 FQ。
                 </FieldDescription>
               </Field>
 
@@ -540,7 +540,7 @@ export function MachineFormDialog({
                 <FieldContent>
                   <FieldLabel htmlFor="machine-ops-ssh">允许远程运维终端与临时 SSH</FieldLabel>
                   <FieldDescription>
-                    仅连接本机安全回环 SSH（127.0.0.1:22），默认关闭；需与边缘节点本地环境开关同时开启才可建立会话。
+                    仅连接本机安全回环 SSH（127.0.0.1:22），默认关闭；需与边缘服务器本地环境开关同时开启才可建立会话。
                   </FieldDescription>
                 </FieldContent>
                 <Switch
@@ -562,7 +562,7 @@ export function MachineFormDialog({
               </Button>
               <Button type="submit" disabled={submitting}>
                 {submitting ? <Spinner data-icon="inline-start" /> : null}
-                {isEdit ? "保存修改" : "创建节点"}
+                {isEdit ? "保存修改" : "创建边缘服务器"}
               </Button>
             </DialogFooter>
           </form>

@@ -350,7 +350,7 @@ export function OutboundDialog({
           <DialogDescription>
             {isEdit
               ? "修改该边缘服务器的出口参数或前置链式转发。"
-              : "支持无公网主机一键回连出站，或创建 WARP、住宅代理、中继与策略组出站。"}
+              : "支持通过反向隧道从无公网主机出去，或创建 WARP、住宅代理、中继与策略组出站。"}
           </DialogDescription>
         </DialogHeader>
 
@@ -366,7 +366,7 @@ export function OutboundDialog({
               }`}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-medium">无公网主机回连出站</span>
+                <span className="text-sm font-medium">经反向隧道的出站</span>
                 {createMode === "nat_reverse" ? (
                   <Badge variant="default" className="text-[10px]">
                     当前模式
@@ -374,7 +374,7 @@ export function OutboundDialog({
                 ) : null}
               </div>
               <span className="text-xs text-muted-foreground">
-                自动建隧道 + 落地出站，主界面直接选 VLESS / Hysteria2 / Trojan
+                自动建隧道 + 出站，主界面直接选 VLESS / Hysteria2 / Trojan
               </span>
             </button>
 
@@ -414,7 +414,7 @@ export function OutboundDialog({
             defaultEntryMachineId={defaultMachineId}
             defaultTargetMachineId={defaultTargetMachineId}
             lockAutoCreate
-            submitLabel="创建回连隧道与出站"
+            submitLabel="创建反向隧道与出站"
             onCancel={() => onOpenChange(false)}
             onSaved={async (created) => {
               onOpenChange(false);
@@ -490,7 +490,7 @@ export function OutboundDialog({
                 </Field>
 
                 <Field>
-                  <FieldLabel htmlFor="outbound-tag">出站 Tag</FieldLabel>
+                  <FieldLabel htmlFor="outbound-tag">出站名称</FieldLabel>
                   <Input
                     id="outbound-tag"
                     value={tag}
@@ -1134,7 +1134,7 @@ export function OutboundDialog({
               (form.type === "selector" || form.type === "urltest") ? (
                 <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3">
                   <span className="text-xs font-medium text-muted-foreground">
-                    勾选候选出站 Tag（支持与手动附加 Tag 合并）
+                    勾选候选出站（也可以手动补充出站名称）
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {availableMachineTags.map((t) => (
@@ -1161,7 +1161,7 @@ export function OutboundDialog({
                   </div>
                   <Field>
                     <FieldLabel htmlFor="out-extra-tags">
-                      附加候选 Tag (逗号分隔，可选)
+                      附加候选出站名称（逗号分隔，可选）
                     </FieldLabel>
                     <Input
                       id="out-extra-tags"
@@ -1175,7 +1175,7 @@ export function OutboundDialog({
                   {form.type === "selector" ? (
                     <div className="grid gap-3 sm:grid-cols-2">
                       <Field>
-                        <FieldLabel htmlFor="out-sel-default">默认出站 Tag</FieldLabel>
+                        <FieldLabel htmlFor="out-sel-default">默认出站名称</FieldLabel>
                         <Input
                           id="out-sel-default"
                           value={form.selector_default}

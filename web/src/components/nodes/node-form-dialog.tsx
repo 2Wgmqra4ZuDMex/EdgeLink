@@ -76,7 +76,7 @@ export function NodeFormDialog({
   const customDirect = outbounds.find((out) => out.machine_id === selectedInbound?.machine_id && out.tag === "direct");
   const builtinDirect = "@builtin/direct";
   const outboundItems = [
-    { label: "不指定出口", value: "" },
+    { label: "按路由列表", value: "" },
     { label: "本机直出（内置）", value: builtinDirect },
     ...(customDirect?.enabled || outboundTag === "direct"
       ? [{ label: `direct（${customDirect?.type ?? "已删除"}）`, value: "direct" }]
@@ -112,7 +112,7 @@ export function NodeFormDialog({
 
   const entryMachineItems = useMemo(
     () => [
-      { label: "直连入站所属节点 (无中转)", value: "" },
+      { label: "直连入站所在的边缘服务器", value: "" },
       ...machines.map((m) => ({
         label: `${m.name}${m.public_ip ? ` (${m.public_ip})` : ""}`,
         value: m.id,
@@ -183,7 +183,7 @@ export function NodeFormDialog({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
-      toast.error("请输入节点名称");
+      toast.error("请输入线路名称");
       return;
     }
     if (!inboundId) {
@@ -191,7 +191,7 @@ export function NodeFormDialog({
       return;
     }
     if (!serverAddr.trim()) {
-      toast.error("请输入连接地址 (server_addr)");
+      toast.error("请输入连接地址");
       return;
     }
     const port = Number(serverPort);
@@ -230,15 +230,15 @@ export function NodeFormDialog({
       };
       if (node) {
         await api.nodes.update(node.id, payload);
-        toast.success(`节点 ${payload.name} 已更新`);
+        toast.success(`订阅线路 ${payload.name} 已更新`);
       } else {
         await api.nodes.create(payload);
-        toast.success(`节点 ${payload.name} 已创建`);
+        toast.success(`订阅线路 ${payload.name} 已创建`);
       }
       onOpenChange(false);
       onSaved();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存节点失败");
+      toast.error(err instanceof Error ? err.message : "保存订阅线路失败");
     } finally {
       setSubmitting(false);
     }
@@ -248,9 +248,9 @@ export function NodeFormDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>{isEdit ? "编辑代理节点" : "新增代理节点"}</DialogTitle>
+          <DialogTitle>{isEdit ? "编辑订阅线路" : "新增订阅线路"}</DialogTitle>
           <DialogDescription>
-            节点定义用户订阅中展示的连接端点、倍率及可选中转入口。
+            设置订阅线路的连接地址、流量倍率和可选的公网入口。
           </DialogDescription>
         </DialogHeader>
 
@@ -258,7 +258,7 @@ export function NodeFormDialog({
           <FieldGroup>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field>
-                <FieldLabel htmlFor="node-name">节点名称</FieldLabel>
+                <FieldLabel htmlFor="node-name">线路名称</FieldLabel>
                 <Input
                   id="node-name"
                   value={name}
@@ -311,12 +311,12 @@ export function NodeFormDialog({
                     </SelectGroup>
                   </SelectContent>
                 </Select>
-                <FieldDescription>同一 HY2 入站下的节点必须全部选择出口，或全部留空。</FieldDescription>
+                <FieldDescription>选了以后，这条线路固定从这里出去，优先于路由列表。同一个 HY2 入站下的线路要么全部指定出口，要么全部不指定。</FieldDescription>
               </Field>
             )}
 
             <Field>
-              <FieldLabel htmlFor="node-entry-machine">中转入口边缘节点 (可选)</FieldLabel>
+              <FieldLabel htmlFor="node-entry-machine">公网入口（可选）</FieldLabel>
               <Select
                 items={entryMachineItems}
                 value={entryMachineId}
@@ -336,7 +336,7 @@ export function NodeFormDialog({
                 </SelectContent>
               </Select>
               <FieldDescription>
-                针对无公网 IP 出口节点可选择公网边缘节点作为中转入口。
+                入站在无公网主机上时，可以指定公网入口。
               </FieldDescription>
             </Field>
 
@@ -376,7 +376,7 @@ export function NodeFormDialog({
                 />
               </Field>
               <Field>
-                <FieldLabel htmlFor="node-host">Host Header (可选)</FieldLabel>
+                <FieldLabel htmlFor="node-host">Host（可选）</FieldLabel>
                 <Input
                   id="node-host"
                   value={hostHeader}
@@ -388,7 +388,7 @@ export function NodeFormDialog({
 
             <div className="grid gap-4 sm:grid-cols-3">
               <Field>
-                <FieldLabel htmlFor="node-rate">计费倍率 (Rate)</FieldLabel>
+                <FieldLabel htmlFor="node-rate">流量倍率</FieldLabel>
                 <Input
                   id="node-rate"
                   type="number"
@@ -465,7 +465,7 @@ export function NodeFormDialog({
             </Button>
             <Button type="submit" disabled={submitting}>
               {submitting ? <Spinner data-icon="inline-start" /> : null}
-              {isEdit ? "保存节点" : "创建节点"}
+              {isEdit ? "保存订阅线路" : "创建订阅线路"}
             </Button>
           </DialogFooter>
         </form>

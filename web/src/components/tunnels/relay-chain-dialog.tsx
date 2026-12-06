@@ -93,7 +93,7 @@ const CHAIN_MODE_OPTIONS: {
   {
     value: "edgelink_machine",
     title: "边缘服务器中转落地",
-    desc: "入口边缘服务器 → 另一台边缘服务器入站",
+    desc: "公网入口 → 另一台边缘服务器入站",
   },
   {
     value: "reverse_tunnel",
@@ -474,7 +474,7 @@ export function RelayChainDialog({
             新建中转与多跳链路
           </DialogTitle>
           <DialogDescription>
-            可视化编排入口边缘服务器、可选中转跳点、落地目标与分流策略，先预演编译再安全下发（支持失败自动回滚）。
+            可视化编排公网入口、可选中转跳点、落地目标与分流策略，先预演编译再安全下发（支持失败自动回滚）。
           </DialogDescription>
         </DialogHeader>
 
@@ -524,11 +524,11 @@ export function RelayChainDialog({
 
           {/* Section 2: Entry Machine & Detour Hops */}
           <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-4">
-            <div className="text-sm font-medium">2. 入口边缘服务器与中转跳点</div>
+            <div className="text-sm font-medium">2. 公网入口与中转跳点</div>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field>
                 <FieldLabel htmlFor="chain-entry-machine">
-                  入口边缘服务器
+                  公网入口
                 </FieldLabel>
                 <Select
                   items={machineItems}
@@ -538,7 +538,7 @@ export function RelayChainDialog({
                   }}
                 >
                   <SelectTrigger id="chain-entry-machine" className="w-full">
-                    <SelectValue placeholder="选择入口边缘服务器" />
+                    <SelectValue placeholder="选择公网入口" />
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
                     <SelectGroup>
@@ -591,9 +591,9 @@ export function RelayChainDialog({
             {entryInbounds.length === 0 ? (
               <Alert>
                 <AlertCircleIcon />
-                <AlertTitle>入口边缘服务器暂无已启用的入站</AlertTitle>
+                <AlertTitle>公网入口暂无已启用的入站</AlertTitle>
                 <AlertDescription>
-                  中心节点仍会下发出站与路由规则，但将跳过订阅线路创建与用户组绑定（若需对外提供订阅线路，请先在入口节点添加入站）。
+                  中心节点仍会下发出站与路由规则，但将跳过订阅线路创建与用户组绑定（若需对外提供订阅线路，请先在公网入口添加入站）。
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -686,7 +686,7 @@ export function RelayChainDialog({
                         onValueChange={(v) => updateHop(idx, { outbound_id: v ?? "" })}
                       >
                         <SelectTrigger className="w-full">
-                          <SelectValue placeholder="选择入口服务器上的已有出站" />
+                          <SelectValue placeholder="选择公网入口上的已有出站" />
                         </SelectTrigger>
                         <SelectContent alignItemWithTrigger={false}>
                           <SelectGroup>
@@ -1224,7 +1224,7 @@ export function RelayChainDialog({
               <div className="flex flex-col gap-3">
                 <Field>
                   <FieldLabel htmlFor="chain-reverse-tunnel">
-                    选择入口边缘服务器的反向隧道
+                    选择公网入口的反向隧道
                   </FieldLabel>
                   <Select
                     items={reverseTunnelItems}
@@ -1238,7 +1238,7 @@ export function RelayChainDialog({
                       className="w-full"
                       disabled={availableEntryTunnels.length === 0}
                     >
-                      <SelectValue placeholder="当前入口边缘服务器暂无已启用的反向隧道" />
+                      <SelectValue placeholder="当前公网入口暂无已启用的反向隧道" />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
                       <SelectGroup>
@@ -1454,7 +1454,7 @@ export function RelayChainDialog({
             <div className="grid gap-3 border-t pt-3 sm:grid-cols-3">
               <Field>
                 <FieldLabel htmlFor="chain-outbound-tag">
-                  落地出站 Tag (可选)
+                  落地出站名称（可选）
                 </FieldLabel>
                 <Input
                   id="chain-outbound-tag"

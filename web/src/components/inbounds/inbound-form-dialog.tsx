@@ -1183,11 +1183,11 @@ export function InboundFormDialog({
       return;
     }
     if (natBlocked) {
-      toast.error("请先为该无公网服务器配置公网回连出站，或切换到公网入口服务器创建入站");
+      toast.error("请先为该无公网主机配置经反向隧道的出站，或切换到公网入口创建入站");
       return;
     }
     if (!tag.trim()) {
-      toast.error("请输入入站标识 (Tag)");
+      toast.error("请输入入站名称");
       return;
     }
     const port = Number(listenPort);
@@ -1358,7 +1358,7 @@ export function InboundFormDialog({
 
                 {!natBlocked ? (
                   <Field>
-                    <FieldLabel htmlFor="inbound-tag">入站标识 (Tag)</FieldLabel>
+                    <FieldLabel htmlFor="inbound-tag">入站名称</FieldLabel>
                     <Input
                       id="inbound-tag"
                       value={tag}
@@ -1376,10 +1376,10 @@ export function InboundFormDialog({
               {!isEdit && isNATMachine ? (
                 natBoundItems.length === 0 ? (
                   <Alert variant="destructive">
-                    <AlertTitle>该无公网服务器尚未绑定公网回连隧道</AlertTitle>
+                    <AlertTitle>该无公网主机尚未绑定反向隧道</AlertTitle>
                     <AlertDescription className="flex flex-col gap-2 text-xs">
                       <span>
-                        无公网服务器无法直接对客户端监听公网端口。请先在「出站」页为该服务器配置一条无公网回连隧道，再在对应的公网入口服务器上创建入站。
+                        无公网主机无法直接对客户端监听公网端口。请先在「出站」页为无公网主机配置一条反向隧道，再在对应的公网入口上创建入站。
                       </span>
                       <div>
                         <Button
@@ -1401,10 +1401,10 @@ export function InboundFormDialog({
                 ) : (
                   <div className="flex flex-col gap-2">
                     <Alert>
-                      <AlertTitle>已检测到该无公网服务器已绑定公网入口</AlertTitle>
+                      <AlertTitle>已检测到该无公网主机已绑定公网入口</AlertTitle>
                       <AlertDescription className="flex flex-col gap-2 text-xs">
                         <span>
-                          客户端入站应创建在公网入口服务器上，并将「出口去向」指向该无公网回连出站。
+                          请在公网入口上创建客户端入站，并选择经反向隧道的出站。
                         </span>
                         <div className="flex flex-wrap gap-2">
                           {natBoundItems.map((item) => (
@@ -1436,10 +1436,10 @@ export function InboundFormDialog({
                         render={<Button type="button" variant="outline" size="xs" />}
                       >
                         <ChevronDownIcon data-icon="inline-start" />
-                        高级：仍在本机创建回环接应入站 (127.0.0.1)
+                        高级：仍在本机创建隧道专用入站 (127.0.0.1)
                       </CollapsibleTrigger>
                       <CollapsibleContent className="mt-2 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                        仅在需要手动绑定或替换底层回环接应入站时使用；常规场景请直接点击上方按钮切换到公网入口服务器。
+                        仅在需要手动绑定或替换隧道专用入站时使用；常规场景请直接点击上方按钮切换到公网入口。
                       </CollapsibleContent>
                     </Collapsible>
                   </div>
@@ -1508,7 +1508,7 @@ export function InboundFormDialog({
                     </ToggleGroup>
                     {protocol === "hysteria2" ? (
                       <FieldDescription>
-                        Hysteria2 基于 QUIC 协议必须启用 TLS 证书（留空不选证书时，边缘节点将自动使用默认自签证书）。
+                        Hysteria2 基于 QUIC 协议必须启用 TLS 证书（留空不选证书时，边缘服务器将自动使用默认自签证书）。
                       </FieldDescription>
                     ) : null}
                   </Field>
@@ -1761,7 +1761,7 @@ export function InboundFormDialog({
                             placeholder="例如: 20000-40000 或 20000-30000,40000-50000"
                           />
                           <FieldDescription>
-                            边缘节点将自动配置 nftables/iptables UDP 转发，并在客户端订阅中自动生效。
+                            边缘服务器将自动配置 nftables/iptables UDP 转发，并在客户端订阅中自动生效。
                           </FieldDescription>
                         </Field>
                         <Field>
@@ -1833,7 +1833,7 @@ export function InboundFormDialog({
 
                   {!isEdit && !allowAdvancedNatLoopback && !isNATMachine ? (
                     <Field>
-                      <FieldLabel htmlFor="inbound-route-outbound">出口去向（自动写入路由列表）</FieldLabel>
+                      <FieldLabel htmlFor="inbound-route-outbound">出站（自动写入路由列表）</FieldLabel>
                       <div className="flex items-center gap-2">
                         <Select
                           items={outboundSelectItems}
@@ -1865,7 +1865,7 @@ export function InboundFormDialog({
                         </Button>
                       </div>
                       <FieldDescription>
-                        创建入站时自动生成「入站 → 出站」路由规则；选择 NAT 回连出站即可通过公网入口中转落地。
+                        创建入站时自动生成「入站 → 出站」路由规则；选择经反向隧道的出站即可从无公网主机出去。
                       </FieldDescription>
                     </Field>
                   ) : null}
@@ -1961,7 +1961,7 @@ export function InboundFormDialog({
                   <Field orientation="horizontal">
                     <FieldContent>
                       <FieldLabel htmlFor="inbound-enabled">启用此入站</FieldLabel>
-                      <FieldDescription>关闭后将从边缘节点 sing-box 配置中移除。</FieldDescription>
+                      <FieldDescription>关闭后将从边缘服务器 sing-box 配置中移除。</FieldDescription>
                     </FieldContent>
                     <Switch
                       id="inbound-enabled"

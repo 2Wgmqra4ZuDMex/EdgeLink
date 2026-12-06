@@ -293,7 +293,7 @@ export function MachinesPage() {
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">边缘服务器</h1>
           <p className="text-sm text-muted-foreground">
-            管理接入中心节点的边缘服务器、443 共存策略、DNS 与配置同步。
+            接入中心的边缘服务器：在线状态、配置同步、升级和远程维护。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -318,14 +318,14 @@ export function MachinesPage() {
             }}
           >
             <PlusIcon data-icon="inline-start" />
-            新增边缘节点
+            新增边缘服务器
           </Button>
         </div>
       </div>
 
       <Card>
         <CardHeader>
-          <CardTitle>节点列表</CardTitle>
+          <CardTitle>边缘服务器</CardTitle>
           <CardDescription>共 {machines.length} 台边缘服务器</CardDescription>
         </CardHeader>
         <CardContent>
@@ -340,9 +340,9 @@ export function MachinesPage() {
                 <EmptyMedia variant="icon">
                   <ServerIcon />
                 </EmptyMedia>
-                <EmptyTitle>暂无边缘节点</EmptyTitle>
+                <EmptyTitle>暂无边缘服务器</EmptyTitle>
                 <EmptyDescription>
-                  新增边缘节点以获取安装命令与一次性接入密钥。
+                  新增边缘服务器以获取安装命令与一次性接入密钥。
                 </EmptyDescription>
               </EmptyHeader>
               <EmptyContent className="flex flex-wrap justify-center gap-2">
@@ -363,7 +363,7 @@ export function MachinesPage() {
                   }}
                 >
                   <PlusIcon data-icon="inline-start" />
-                  新增边缘节点
+                  新增边缘服务器
                 </Button>
               </EmptyContent>
             </Empty>
@@ -410,7 +410,7 @@ export function MachinesPage() {
                         <div className="flex flex-col gap-0.5">
                           <span>{m.region || "—"}</span>
                           <span className="font-mono text-xs text-muted-foreground">
-                            {m.public_ip || "NAT / 无公网 IP"}
+                            {m.public_ip || "无公网 IP"}
                           </span>
                         </div>
                       </TableCell>
@@ -442,7 +442,7 @@ export function MachinesPage() {
                                   variant="outline"
                                   className="border-amber-500/50 text-amber-600 dark:text-amber-400"
                                 >
-                                  未绑定公网隧道
+                                  还没有反向隧道
                                 </Badge>
                                 <Button
                                   variant="outline"
@@ -468,7 +468,7 @@ export function MachinesPage() {
                                     ? formatTunnelStateText(tun, live)
                                     : "已停用";
                                   const prefix = tun.enabled
-                                    ? "已回连"
+                                    ? "反向隧道"
                                     : "隧道已停用";
                                   const isConnected =
                                     tun.enabled &&
@@ -544,7 +544,7 @@ export function MachinesPage() {
                             title={
                               opsReady
                                 ? "打开网页运维终端"
-                                : "需要节点在线且开启按需反向运维 SSH"
+                                : "需要边缘服务器在线且开启按需反向运维 SSH"
                             }
                             onClick={() => setTerminalMachine(m)}
                           >
@@ -558,7 +558,7 @@ export function MachinesPage() {
                             title={
                               opsReady
                                 ? "创建临时反向 SSH 隧道"
-                                : "需要节点在线且开启按需反向运维 SSH"
+                                : "需要边缘服务器在线且开启按需反向运维 SSH"
                             }
                             onClick={() => setReverseSSHMachine(m)}
                           >
@@ -574,7 +574,7 @@ export function MachinesPage() {
                             }}
                           >
                             <ActivityIcon data-icon="inline-start" />
-                            遥测
+                            状态
                           </Button>
                           <Button
                             variant="outline"
@@ -679,7 +679,7 @@ export function MachinesPage() {
       >
         <SheetContent className="sm:max-w-lg">
           <SheetHeader>
-            <SheetTitle>节点遥测与运维 ({inspecting?.name ?? ""})</SheetTitle>
+            <SheetTitle>边缘服务器运行状态与维护 ({inspecting?.name ?? ""})</SheetTitle>
             <SheetDescription>
               由 edgelink-agent 上报的运行状态、本地 DNS / 隧道状态与运维审计日志。
             </SheetDescription>
@@ -695,7 +695,7 @@ export function MachinesPage() {
                 }}
               >
                 <TabsList className="w-full">
-                  <TabsTrigger value="telemetry">遥测与控制</TabsTrigger>
+                  <TabsTrigger value="telemetry">运行状态与控制</TabsTrigger>
                   <TabsTrigger value="audit">运维审计日志</TabsTrigger>
                 </TabsList>
 
@@ -708,7 +708,7 @@ export function MachinesPage() {
                   ) : null}
 
                   <div className="flex flex-col gap-2">
-                    <h3 className="font-medium">实时遥测</h3>
+                    <h3 className="font-medium">实时状态</h3>
                     <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
                       <span className="text-muted-foreground">sing-box 存活</span>
                       <span>{telemetry.singbox_alive ? "运行中" : "未运行 / 未知"}</span>
@@ -803,7 +803,7 @@ export function MachinesPage() {
                   <Separator />
 
                   <div className="flex flex-col gap-2">
-                    <h3 className="font-medium">节点能力信息</h3>
+                    <h3 className="font-medium">边缘服务器能力信息</h3>
                     <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
                       <span className="text-muted-foreground">主机名</span>
                       <span className="truncate">{caps.hostname || "—"}</span>
@@ -905,7 +905,7 @@ export function MachinesPage() {
                     </div>
                     {!inspecting.ops_ssh_enabled ? (
                       <p className="text-xs text-muted-foreground">
-                        当前节点未开启「允许按需反向运维 SSH」，请在编辑节点中开启后再发起会话。
+                        当前边缘服务器未开启「允许按需反向运维 SSH」，请在编辑边缘服务器中开启后再发起会话。
                       </p>
                     ) : null}
                   </div>
@@ -1003,7 +1003,7 @@ export function MachinesPage() {
           }
         }}
         title="删除边缘服务器"
-        description={`确认删除边缘服务器「${deleting?.name ?? ""}」吗？该节点关联的入站、逻辑节点与 WebSocket 会话将被断开或级联清理。`}
+        description={`确认删除边缘服务器「${deleting?.name ?? ""}」吗？该边缘服务器关联的入站、订阅线路与 WebSocket 会话将被断开或级联清理。`}
         confirmLabel="确认删除"
         pending={deletePending}
         onConfirm={handleDelete}

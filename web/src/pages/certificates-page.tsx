@@ -231,7 +231,7 @@ export function CertificatesPage() {
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">证书与域名</h1>
           <p className="text-sm text-muted-foreground">
-            中心节点集中管理多域名 DNS-01 自动签发、自动续期与按需最小化加密下发（参考 Certimate 架构）。
+            集中申请、续期证书，并自动下发到用到它的边缘服务器。
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => void loadAll()}>
@@ -244,7 +244,7 @@ export function CertificatesPage() {
         <InfoIcon />
         <AlertTitle>按需最小化自动下发已启用</AlertTitle>
         <AlertDescription>
-          API Token 与部署密钥仅在中心节点加密保存，永不下发至无关边缘服务器；在「协议与线路」选中任意证书后，对应边缘服务器将自动收到证书与私钥并在续签后热重载。
+          API Token 与部署密钥仅在中心节点加密保存，永不下发至无关边缘服务器；在「入站」选中任意证书后，对应边缘服务器将自动收到证书与私钥并在续签后热重载。
         </AlertDescription>
       </Alert>
 
@@ -552,7 +552,7 @@ export function CertificatesPage() {
                     </EmptyMedia>
                     <EmptyTitle>暂无显式分发目标</EmptyTitle>
                     <EmptyDescription>
-                      已在「协议与线路」关联证书的边缘服务器会自动接收同步；若需推送至云平台、SSH 主机、Webhook 或本地路径可在此新增。
+                      已在「入站」关联证书的边缘服务器会自动接收同步；若需推送至云平台、SSH 主机、Webhook 或本地路径可在此新增。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>

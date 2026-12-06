@@ -83,7 +83,7 @@ export function NodesGroupsPage() {
       setOutbounds(outboundList);
       setReverseTunnels(tunnelList);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "加载节点与用户组数据失败");
+      toast.error(err instanceof Error ? err.message : "加载订阅线路与用户组数据失败");
     } finally {
       setLoading(false);
     }
@@ -109,11 +109,11 @@ export function NodesGroupsPage() {
     setDeleteNodePending(true);
     try {
       await api.nodes.delete(deletingNode.id);
-      toast.success(`节点 ${deletingNode.name} 已删除`);
+      toast.success(`订阅线路 ${deletingNode.name} 已删除`);
       setDeletingNode(null);
       await loadAll();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除节点失败");
+      toast.error(err instanceof Error ? err.message : "删除订阅线路失败");
     } finally {
       setDeleteNodePending(false);
     }
@@ -140,9 +140,9 @@ export function NodesGroupsPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">节点与用户组</h1>
+          <h1 className="text-xl font-semibold tracking-tight">订阅线路与用户组</h1>
           <p className="text-sm text-muted-foreground">
-            配置订阅对外发布的代理节点，并通过授权矩阵控制用户组可见的节点集合。
+            配置订阅对外发布的订阅线路，并通过授权矩阵控制用户组可见的订阅线路。
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => void loadAll()}>
@@ -153,7 +153,7 @@ export function NodesGroupsPage() {
 
       <Tabs defaultValue="nodes">
         <TabsList>
-          <TabsTrigger value="nodes">代理节点 ({nodes.length})</TabsTrigger>
+          <TabsTrigger value="nodes">订阅线路 ({nodes.length})</TabsTrigger>
           <TabsTrigger value="groups">用户组与授权矩阵 ({groups.length})</TabsTrigger>
         </TabsList>
 
@@ -161,8 +161,8 @@ export function NodesGroupsPage() {
           <Card>
             <CardHeader className="flex flex-row items-center justify-between gap-4">
               <div className="flex flex-col gap-1">
-                <CardTitle>代理节点列表</CardTitle>
-                <CardDescription>面向客户端订阅渲染的纯节点列表</CardDescription>
+                <CardTitle>订阅线路列表</CardTitle>
+                <CardDescription>发布到客户端订阅的线路</CardDescription>
               </div>
               <Button
                 size="sm"
@@ -173,7 +173,7 @@ export function NodesGroupsPage() {
                 }}
               >
                 <PlusIcon data-icon="inline-start" />
-                新增节点
+                新增订阅线路
               </Button>
             </CardHeader>
             <CardContent>
@@ -188,11 +188,11 @@ export function NodesGroupsPage() {
                     <EmptyMedia variant="icon">
                       <NetworkIcon />
                     </EmptyMedia>
-                    <EmptyTitle>暂无代理节点</EmptyTitle>
+                    <EmptyTitle>暂无订阅线路</EmptyTitle>
                     <EmptyDescription>
                       {inbounds.length === 0
-                        ? "请先创建入站配置，再绑定代理节点。"
-                        : "创建一个代理节点以纳入订阅输出与用户组授权。"}
+                        ? "请先创建入站配置，再绑定订阅线路。"
+                        : "创建一个订阅线路以纳入订阅输出与用户组授权。"}
                     </EmptyDescription>
                   </EmptyHeader>
                   {inbounds.length > 0 ? (
@@ -205,7 +205,7 @@ export function NodesGroupsPage() {
                         }}
                       >
                         <PlusIcon data-icon="inline-start" />
-                        新增节点
+                        新增订阅线路
                       </Button>
                     </EmptyContent>
                   ) : null}
@@ -256,7 +256,7 @@ export function NodesGroupsPage() {
                               </span>
                               {entryName ? (
                                 <span className="text-xs text-muted-foreground">
-                                  中转入口: {entryName}
+                                  公网入口: {entryName}
                                 </span>
                               ) : null}
                             </div>
@@ -307,7 +307,7 @@ export function NodesGroupsPage() {
             <CardHeader className="flex flex-row items-center justify-between gap-4">
               <div className="flex flex-col gap-1">
                 <CardTitle>用户组管理</CardTitle>
-                <CardDescription>配置用户组默认配额并为每组分配可访问的代理节点</CardDescription>
+                <CardDescription>配置用户组默认配额并为每组分配可访问的订阅线路</CardDescription>
               </div>
               <Button
                 size="sm"
@@ -333,7 +333,7 @@ export function NodesGroupsPage() {
                       <UsersIcon />
                     </EmptyMedia>
                     <EmptyTitle>暂无用户组</EmptyTitle>
-                    <EmptyDescription>创建用户组以设定默认流量额度并关联授权节点。</EmptyDescription>
+                    <EmptyDescription>创建用户组以设定默认流量额度并关联授权线路。</EmptyDescription>
                   </EmptyHeader>
                   <EmptyContent>
                     <Button
@@ -392,7 +392,7 @@ export function NodesGroupsPage() {
                               onClick={() => setMatrixGroup(group)}
                             >
                               <GridIcon data-icon="inline-start" />
-                              授权节点
+                              授权线路
                             </Button>
                             <Button
                               variant="ghost"
@@ -457,8 +457,8 @@ export function NodesGroupsPage() {
             setDeletingNode(null);
           }
         }}
-        title="删除代理节点"
-        description={`确认删除节点「${deletingNode?.name ?? ""}」吗？`}
+        title="删除订阅线路"
+        description={`确认删除订阅线路「${deletingNode?.name ?? ""}」吗？`}
         confirmLabel="确认删除"
         pending={deleteNodePending}
         onConfirm={handleDeleteNode}

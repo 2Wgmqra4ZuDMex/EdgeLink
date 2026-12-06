@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
   RouteIcon,
-  ShieldCheckIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -21,7 +20,6 @@ import {
   CardContent,
   CardFooter,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import {
   Empty,
@@ -43,11 +41,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api-client";
 import { safeJsonParse } from "@/lib/format";
+import { compareRouteRules } from "@/lib/phase2-helpers";
 import { summarizeRouteMatchJSON } from "@/lib/phase3-helpers";
+import { resolveSubscriptionLineOutbound } from "@/lib/subscription-line-outbound";
 import type {
   ChainPresetsResponse,
   Inbound,
   Machine,
+  Node,
   Outbound,
   ReverseTunnel,
   RouteRule,
@@ -94,6 +95,9 @@ export function RoutesPage() {
 
   const [machines, setMachines] = useState<Machine[]>([]);
   const [inbounds, setInbounds] = useState<Inbound[]>([]);
+  const [nodes, setNodes] = useState<Node[]>([]);
+  const [nodesLoadFailed, setNodesLoadFailed] = useState(false);
+  const nodesRequestId = useRef(0);
   const [outbounds, setOutbounds] = useState<Outbound[]>([]);
   const [tunnels, setTunnels] = useState<ReverseTunnel[]>([]);
   const [routeRules, setRouteRules] = useState<RouteRule[]>([]);
@@ -114,6 +118,15 @@ export function RoutesPage() {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setNodes([]);
+    setNodesLoadFailed(false);
+    const requestId = ++nodesRequestId.current;
+    void api.nodes.list().catch(() => null).then((nodeList) => {
+      if (requestId === nodesRequestId.current) {
+        setNodes(nodeList ?? []);
+        setNodesLoadFailed(nodeList === null);
+      }
+    });
     try {
       const [mList, inbList, outList, ruleList, tunList, presetRes] =
         await Promise.all([
@@ -159,16 +172,27 @@ export function RoutesPage() {
       machineFilter === "all"
         ? routeRules
         : routeRules.filter((r) => r.machine_id === machineFilter);
-    return base.slice().sort((a, b) => {
-      if (a.priority !== b.priority) {
-        return a.priority - b.priority;
-      }
-      if (a.created_at !== b.created_at) {
-        return a.created_at < b.created_at ? -1 : 1;
-      }
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
+    return base.slice().sort(compareRouteRules);
   }, [routeRules, machineFilter]);
+
+  const lineRoutes = useMemo(() => {
+    const inboundMap = new Map(inbounds.map((inbound) => [inbound.id, inbound]));
+    return nodes.flatMap((line) => {
+      const inbound = inboundMap.get(line.inbound_id);
+      if (
+        !line.outbound_tag?.trim() || !inbound?.enabled || inbound.protocol !== "hysteria2" ||
+        (machineFilter !== "all" && inbound.machine_id !== machineFilter)
+      ) {
+        return [];
+      }
+      const machineName = machineMap.get(inbound.machine_id)?.name || inbound.machine_id;
+      return [{ line, inbound, machineName }];
+    }).sort((a, b) =>
+      a.machineName.localeCompare(b.machineName, "zh-CN") ||
+      a.inbound.tag.localeCompare(b.inbound.tag, "zh-CN") ||
+      a.line.name.localeCompare(b.line.name, "zh-CN"),
+    );
+  }, [inbounds, nodes, machineMap, machineFilter]);
 
   const handleMachineFilterChange = (nextVal: string | null) => {
     const next = nextVal || "all";
@@ -224,10 +248,10 @@ export function RoutesPage() {
     await withRulePending(rule.id, async () => {
       try {
         await api.routeRules.update(rule.id, { outbound_tag: nextOutboundTag });
-        toast.success(`已将规则目标出站切换为 ${nextOutboundTag}`);
+        toast.success(`已将规则出站切换为 ${nextOutboundTag}`);
         await loadAll();
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "切换目标出站失败");
+        toast.error(err instanceof Error ? err.message : "切换出站失败");
       }
     });
   };
@@ -255,8 +279,16 @@ export function RoutesPage() {
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">路由列表</h1>
           <p className="text-sm text-muted-foreground">
-            管理各边缘服务器的流量分发规则，支持按入站、规则集、域名或端口导向目标出站。
+            决定每个入站的流量从哪个出站出去。订阅线路自己指定了出口的，也会列在这里。
           </p>
+          <p className="text-xs text-muted-foreground">
+            每台服务器的第一条规则是系统自带的域名识别，不需要管。
+          </p>
+          {nodesLoadFailed ? (
+            <p className="text-xs text-muted-foreground" role="status">
+              订阅线路读取失败，由线路决定的出口暂时没有显示。
+            </p>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -305,31 +337,61 @@ export function RoutesPage() {
         </div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {/* Pinned #0 Built-in Sniff Card */}
-          <Card className="border-dashed bg-muted/20">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Badge variant="secondary" className="font-mono">
-                    #0
-                  </Badge>
-                  <Badge variant="outline">系统内置</Badge>
-                </div>
-                <ShieldCheckIcon className="size-4 text-muted-foreground" />
-              </div>
-              <CardTitle className="pt-1 text-base">
-                域名嗅探 (sniff)
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="flex flex-1 flex-col justify-between gap-3 text-xs text-muted-foreground">
-              <p className="leading-relaxed">
-                中心节点在编译下发配置时自动注入首条域名嗅探规则，用于跨机转发保留目标域名，并确保最终 DNS 在落地边缘服务器本机解析。
-              </p>
-              <div className="rounded-md border border-dashed bg-background/70 px-2.5 py-1.5 font-mono text-[11px]">
-                action: &quot;sniff&quot; · 自动注入 · 只读
-              </div>
-            </CardContent>
-          </Card>
+          {lineRoutes.map(({ line, inbound, machineName }) => {
+            const outbound = resolveSubscriptionLineOutbound(
+              line, inbound, outbounds, tunnels, machines, routeRules,
+            );
+            return (
+              <Card key={line.id}>
+                <CardHeader className="pb-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="secondary">{machineName}</Badge>
+                    <Badge variant="outline">由订阅线路决定</Badge>
+                  </div>
+                </CardHeader>
+                <CardContent className="flex flex-1 flex-col gap-3">
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      匹配条件
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        入站: {inbound.tag}
+                      </Badge>
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        线路: {line.name}
+                      </Badge>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      出口
+                    </span>
+                    <div className="flex min-h-7 flex-wrap items-center gap-x-1.5 gap-y-0.5 wrap-anywhere">
+                      <span className={outbound.kind === "unavailable" ? "text-destructive" : undefined}>
+                        {outbound.label}
+                      </span>
+                      {outbound.detail ? (
+                        <span className="text-xs text-muted-foreground">{outbound.detail}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                </CardContent>
+                <CardFooter className="flex items-center justify-between gap-2 border-t pt-3">
+                  <span className="text-xs text-muted-foreground">优先于下面的规则</span>
+                  <Button
+                    className="px-0 underline"
+                    variant="link"
+                    size="sm"
+                    nativeButton={false}
+                    render={<Link to={`/inbounds?machine=${encodeURIComponent(inbound.machine_id)}`} />}
+                  >
+                    去入站页修改
+                  </Button>
+                </CardFooter>
+              </Card>
+            );
+          })}
 
           {filteredRouteRules.map((rule) => {
             const machine = machineMap.get(rule.machine_id);
@@ -399,7 +461,7 @@ export function RoutesPage() {
 
                   <div className="flex flex-col gap-1.5">
                     <span className="text-[11px] font-medium text-muted-foreground">
-                      目标出站
+                      出站
                     </span>
                     <Select
                       items={outboundItems}
@@ -462,7 +524,7 @@ export function RoutesPage() {
                     </EmptyMedia>
                     <EmptyTitle>暂无自定义路由规则</EmptyTitle>
                     <EmptyDescription>
-                      创建规则即可将指定入站、域名或规则集流量导向本机直出、无公网回连出站或其它代理出口。
+                      创建规则即可将指定入站、域名或规则集流量导向本机直出、经反向隧道的出站或其他代理出站。
                     </EmptyDescription>
                   </EmptyHeader>
                   <EmptyContent>

@@ -81,13 +81,13 @@ export const TUNNEL_TRANSPORT_CARDS: {
     value: "wss_yamux",
     title: "HTTPS/WSS 伪装隧道（推荐跨境）",
     description:
-      "伪装成标准 HTTPS 长连接，可藏在入口机 Nginx 443 站点后，已针对高延迟链路优化 8 MiB 流控窗口，同时承载 TCP 与 UDP。",
+      "伪装成标准 HTTPS 长连接，可藏在公网入口 Nginx 443 站点后，已针对高延迟链路优化 8 MiB 流控窗口，同时承载 TCP 与 UDP。",
   },
   {
     value: "quic_mux",
     title: "HY2 级高速 QUIC 隧道（BBR / Brutal，推荐主力）",
     description:
-      "内置 Hysteria 2 同源 BBR / Brutal 拥塞控制与可选 Salamander 混淆，支持多节点共用单个入口 UDP 端口；搭配内层明文 VLESS 性能最佳。",
+      "内置 Hysteria 2 同源 BBR / Brutal 拥塞控制与可选 Salamander 混淆，支持多台无公网主机共用单个入口 UDP 端口；搭配内层明文 VLESS 性能最佳。",
   },
   {
     value: "wireguard",
@@ -919,7 +919,7 @@ export function NatTunnelOrchestrationForm({
         (o) => o.machine_id === entryMachineId && o.tag === desiredTag,
       );
       if (duplicate) {
-        toast.error(`入口服务器已存在同名出站 Tag「${desiredTag}」，请换一个名称`);
+        toast.error(`公网入口已存在同名出站「${desiredTag}」，请换一个名称`);
         return;
       }
     }
@@ -1000,9 +1000,9 @@ export function NatTunnelOrchestrationForm({
       <FieldGroup>
         <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3">
           <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-            <span>回连方向</span>
+            <span>连接方向</span>
             <Badge variant="outline" className="text-[11px]">
-              无公网落地机
+              无公网主机
             </Badge>
             <ArrowRightIcon className="size-3.5" />
             <Badge variant="secondary" className="text-[11px]">
@@ -1011,7 +1011,7 @@ export function NatTunnelOrchestrationForm({
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field>
-              <FieldLabel htmlFor="tunnel-target">无公网落地机</FieldLabel>
+              <FieldLabel htmlFor="tunnel-target">无公网主机</FieldLabel>
               <Select
                 items={targetMachineItems}
                 value={targetMachineId}
@@ -1040,7 +1040,7 @@ export function NatTunnelOrchestrationForm({
                 }}
               >
                 <SelectTrigger id="tunnel-target" className="w-full">
-                  <SelectValue placeholder="选择无公网 NAT 落地机" />
+                  <SelectValue placeholder="选择无公网主机" />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
                   <SelectGroup>
@@ -1070,7 +1070,7 @@ export function NatTunnelOrchestrationForm({
                 }}
               >
                 <SelectTrigger id="tunnel-entry" className="w-full">
-                  <SelectValue placeholder="选择公网入口服务器" />
+                  <SelectValue placeholder="选择公网入口" />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
                   <SelectGroup>
@@ -1088,7 +1088,7 @@ export function NatTunnelOrchestrationForm({
 
         {showAutoTargetUI ? (
           <Field>
-            <FieldLabel>内层落地协议</FieldLabel>
+            <FieldLabel>内层协议</FieldLabel>
             <div className="grid gap-2 sm:grid-cols-3">
               {INNER_PROTOCOL_CARDS.map((item) => {
                 const active = innerProtocol === item.value;
@@ -1134,7 +1134,7 @@ export function NatTunnelOrchestrationForm({
 
           {showAutoOutboundUI ? (
             <Field>
-              <FieldLabel htmlFor="tunnel-outbound-tag">入口出站 Tag</FieldLabel>
+              <FieldLabel htmlFor="tunnel-outbound-tag">公网入口出站名称</FieldLabel>
               <Input
                 id="tunnel-outbound-tag"
                 value={entryOutboundTag}
@@ -1236,7 +1236,7 @@ export function NatTunnelOrchestrationForm({
               </Select>
             ) : (
               <div className="rounded-md border border-dashed bg-background px-3 py-2 text-xs text-muted-foreground">
-                该入口服务器暂无启用的 Nginx 443 站点，可在下方直接填写连接地址或于高级参数关闭 Nginx 443 复用。
+                该公网入口暂无启用的 Nginx 443 站点，可在下方直接填写连接地址或于高级参数关闭 Nginx 443 复用。
               </div>
             )}
           </Field>
@@ -1327,7 +1327,7 @@ export function NatTunnelOrchestrationForm({
           />
           {portHoppingConflict ? (
             <p className="text-xs text-destructive">
-              端口 :{currentUdpPort} 与入口节点 Hysteria2 入站「{portHoppingConflict.inboundTag}」的监听/跳跃范围（{portHoppingConflict.rangeText}）冲突，请更换端口。
+              端口 :{currentUdpPort} 与公网入口 Hysteria2 入站「{portHoppingConflict.inboundTag}」的监听/跳跃范围（{portHoppingConflict.rangeText}）冲突，请更换端口。
             </p>
           ) : null}
           {transport === "quic_mux" && reusableQuicInfo ? (
@@ -1352,7 +1352,7 @@ export function NatTunnelOrchestrationForm({
                   );
                 }}
               >
-                {`复用已有 QUIC 端口 :${reusableQuicInfo.port}（多节点共用 1 个公网 UDP 端口，免开新防火墙）`}
+                {`复用已有 QUIC 端口 :${reusableQuicInfo.port}（多台无公网主机共用 1 个公网 UDP 端口，免开新防火墙）`}
               </Button>
             </div>
           ) : null}
@@ -1390,7 +1390,7 @@ export function NatTunnelOrchestrationForm({
               <FieldGroup className="grid gap-3 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="tunnel-up-mbps">
-                    无公网机上行 Mbps（客户端下载）
+                    无公网主机上行 Mbps（客户端下载）
                   </FieldLabel>
                   <Input
                     id="tunnel-up-mbps"
@@ -1407,7 +1407,7 @@ export function NatTunnelOrchestrationForm({
 
                 <Field>
                   <FieldLabel htmlFor="tunnel-down-mbps">
-                    入口机下行 Mbps（客户端上传）
+                    公网入口下行 Mbps（客户端上传）
                   </FieldLabel>
                   <Input
                     id="tunnel-down-mbps"
@@ -1513,10 +1513,10 @@ export function NatTunnelOrchestrationForm({
                 <Field orientation="horizontal">
                   <FieldContent>
                     <FieldLabel htmlFor="tunnel-auto-target">
-                      自动创建无公网落地接应入站
+                      自动创建隧道专用入站
                     </FieldLabel>
                     <FieldDescription>
-                      自动在无公网机生成 127.0.0.1 回环接应入站，避免手动预先建入站。
+                      自动在无公网主机生成 127.0.0.1 隧道专用入站，避免手动预先建入站。
                     </FieldDescription>
                   </FieldContent>
                   <Switch
@@ -1582,14 +1582,14 @@ export function NatTunnelOrchestrationForm({
 
             {!showAutoTargetUI ? (
               <Field>
-                <FieldLabel htmlFor="tunnel-inbound">目标节点入站配置</FieldLabel>
+                <FieldLabel htmlFor="tunnel-inbound">无公网主机的入站配置</FieldLabel>
                 <Select
                   items={targetInboundItems}
                   value={targetInboundId}
                   onValueChange={(v) => setTargetInboundId(v ?? "")}
                 >
                   <SelectTrigger id="tunnel-inbound" className="w-full">
-                    <SelectValue placeholder="选择目标节点上的代理入站" />
+                    <SelectValue placeholder="选择无公网主机上的代理入站" />
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
                     <SelectGroup>
@@ -1653,7 +1653,7 @@ export function NatTunnelOrchestrationForm({
 
             {transport === "quic_mux" ? (
               <Field>
-                <FieldLabel htmlFor="tunnel-quic-bind-addr">入口边缘服务器监听地址</FieldLabel>
+                <FieldLabel htmlFor="tunnel-quic-bind-addr">公网入口监听地址</FieldLabel>
                 <Input
                   id="tunnel-quic-bind-addr"
                   value={entryBindAddr}
@@ -1673,7 +1673,7 @@ export function NatTunnelOrchestrationForm({
                 <Field orientation="horizontal">
                   <FieldContent>
                     <FieldLabel htmlFor="tunnel-behind-nginx">
-                      藏在入口机已有 Nginx 443 伪装站后
+                      藏在公网入口已有 Nginx 443 伪装站后
                     </FieldLabel>
                     <FieldDescription>
                       由 Nginx 443 站点接管外网 TLS 握手并反代至本机回环端口。
@@ -1796,7 +1796,7 @@ export function ReverseTunnelDialog({
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑反向隧道" : "新建反向隧道"}</DialogTitle>
           <DialogDescription>
-            配置无公网落地机主动回连公网入口的数据面加密隧道，密钥由中心节点自动生成下发。
+            配置无公网主机主动回连公网入口的数据面加密隧道，密钥由中心节点自动生成下发。
           </DialogDescription>
         </DialogHeader>
 

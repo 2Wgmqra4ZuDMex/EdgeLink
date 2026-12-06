@@ -1,30 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
-  ArrowRightIcon,
-  GitForkIcon,
+  ChevronDownIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
-  SplitIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { OutboundDialog } from "@/components/tunnels/outbound-dialog";
 import { ReverseTunnelDialog } from "@/components/tunnels/reverse-tunnel-dialog";
-import { formatShortOutboundProto } from "@/components/tunnels/route-rule-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import {
-  Empty,
-  EmptyContent,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Select,
   SelectContent,
@@ -43,7 +32,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api-client";
 import { safeJsonParse } from "@/lib/format";
 import {
@@ -80,11 +68,67 @@ function TunnelStatusBadge({ status }: { status: string }) {
   }
 }
 
+function TunnelStatus({ tunnel, live }: { tunnel: ReverseTunnel; live?: TunnelTelemetry }) {
+  const status = tunnel.status_reason ? tunnel.status : live?.status || tunnel.status;
+  const latency = live && live.latency_ms > 0 ? live.latency_ms : tunnel.latency_ms;
+
+  return (
+    <div className="flex flex-col gap-0.5">
+      <div className="flex items-center gap-2">
+        <TunnelStatusBadge status={status} />
+        <span className="font-mono text-xs text-muted-foreground">
+          {latency > 0 ? `${latency} ms` : "—"}
+        </span>
+      </div>
+      {tunnel.status_reason ? (
+        <span className="max-w-64 whitespace-normal break-words text-xs text-destructive">
+          {tunnel.status_reason}
+        </span>
+      ) : live?.last_error ? (
+        <span className="max-w-48 truncate text-[11px] text-destructive">
+          {live.last_error}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function TunnelDetails({ tunnel, targetInbound }: { tunnel: ReverseTunnel; targetInbound?: Inbound }) {
+  return (
+    <dl className="flex flex-wrap gap-x-6 gap-y-3 text-xs">
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">隧道名称</dt>
+        <dd>{tunnel.name}</dd>
+      </div>
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">连接地址</dt>
+        <dd className="font-mono">{tunnel.entry_listen_endpoint}</dd>
+      </div>
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">传输方式与协议</dt>
+        <dd className="flex flex-wrap gap-1">
+          <Badge variant="outline">{formatTunnelTransportLabel(tunnel.transport)}</Badge>
+          <Badge variant="secondary">{formatTunnelProtocolsLabel(tunnel.protocols)}</Badge>
+          {tunnel.transport === "wss_yamux" && isLoopbackTunnelBindAddr(tunnel.entry_bind_addr) ? (
+            <Badge variant="secondary">Nginx 443 隐藏路径</Badge>
+          ) : null}
+        </dd>
+      </div>
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">本地端口 → 隧道专用入站</dt>
+        <dd>
+          <code>127.0.0.1:{tunnel.entry_local_port}</code> →{" "}
+          {targetInbound ? `${targetInbound.tag} (:${targetInbound.listen_port})` : "—"}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
 export function OutboundsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState<"outbounds" | "tunnels">(() =>
-    searchParams.get("tab") === "tunnels" ? "tunnels" : "outbounds",
-  );
+  const autoExpandTunnels = searchParams.get("tab") === "tunnels";
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [machineFilter, setMachineFilter] = useState(
     () => searchParams.get("machine") || "all",
   );
@@ -121,10 +165,8 @@ export function OutboundsPage() {
   );
   const [tunnelDeletePending, setTunnelDeletePending] = useState(false);
 
-  // Sync tab & machine filter from URL query params
+  // Sync the machine filter from the URL.
   useEffect(() => {
-    const paramTab = searchParams.get("tab");
-    setActiveTab(paramTab === "tunnels" ? "tunnels" : "outbounds");
     const paramMachine = searchParams.get("machine") || "all";
     setMachineFilter(paramMachine);
   }, [searchParams]);
@@ -220,16 +262,25 @@ export function OutboundsPage() {
     [outbounds, tunnels, machineFilter],
   );
 
-  const filteredTunnels = useMemo(() => {
-    if (machineFilter === "all") {
-      return tunnels;
+  const tunnelByOutbound = useMemo(() => {
+    const matches = new Map<string, ReverseTunnel>();
+    for (const outbound of outbounds) {
+      const tunnel = findReverseTunnelForOutbound(outbound, tunnels);
+      if (tunnel) {
+        matches.set(outbound.id, tunnel);
+      }
     }
-    return tunnels.filter(
-      (t) =>
-        t.entry_machine_id === machineFilter ||
-        t.target_machine_id === machineFilter,
+    return matches;
+  }, [outbounds, tunnels]);
+
+  const tunnelsWithoutOutbound = useMemo(() => {
+    const matched = new Set([...tunnelByOutbound.values()].map((tunnel) => tunnel.id));
+    return tunnels.filter((tunnel) =>
+      !matched.has(tunnel.id) &&
+      (machineFilter === "all" || tunnel.entry_machine_id === machineFilter ||
+        tunnel.target_machine_id === machineFilter),
     );
-  }, [tunnels, machineFilter]);
+  }, [tunnels, tunnelByOutbound, machineFilter]);
 
   const handleMachineFilterChange = (nextVal: string | null) => {
     const next = nextVal || "all";
@@ -239,18 +290,6 @@ export function OutboundsPage() {
       nextParams.delete("machine");
     } else {
       nextParams.set("machine", next);
-    }
-    setSearchParams(nextParams, { replace: true });
-  };
-
-  const handleTabChange = (nextTab: string) => {
-    const resolved = nextTab === "tunnels" ? "tunnels" : "outbounds";
-    setActiveTab(resolved);
-    const nextParams = new URLSearchParams(searchParams);
-    if (resolved === "tunnels") {
-      nextParams.set("tab", "tunnels");
-    } else {
-      nextParams.delete("tab");
     }
     setSearchParams(nextParams, { replace: true });
   };
@@ -309,17 +348,67 @@ export function OutboundsPage() {
     }
   };
 
+  const tunnelDirection = (tunnel: ReverseTunnel) => {
+    const target = machineMap.get(tunnel.target_machine_id)?.name || tunnel.target_machine_id;
+    const entry = machineMap.get(tunnel.entry_machine_id)?.name || tunnel.entry_machine_id;
+    return `${target} → ${entry}`;
+  };
+
+  const renderTunnelDetailsToggle = (rowKey: string) => {
+    const expanded = expandedRows[rowKey] ?? autoExpandTunnels;
+    return (
+      <Button
+        variant="outline"
+        size="xs"
+        aria-expanded={expanded}
+        onClick={() => setExpandedRows((prev) => ({
+          ...prev,
+          [rowKey]: !(prev[rowKey] ?? autoExpandTunnels),
+        }))}
+      >
+        隧道详情
+        <ChevronDownIcon className={expanded ? "rotate-180" : undefined} data-icon="inline-end" />
+      </Button>
+    );
+  };
+
+  const renderTunnelActions = (tunnel: ReverseTunnel) => (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      <div className="flex items-center gap-1.5">
+        <span className="text-xs text-muted-foreground">隧道启用</span>
+        <Switch
+          checked={tunnel.enabled}
+          aria-label={`启用反向隧道 ${tunnel.name}`}
+          onCheckedChange={(checked) => void handleToggleTunnel(tunnel, Boolean(checked))}
+        />
+      </div>
+      <Button
+        variant="outline"
+        size="xs"
+        onClick={() => {
+          setEditingTunnel(tunnel);
+          setTunnelDialogOpen(true);
+        }}
+      >
+        编辑隧道
+      </Button>
+      <Button variant="destructive" size="xs" onClick={() => setDeletingTunnel(tunnel)}>
+        删除隧道
+      </Button>
+    </div>
+  );
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">出站</h1>
           <p className="text-sm text-muted-foreground">
-            统一管理边缘服务器出口路径、无公网主机回连出站与底层加密隧道。
+            流量离开边缘服务器的方式：本机直出、转给别的代理，或经反向隧道从无公网主机出去。
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           <Select
             items={filterItems}
             value={machineFilter}
@@ -343,247 +432,132 @@ export function OutboundsPage() {
             <RefreshCwIcon data-icon="inline-start" />
             刷新
           </Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              const isNatFilter = filteredMachine?.network_mode === "nat_reverse";
+              setEditingOutbound(null);
+              setOutboundDefaultMode(isNatFilter ? "nat_reverse" : "regular");
+              setOutboundDefaultTarget(isNatFilter ? machineFilter : undefined);
+              setOutboundDialogOpen(true);
+            }}
+          >
+            <PlusIcon data-icon="inline-start" />
+            新增出站
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setEditingTunnel(null);
+              setTunnelDialogOpen(true);
+            }}
+          >
+            <PlusIcon data-icon="inline-start" />
+            新建反向隧道
+          </Button>
         </div>
       </div>
 
-      <Tabs value={activeTab} onValueChange={handleTabChange}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <TabsList>
-            <TabsTrigger value="outbounds">
-              <SplitIcon data-icon="inline-start" />
-              出站列表 ({filteredOutbounds.length})
-            </TabsTrigger>
-            <TabsTrigger value="tunnels">
-              <GitForkIcon data-icon="inline-start" />
-              底层回连隧道 ({filteredTunnels.length})
-            </TabsTrigger>
-          </TabsList>
-
-          {activeTab === "outbounds" ? (
-            <Button
-              size="sm"
-              onClick={() => {
-                const isNatFilter =
-                  filteredMachine?.network_mode === "nat_reverse";
-                setEditingOutbound(null);
-                setOutboundDefaultMode(isNatFilter ? "nat_reverse" : "regular");
-                setOutboundDefaultTarget(isNatFilter ? machineFilter : undefined);
-                setOutboundDialogOpen(true);
-              }}
-            >
-              <PlusIcon data-icon="inline-start" />
-              新增出站
-            </Button>
+      <Card>
+        <CardContent className="pt-6">
+          {loading ? (
+            <div className="flex flex-col gap-3">
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+            </div>
           ) : (
-            <Button
-              size="sm"
-              onClick={() => {
-                setEditingTunnel(null);
-                setTunnelDialogOpen(true);
-              }}
-            >
-              <PlusIcon data-icon="inline-start" />
-              新建反向隧道
-            </Button>
-          )}
-        </div>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>出站名称</TableHead>
+                  <TableHead>边缘服务器</TableHead>
+                  <TableHead>怎么出去</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>启用</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow className="bg-muted/20 text-muted-foreground">
+                  <TableCell>
+                    <div className="font-medium text-foreground">本机直出</div>
+                    <div className="text-xs">系统自带</div>
+                  </TableCell>
+                  <TableCell>—</TableCell>
+                  <TableCell>—</TableCell>
+                  <TableCell>—</TableCell>
+                  <TableCell>—</TableCell>
+                  <TableCell className="text-right">—</TableCell>
+                </TableRow>
 
-        <TabsContent value="outbounds" className="pt-2">
-          <Card>
-            <CardContent className="pt-6">
-              {loading ? (
-                <div className="flex flex-col gap-3">
-                  <Skeleton className="h-10 w-full" />
-                  <Skeleton className="h-10 w-full" />
-                </div>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>出站 Tag</TableHead>
-                      <TableHead>所属边缘服务器</TableHead>
-                      <TableHead>类型与方向</TableHead>
-                      <TableHead>连接状态与详情</TableHead>
-                      <TableHead>启用</TableHead>
-                      <TableHead className="text-right">操作</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {/* Pinned read-only direct row */}
-                    <TableRow className="bg-muted/20">
-                      <TableCell>
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono font-medium">direct</span>
-                          <Badge variant="secondary">内置</Badge>
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-muted-foreground">
-                        {machineFilter === "all"
-                          ? "全部边缘服务器"
-                          : machineMap.get(machineFilter)?.name || machineFilter}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-1.5">
-                          <Badge variant="outline" className="font-mono">
-                            direct
-                          </Badge>
-                          <span className="text-xs text-muted-foreground">
-                            本机直出
-                          </span>
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="secondary">默认启用</Badge>
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        —
-                      </TableCell>
-                      <TableCell className="text-right text-xs text-muted-foreground">
-                        只读
-                      </TableCell>
-                    </TableRow>
+                {filteredOutbounds.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={6} className="py-6 text-center text-xs text-muted-foreground">
+                      当前筛选条件下暂无自定义出站，请点击右上角「新增出站」创建。
+                    </TableCell>
+                  </TableRow>
+                ) : null}
 
-                    {!loading && filteredOutbounds.length === 0 ? (
+                {filteredOutbounds.map((out) => {
+                  const machine = machineMap.get(out.machine_id);
+                  const detour = out.detour_outbound_id ? outboundMap.get(out.detour_outbound_id) : undefined;
+                  const tunnel = tunnelByOutbound.get(out.id);
+                  const rowKey = `outbound:${out.id}`;
+                  const expanded = expandedRows[rowKey] ?? autoExpandTunnels;
+
+                  return (
+                    <Fragment key={out.id}>
                       <TableRow>
-                        <TableCell
-                          colSpan={6}
-                          className="py-6 text-center text-xs text-muted-foreground"
-                        >
-                          {filteredMachine?.network_mode === "nat_reverse" &&
-                          filteredTunnels.length > 0 ? (
-                            <span>
-                              当前无公网落地机已有 {filteredTunnels.length}{" "}
-                              条底层回连隧道，但尚未创建对应的入口出站，请查看{" "}
-                              <button
-                                type="button"
-                                className="font-medium text-foreground underline underline-offset-4 hover:text-primary"
-                                onClick={() => handleTabChange("tunnels")}
-                              >
-                                底层回连隧道
-                              </button>
-                              。
-                            </span>
+                        <TableCell className="font-medium">{out.tag}</TableCell>
+                        <TableCell>{machine?.name || out.machine_id}</TableCell>
+                        <TableCell>
+                          {tunnel ? (
+                            <div className="flex flex-col gap-0.5">
+                              <span>经反向隧道</span>
+                              <span className="text-xs text-muted-foreground">{tunnelDirection(tunnel)}</span>
+                            </div>
                           ) : (
-                            <span>
-                              当前筛选条件下暂无自定义出站，请点击右上角「新增出站」创建。
-                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <Badge variant="outline" className="font-mono">{out.type}</Badge>
+                              <span className="text-xs text-muted-foreground">
+                                {isOutboundTrueDirect(out) ? "本机直出" : detour ? "链式前置" : "独立出站"}
+                              </span>
+                            </div>
                           )}
                         </TableCell>
-                      </TableRow>
-                    ) : null}
-
-                    {filteredOutbounds.map((out) => {
-                      const machine = machineMap.get(out.machine_id);
-                      const detour = out.detour_outbound_id
-                        ? outboundMap.get(out.detour_outbound_id)
-                        : undefined;
-                      const matchedTunnel = findReverseTunnelForOutbound(
-                        out,
-                        tunnels,
-                      );
-
-                      if (matchedTunnel) {
-                        const entryMachine = machineMap.get(
-                          matchedTunnel.entry_machine_id,
-                        );
-                        const targetMachine = machineMap.get(
-                          matchedTunnel.target_machine_id,
-                        );
-                        const targetInbound = inboundMap.get(
-                          matchedTunnel.target_inbound_id,
-                        );
-                        const live = liveTunnelTelemetryMap.get(
-                          matchedTunnel.id,
-                        );
-                        const effectiveStatus = matchedTunnel.status_reason
-                          ? matchedTunnel.status
-                          : live?.status || matchedTunnel.status;
-                        const effectiveLatency =
-                          live && live.latency_ms > 0
-                            ? live.latency_ms
-                            : matchedTunnel.latency_ms;
-                        const innerProto =
-                          out.type === "direct"
-                            ? targetInbound?.protocol ?? "隧道"
-                            : out.type;
-
-                        return (
-                          <TableRow key={out.id}>
-                            <TableCell className="font-mono font-medium">
-                              {out.tag}
-                            </TableCell>
-                            <TableCell>
-                              {machine?.name || out.machine_id}
-                            </TableCell>
-                            <TableCell>
-                              <div className="flex flex-col gap-1">
-                                <div className="flex flex-wrap items-center gap-1">
-                                  <Badge variant="outline">无公网回连</Badge>
-                                  <Badge
-                                    variant="secondary"
-                                    className="text-[11px]"
-                                  >
-                                    {formatTunnelTransportLabel(
-                                      matchedTunnel.transport,
-                                    )}
-                                  </Badge>
-                                  <Badge
-                                    variant="outline"
-                                    className="font-mono text-[11px]"
-                                  >
-                                    {formatShortOutboundProto(innerProto)}
-                                  </Badge>
-                                </div>
-                                <div className="flex items-center gap-1 text-xs text-muted-foreground">
-                                  <span>
-                                    {targetMachine?.name ||
-                                      matchedTunnel.target_machine_id}
-                                  </span>
-                                  <ArrowRightIcon className="size-3" />
-                                  <span>
-                                    {entryMachine?.name ||
-                                      matchedTunnel.entry_machine_id}
-                                  </span>
-                                  <span className="text-[11px]">
-                                    (无公网机 → 公网入口)
-                                  </span>
-                                </div>
-                              </div>
-                            </TableCell>
-                            <TableCell>
-                              <div className="flex flex-col gap-0.5">
-                                <div className="flex items-center gap-2">
-                                  <TunnelStatusBadge status={effectiveStatus} />
-                                  <span className="font-mono text-xs text-muted-foreground">
-                                    {effectiveLatency > 0
-                                      ? `${effectiveLatency} ms`
-                                      : "—"}
-                                  </span>
-                                </div>
-                                {matchedTunnel.status_reason ? (
-                                  <span className="max-w-64 whitespace-normal break-words text-xs text-destructive">
-                                    {matchedTunnel.status_reason}
-                                  </span>
-                                ) : live?.last_error ? (
-                                  <span className="max-w-48 truncate text-[11px] text-destructive">
-                                    {live.last_error}
-                                  </span>
-                                ) : null}
-                              </div>
-                            </TableCell>
-                            <TableCell>
-                              <Switch
-                                checked={out.enabled}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleOutbound(
-                                    out,
-                                    Boolean(checked),
-                                  )
-                                }
-                              />
-                            </TableCell>
-                            <TableCell className="text-right">
-                              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <TableCell>
+                          {tunnel ? (
+                            <TunnelStatus tunnel={tunnel} live={liveTunnelTelemetryMap.get(tunnel.id)} />
+                          ) : detour ? (
+                            <Badge variant="secondary" className="font-mono">{detour.tag}</Badge>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Switch
+                            checked={out.enabled}
+                            aria-label={`启用出站 ${out.tag}`}
+                            onCheckedChange={(checked) => void handleToggleOutbound(out, Boolean(checked))}
+                          />
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={`编辑出站 ${out.tag}`}
+                              onClick={() => {
+                                setEditingOutbound(out);
+                                setOutboundDialogOpen(true);
+                              }}
+                            >
+                              <PencilIcon />
+                            </Button>
+                            {tunnel ? (
+                              <>
+                                {renderTunnelDetailsToggle(rowKey)}
                                 <Button
                                   variant="outline"
                                   size="xs"
@@ -594,303 +568,73 @@ export function OutboundsPage() {
                                     />
                                   }
                                 >
-                                  去建入站
+                                  用它新建入站
                                 </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="xs"
-                                  onClick={() => {
-                                    setEditingTunnel(matchedTunnel);
-                                    setTunnelDialogOpen(true);
-                                  }}
-                                >
-                                  编辑隧道
-                                </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={`编辑出站 ${out.tag}`}
-                                  onClick={() => {
-                                    setEditingOutbound(out);
-                                    setOutboundDialogOpen(true);
-                                  }}
-                                >
-                                  <PencilIcon />
-                                </Button>
-                                <Button
-                                  variant="destructive"
-                                  size="icon-xs"
-                                  aria-label={`删除出站 ${out.tag}`}
-                                  onClick={() => setDeletingOutbound(out)}
-                                >
-                                  <Trash2Icon />
-                                </Button>
-                              </div>
-                            </TableCell>
-                          </TableRow>
-                        );
-                      }
-
-                      return (
-                        <TableRow key={out.id}>
-                          <TableCell className="font-mono font-medium">
-                            {out.tag}
-                          </TableCell>
-                          <TableCell>
-                            {machine?.name || out.machine_id}
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex items-center gap-1.5">
-                              <Badge variant="outline" className="font-mono">
-                                {out.type}
-                              </Badge>
-                              <span className="text-xs text-muted-foreground">
-                                {isOutboundTrueDirect(out)
-                                  ? "本机直出"
-                                  : detour
-                                    ? "链式前置"
-                                    : "独立出站"}
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            {detour ? (
-                              <Badge variant="secondary" className="font-mono">
-                                {detour.tag}
-                              </Badge>
-                            ) : (
-                              <span className="text-xs text-muted-foreground">
-                                —
-                              </span>
-                            )}
-                          </TableCell>
-                          <TableCell>
-                            <Switch
-                              checked={out.enabled}
-                              onCheckedChange={(checked) =>
-                                void handleToggleOutbound(out, Boolean(checked))
-                              }
-                            />
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <div className="flex items-center justify-end gap-1.5">
-                              <Button
-                                variant="ghost"
-                                size="icon-xs"
-                                aria-label={`编辑出站 ${out.tag}`}
-                                onClick={() => {
-                                  setEditingOutbound(out);
-                                  setOutboundDialogOpen(true);
-                                }}
-                              >
-                                <PencilIcon />
-                              </Button>
-                              <Button
-                                variant="destructive"
-                                size="icon-xs"
-                                aria-label={`删除出站 ${out.tag}`}
-                                onClick={() => setDeletingOutbound(out)}
-                              >
-                                <Trash2Icon />
-                              </Button>
+                              </>
+                            ) : null}
+                            <Button
+                              variant="destructive"
+                              size="icon-xs"
+                              aria-label={`删除出站 ${out.tag}`}
+                              onClick={() => setDeletingOutbound(out)}
+                            >
+                              <Trash2Icon />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                      {tunnel && expanded ? (
+                        <TableRow className="bg-muted/20">
+                          <TableCell colSpan={6} className="px-4 py-3 whitespace-normal">
+                            <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+                              <TunnelDetails tunnel={tunnel} targetInbound={inboundMap.get(tunnel.target_inbound_id)} />
+                              {renderTunnelActions(tunnel)}
                             </div>
                           </TableCell>
                         </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
+                      ) : null}
+                    </Fragment>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
 
-        <TabsContent value="tunnels" className="pt-2">
-          <Card>
-            <CardContent className="pt-6">
-              {loading ? (
-                <div className="flex flex-col gap-3">
-                  <Skeleton className="h-10 w-full" />
-                  <Skeleton className="h-10 w-full" />
+      {!loading && tunnelsWithoutOutbound.length > 0 ? (
+        <Card>
+          <CardHeader>
+            <CardTitle>还没有出站的反向隧道</CardTitle>
+          </CardHeader>
+          <CardContent className="divide-y">
+            {tunnelsWithoutOutbound.map((tunnel) => {
+              const rowKey = `tunnel:${tunnel.id}`;
+              const expanded = expandedRows[rowKey] ?? autoExpandTunnels;
+              return (
+                <div key={tunnel.id} className="py-3 first:pt-0 last:pb-0">
+                  <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                    <div className="flex min-w-40 flex-col gap-0.5">
+                      <span className="text-sm font-medium">{tunnel.name}</span>
+                      <span className="text-xs text-muted-foreground">{tunnelDirection(tunnel)}</span>
+                    </div>
+                    <div className="flex-1">
+                      <TunnelStatus tunnel={tunnel} live={liveTunnelTelemetryMap.get(tunnel.id)} />
+                    </div>
+                    {renderTunnelDetailsToggle(rowKey)}
+                    {renderTunnelActions(tunnel)}
+                  </div>
+                  {expanded ? (
+                    <div className="mt-3 rounded-md bg-muted/20 px-4 py-3">
+                      <TunnelDetails tunnel={tunnel} targetInbound={inboundMap.get(tunnel.target_inbound_id)} />
+                    </div>
+                  ) : null}
                 </div>
-              ) : filteredTunnels.length === 0 ? (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon">
-                      <GitForkIcon />
-                    </EmptyMedia>
-                    <EmptyTitle>暂无底层回连隧道</EmptyTitle>
-                    <EmptyDescription>
-                      创建反向隧道后，无公网落地机将主动向公网入口建立数据面加密连接。
-                    </EmptyDescription>
-                  </EmptyHeader>
-                  <EmptyContent>
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        setEditingTunnel(null);
-                        setTunnelDialogOpen(true);
-                      }}
-                    >
-                      <PlusIcon data-icon="inline-start" />
-                      新建反向隧道
-                    </Button>
-                  </EmptyContent>
-                </Empty>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>隧道名称</TableHead>
-                      <TableHead>回连方向</TableHead>
-                      <TableHead>传输协议 / 端点</TableHead>
-                      <TableHead>本地端口 / 目标入站</TableHead>
-                      <TableHead>连通性与延迟</TableHead>
-                      <TableHead>启用</TableHead>
-                      <TableHead className="text-right">操作</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredTunnels.map((tun) => {
-                      const entryMachine = machineMap.get(tun.entry_machine_id);
-                      const targetMachine = machineMap.get(tun.target_machine_id);
-                      const targetInbound = inboundMap.get(tun.target_inbound_id);
-                      const live = liveTunnelTelemetryMap.get(tun.id);
-                      const effectiveStatus = tun.status_reason ? tun.status : live?.status || tun.status;
-                      const effectiveLatency =
-                        live && live.latency_ms > 0
-                          ? live.latency_ms
-                          : tun.latency_ms;
-
-                      return (
-                        <TableRow key={tun.id}>
-                          <TableCell>
-                            <div className="flex flex-col gap-0.5">
-                              <span className="font-medium">{tun.name}</span>
-                              <span className="font-mono text-xs text-muted-foreground">
-                                {tun.id}
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex flex-col gap-0.5">
-                              <div className="flex items-center gap-1.5 text-xs">
-                                <Badge variant="secondary">
-                                  {targetMachine?.name || tun.target_machine_id}
-                                </Badge>
-                                <ArrowRightIcon className="size-3.5 text-muted-foreground" />
-                                <Badge variant="outline">
-                                  {entryMachine?.name || tun.entry_machine_id}
-                                </Badge>
-                              </div>
-                              <span className="text-[11px] text-muted-foreground">
-                                无公网机 → 公网入口
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex flex-col gap-1">
-                              <div className="flex flex-wrap items-center gap-1">
-                                <Badge variant="outline" className="w-fit">
-                                  {formatTunnelTransportLabel(tun.transport)}
-                                </Badge>
-                                <Badge
-                                  variant="secondary"
-                                  className="w-fit text-[10px]"
-                                >
-                                  {formatTunnelProtocolsLabel(tun.protocols)}
-                                </Badge>
-                                {tun.transport === "wss_yamux" &&
-                                isLoopbackTunnelBindAddr(tun.entry_bind_addr) ? (
-                                  <Badge
-                                    variant="secondary"
-                                    className="w-fit text-[10px]"
-                                  >
-                                    Nginx 443 隐藏路径
-                                  </Badge>
-                                ) : null}
-                              </div>
-                              <span className="font-mono text-xs text-muted-foreground">
-                                {tun.entry_listen_endpoint}
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex flex-col gap-0.5 text-xs">
-                              <span className="font-mono">
-                                127.0.0.1:{tun.entry_local_port}
-                              </span>
-                              <span className="text-muted-foreground">
-                                →{" "}
-                                {targetInbound
-                                  ? `${targetInbound.tag} (:${targetInbound.listen_port})`
-                                  : tun.target_inbound_id}
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex flex-col gap-0.5">
-                              <div className="flex items-center gap-2">
-                                <TunnelStatusBadge status={effectiveStatus} />
-                                <span className="font-mono text-xs text-muted-foreground">
-                                  {effectiveLatency > 0
-                                    ? `${effectiveLatency} ms`
-                                    : "—"}
-                                </span>
-                              </div>
-                              {tun.status_reason ? (
-                                <span className="max-w-64 whitespace-normal break-words text-xs text-destructive">
-                                  {tun.status_reason}
-                                </span>
-                              ) : null}
-                              {live?.last_error ? (
-                                <span className="max-w-48 truncate text-[11px] text-destructive">
-                                  {live.last_error}
-                                </span>
-                              ) : null}
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <Switch
-                              checked={tun.enabled}
-                              onCheckedChange={(checked) =>
-                                void handleToggleTunnel(tun, Boolean(checked))
-                              }
-                            />
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <div className="flex items-center justify-end gap-1.5">
-                              <Button
-                                variant="ghost"
-                                size="icon-xs"
-                                aria-label={`编辑 ${tun.name}`}
-                                onClick={() => {
-                                  setEditingTunnel(tun);
-                                  setTunnelDialogOpen(true);
-                                }}
-                              >
-                                <PencilIcon />
-                              </Button>
-                              <Button
-                                variant="destructive"
-                                size="icon-xs"
-                                aria-label={`删除 ${tun.name}`}
-                                onClick={() => setDeletingTunnel(tun)}
-                              >
-                                <Trash2Icon />
-                              </Button>
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
+              );
+            })}
+          </CardContent>
+        </Card>
+      ) : null}
 
       <OutboundDialog
         open={outboundDialogOpen}

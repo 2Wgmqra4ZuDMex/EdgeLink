@@ -111,7 +111,7 @@ export function GroupFormDialog({
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑用户组" : "新增用户组"}</DialogTitle>
           <DialogDescription>
-            定义用户组默认流量配额、重置周期以及可授权访问的代理节点集合。
+            定义用户组默认流量配额、重置周期以及可授权访问的订阅线路集合。
           </DialogDescription>
         </DialogHeader>
 

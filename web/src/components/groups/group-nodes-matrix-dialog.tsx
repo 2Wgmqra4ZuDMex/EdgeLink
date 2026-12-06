@@ -62,7 +62,7 @@ export function GroupNodesMatrixDialog({
       })
       .catch((err) => {
         if (active) {
-          toast.error(err instanceof Error ? err.message : "加载授权节点失败");
+          toast.error(err instanceof Error ? err.message : "加载授权线路失败");
         }
       })
       .finally(() => {
@@ -96,7 +96,7 @@ export function GroupNodesMatrixDialog({
     setSaving(true);
     try {
       await api.groups.setNodes(group.id, selectedIds);
-      toast.success(`用户组 ${group.name} 的节点授权矩阵已保存并触发同步`);
+      toast.success(`用户组 ${group.name} 的线路授权已保存并触发同步`);
       onClose();
       onSaved();
     } catch (err) {
@@ -117,9 +117,9 @@ export function GroupNodesMatrixDialog({
     >
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>节点授权矩阵 — {group?.name ?? ""}</DialogTitle>
+          <DialogTitle>线路授权 — {group?.name ?? ""}</DialogTitle>
           <DialogDescription>
-            勾选该用户组可访问的代理节点；保存后将自动下发关联边缘节点更新。
+            勾选该用户组可访问的订阅线路；保存后将自动下发关联边缘服务器更新。
           </DialogDescription>
         </DialogHeader>
 
@@ -132,15 +132,15 @@ export function GroupNodesMatrixDialog({
         ) : nodes.length === 0 ? (
           <Empty>
             <EmptyHeader>
-              <EmptyTitle>暂无可授权节点</EmptyTitle>
-              <EmptyDescription>请先在“节点管理”标签页创建至少一个代理节点。</EmptyDescription>
+              <EmptyTitle>暂无可授权线路</EmptyTitle>
+              <EmptyDescription>请先在「入站」页创建至少一个订阅线路。</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : (
           <div className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">
-                已选择 {selectedIds.length} / {nodes.length} 个节点
+                已选择 {selectedIds.length} / {nodes.length} 条线路
               </span>
               <div className="flex gap-2">
                 <Button
@@ -163,8 +163,8 @@ export function GroupNodesMatrixDialog({
             </div>
 
             <FieldSet>
-              <FieldLegend variant="label">可选代理节点列表</FieldLegend>
-              <FieldDescription>仅选中的节点会出现在该组用户的订阅与入站鉴权中。</FieldDescription>
+              <FieldLegend variant="label">可选订阅线路列表</FieldLegend>
+              <FieldDescription>仅选中的线路会出现在该组用户的订阅与入站鉴权中。</FieldDescription>
               <FieldGroup className="gap-3">
                 {nodes.map((node) => {
                   const checked = selectedSet.has(node.id);

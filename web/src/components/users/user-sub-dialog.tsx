@@ -69,9 +69,9 @@ export function UserSubDialog({
       >
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle>纯节点订阅链接 — {user?.username ?? ""}</DialogTitle>
+            <DialogTitle>订阅链接 — {user?.username ?? ""}</DialogTitle>
             <DialogDescription>
-              EdgeLink 仅输出纯代理节点列表，不包含客户端分流规则。
+              EdgeLink 仅输出订阅线路列表，不包含客户端分流规则。
             </DialogDescription>
           </DialogHeader>
 

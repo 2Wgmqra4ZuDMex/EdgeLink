@@ -375,10 +375,10 @@ export function AgentUpgradeDialog({
             <Field orientation="horizontal">
               <FieldContent>
                 <FieldLabel htmlFor="upgrade-proxy-center">
-                  通过中心服务器中转下载（适合国内/NAT 节点）
+                  通过中心服务器中转下载（适合国内边缘服务器或无公网主机）
                 </FieldLabel>
                 <FieldDescription>
-                  开启后由中心服务器拉取安装包并签发一次性加密令牌供边缘服务器下载，避免边缘节点直连 GitHub 失败。
+                  开启后由中心服务器拉取安装包并签发一次性加密令牌供边缘服务器下载，避免边缘服务器直连 GitHub 失败。
                 </FieldDescription>
               </FieldContent>
               <Switch

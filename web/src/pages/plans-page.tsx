@@ -256,7 +256,7 @@ export function PlansPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">套餐与前台 (Plans & Portal)</h1>
+          <h1 className="text-xl font-semibold tracking-tight">套餐与前台</h1>
           <p className="text-sm text-muted-foreground">
             管理可复用套餐模板与月度流量重置规则，并配置独立路径的用户自助前台及熟人注册口令。
           </p>
@@ -569,7 +569,7 @@ export function PlansPage() {
                       <FieldContent>
                         <FieldLabel htmlFor="portal-reg-enabled">允许自助注册</FieldLabel>
                         <FieldDescription>
-                          新注册账号将默认放入「待分配套餐 (系统默认)」隔离组，在管理员分配套餐前无法拉取订阅或查看节点。
+                          新注册账号将默认放入「待分配套餐 (系统默认)」隔离组，在管理员分配套餐前无法拉取订阅或查看订阅线路。
                         </FieldDescription>
                       </FieldContent>
                       <Switch

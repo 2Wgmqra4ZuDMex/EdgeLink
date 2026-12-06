@@ -157,9 +157,9 @@ export function OverviewPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">集群运行概览</h1>
+          <h1 className="text-xl font-semibold tracking-tight">概览</h1>
           <p className="text-sm text-muted-foreground">
-            中心节点实时聚合边缘节点健康度、配置同步漂移、协议入站与用户流量状态。
+            边缘服务器是否在线、配置是否同步，以及入站、证书、用户和流量的总体情况。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -194,9 +194,9 @@ export function OverviewPage() {
       {driftMachines.length > 0 ? (
         <Alert>
           <AlertTriangleIcon />
-          <AlertTitle>检测到 {driftMachines.length} 台边缘节点存在同步漂移或错误</AlertTitle>
+          <AlertTitle>{driftMachines.length} 台边缘服务器配置还没同步到位</AlertTitle>
           <AlertDescription>
-            {driftMachines.map((m) => m.name).join("、")} 尚未应用最新期望配置，请前往边缘节点页面排查。
+            {driftMachines.map((m) => m.name).join("、")}，请前往边缘服务器页面查看。
           </AlertDescription>
         </Alert>
       ) : null}
@@ -298,8 +298,8 @@ export function OverviewPage() {
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>边缘节点状态</CardTitle>
-            <CardDescription>实时 WebSocket 在线状态与期望配置同步版本</CardDescription>
+            <CardTitle>边缘服务器状态</CardTitle>
+            <CardDescription>在线状态，配置是否已同步</CardDescription>
           </CardHeader>
           <CardContent>
             {machines.length === 0 ? (
@@ -308,8 +308,8 @@ export function OverviewPage() {
                   <EmptyMedia variant="icon">
                     <ServerIcon />
                   </EmptyMedia>
-                  <EmptyTitle>暂无边缘节点</EmptyTitle>
-                  <EmptyDescription>添加一台边缘节点并运行安装脚本以接入集群。</EmptyDescription>
+                  <EmptyTitle>暂无边缘服务器</EmptyTitle>
+                  <EmptyDescription>添加一台边缘服务器并运行安装脚本以接入集群。</EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent>
                   <Button size="sm" nativeButton={false} render={<Link to="/wizard" />}>
@@ -322,7 +322,7 @@ export function OverviewPage() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>节点名称</TableHead>
+                    <TableHead>边缘服务器</TableHead>
                     <TableHead>区域 / IP</TableHead>
                     <TableHead>在线状态</TableHead>
                     <TableHead>同步状态</TableHead>
@@ -353,15 +353,15 @@ export function OverviewPage() {
           </CardContent>
           <CardFooter>
             <Button variant="outline" size="sm" nativeButton={false} render={<Link to="/machines" />}>
-              管理边缘节点
+              管理边缘服务器
             </Button>
           </CardFooter>
         </Card>
 
         <Card>
           <CardHeader>
-            <CardTitle>入站协议概览</CardTitle>
-            <CardDescription>已编译下发的 Phase 1 三件套入站分布</CardDescription>
+            <CardTitle>入站</CardTitle>
+            <CardDescription>各边缘服务器上的入站</CardDescription>
           </CardHeader>
           <CardContent>
             {inbounds.length === 0 ? (
@@ -378,8 +378,8 @@ export function OverviewPage() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Tag</TableHead>
-                    <TableHead>边缘节点</TableHead>
+                    <TableHead>入站名称</TableHead>
+                    <TableHead>边缘服务器</TableHead>
                     <TableHead>协议</TableHead>
                     <TableHead>监听</TableHead>
                   </TableRow>
@@ -424,7 +424,7 @@ export function OverviewPage() {
                   <ActivityIcon />
                 </EmptyMedia>
                 <EmptyTitle>暂无流量记录</EmptyTitle>
-                <EmptyDescription>边缘节点上报流量后将在此展示。</EmptyDescription>
+                <EmptyDescription>边缘服务器上报流量后将在此展示。</EmptyDescription>
               </EmptyHeader>
             </Empty>
           ) : (
@@ -433,7 +433,7 @@ export function OverviewPage() {
                 <TableRow>
                   <TableHead>用户</TableHead>
                   <TableHead>边缘服务器</TableHead>
-                  <TableHead>代理线路</TableHead>
+                  <TableHead>订阅线路</TableHead>
                   <TableHead>上行</TableHead>
                   <TableHead>下行</TableHead>
                   <TableHead>合计</TableHead>

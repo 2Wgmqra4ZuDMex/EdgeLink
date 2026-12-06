@@ -168,7 +168,7 @@ export function CertificateFormDialog({
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑 SSL 证书" : "申请 / 导入 SSL 证书"}</DialogTitle>
           <DialogDescription>
-            支持多域名独立证书或单证书多 SAN；签发后在「协议与线路」绑定即可自动下发至边缘服务器。
+            支持多域名独立证书或单证书多 SAN；签发后在「入站」绑定即可自动下发至边缘服务器。
           </DialogDescription>
         </DialogHeader>
 

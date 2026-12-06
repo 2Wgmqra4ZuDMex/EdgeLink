@@ -2236,7 +2236,7 @@ export function WizardPage() {
                         data-icon="inline-start"
                         className={`transition-transform ${natAdvancedOpen ? "rotate-180" : ""}`}
                       />
-                      高级选项：自定义出站 Tag 与路由匹配 JSON
+                      高级选项：自定义出站名称与路由匹配 JSON
                     </CollapsibleTrigger>
                     <CollapsibleContent className="grid gap-3 pt-2 sm:grid-cols-2">
                       <Field>

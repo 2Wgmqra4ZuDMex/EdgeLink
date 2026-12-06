@@ -297,7 +297,7 @@ export function MachineFormDialog({
                   }}
                 >
                   <ToggleGroupItem value="public">公网直连（有独立公网 IP）</ToggleGroupItem>
-                  <ToggleGroupItem value="nat_reverse">NAT 反向中转（无公网 IP）</ToggleGroupItem>
+                  <ToggleGroupItem value="nat_reverse">无公网主机</ToggleGroupItem>
                 </ToggleGroup>
               </Field>
 

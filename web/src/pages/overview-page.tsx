@@ -360,7 +360,7 @@ export function OverviewPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle>入站协议概览</CardTitle>
+            <CardTitle>入站</CardTitle>
             <CardDescription>各边缘服务器上的入站</CardDescription>
           </CardHeader>
           <CardContent>
@@ -378,7 +378,7 @@ export function OverviewPage() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Tag</TableHead>
+                    <TableHead>入站名称</TableHead>
                     <TableHead>边缘服务器</TableHead>
                     <TableHead>协议</TableHead>
                     <TableHead>监听</TableHead>

@@ -1513,10 +1513,10 @@ export function NatTunnelOrchestrationForm({
                 <Field orientation="horizontal">
                   <FieldContent>
                     <FieldLabel htmlFor="tunnel-auto-target">
-                      自动创建无公网落地接应入站
+                      自动创建隧道专用入站
                     </FieldLabel>
                     <FieldDescription>
-                      自动在无公网机生成 127.0.0.1 回环接应入站，避免手动预先建入站。
+                      自动在无公网主机生成 127.0.0.1 隧道专用入站，避免手动预先建入站。
                     </FieldDescription>
                   </FieldContent>
                   <Switch
@@ -1582,14 +1582,14 @@ export function NatTunnelOrchestrationForm({
 
             {!showAutoTargetUI ? (
               <Field>
-                <FieldLabel htmlFor="tunnel-inbound">目标节点入站配置</FieldLabel>
+                <FieldLabel htmlFor="tunnel-inbound">无公网主机的入站配置</FieldLabel>
                 <Select
                   items={targetInboundItems}
                   value={targetInboundId}
                   onValueChange={(v) => setTargetInboundId(v ?? "")}
                 >
                   <SelectTrigger id="tunnel-inbound" className="w-full">
-                    <SelectValue placeholder="选择目标节点上的代理入站" />
+                    <SelectValue placeholder="选择无公网主机上的代理入站" />
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
                     <SelectGroup>
@@ -1653,7 +1653,7 @@ export function NatTunnelOrchestrationForm({
 
             {transport === "quic_mux" ? (
               <Field>
-                <FieldLabel htmlFor="tunnel-quic-bind-addr">入口边缘服务器监听地址</FieldLabel>
+                <FieldLabel htmlFor="tunnel-quic-bind-addr">公网入口监听地址</FieldLabel>
                 <Input
                   id="tunnel-quic-bind-addr"
                   value={entryBindAddr}
@@ -1673,7 +1673,7 @@ export function NatTunnelOrchestrationForm({
                 <Field orientation="horizontal">
                   <FieldContent>
                     <FieldLabel htmlFor="tunnel-behind-nginx">
-                      藏在入口机已有 Nginx 443 伪装站后
+                      藏在公网入口已有 Nginx 443 伪装站后
                     </FieldLabel>
                     <FieldDescription>
                       由 Nginx 443 站点接管外网 TLS 握手并反代至本机回环端口。

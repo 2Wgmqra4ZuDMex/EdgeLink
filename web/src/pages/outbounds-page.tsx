@@ -324,11 +324,14 @@ export function OutboundsPage() {
 
   const renderTunnelActions = (tunnel: ReverseTunnel) => (
     <div className="flex flex-wrap items-center justify-end gap-2">
-      <Switch
-        checked={tunnel.enabled}
-        aria-label={`启用反向隧道 ${tunnel.name}`}
-        onCheckedChange={(checked) => void handleToggleTunnel(tunnel, Boolean(checked))}
-      />
+      <div className="flex items-center gap-1.5">
+        <span className="text-xs text-muted-foreground">隧道启用</span>
+        <Switch
+          checked={tunnel.enabled}
+          aria-label={`启用反向隧道 ${tunnel.name}`}
+          onCheckedChange={(checked) => void handleToggleTunnel(tunnel, Boolean(checked))}
+        />
+      </div>
       <Button
         variant="outline"
         size="xs"

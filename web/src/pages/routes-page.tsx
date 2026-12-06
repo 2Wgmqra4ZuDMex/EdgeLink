@@ -20,7 +20,6 @@ import {
   CardContent,
   CardFooter,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import {
   Empty,
@@ -337,25 +336,51 @@ export function RoutesPage() {
             );
             return (
               <Card key={line.id}>
-                <CardHeader className="flex flex-wrap items-center gap-1.5 pb-2">
-                  <Badge variant="secondary">{machineName}</Badge>
-                  <Badge variant="outline">由订阅线路决定</Badge>
+                <CardHeader className="pb-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="secondary">{machineName}</Badge>
+                    <Badge variant="outline">由订阅线路决定</Badge>
+                  </div>
                 </CardHeader>
-                <CardContent className="flex-1">
-                  <CardTitle className="text-sm leading-relaxed">
-                    入站 {inbound.tag} · 线路 {line.name} →{" "}
-                    <span className={outbound.kind === "unavailable" ? "text-destructive" : undefined}>
-                      {outbound.kind === "unavailable" ? outbound.label : `出站 ${outbound.label}`}
+                <CardContent className="flex flex-1 flex-col gap-3">
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      匹配条件
                     </span>
-                  </CardTitle>
+                    <div className="flex flex-wrap gap-1">
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        入站: {inbound.tag}
+                      </Badge>
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        线路: {line.name}
+                      </Badge>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      出口
+                    </span>
+                    <div className="flex min-h-7 flex-wrap items-center gap-x-1.5 gap-y-0.5 wrap-anywhere">
+                      <span className={outbound.kind === "unavailable" ? "text-destructive" : undefined}>
+                        {outbound.label}
+                      </span>
+                      {outbound.detail ? (
+                        <span className="text-xs text-muted-foreground">{outbound.detail}</span>
+                      ) : null}
+                    </div>
+                  </div>
                 </CardContent>
-                <CardFooter className="justify-end border-t pt-3">
-                  <Link
-                    className="text-sm font-medium underline underline-offset-4 hover:text-primary"
-                    to={`/inbounds?machine=${encodeURIComponent(inbound.machine_id)}`}
+                <CardFooter className="flex items-center justify-between gap-2 border-t pt-3">
+                  <span className="text-xs text-muted-foreground">优先于下面的规则</span>
+                  <Button
+                    className="px-0 underline"
+                    variant="link"
+                    size="sm"
+                    nativeButton={false}
+                    render={<Link to={`/inbounds?machine=${encodeURIComponent(inbound.machine_id)}`} />}
                   >
                     去入站页修改
-                  </Link>
+                  </Button>
                 </CardFooter>
               </Card>
             );

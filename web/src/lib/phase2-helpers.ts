@@ -916,13 +916,13 @@ export function validateReverseTunnelDraft(
     return "请输入反向隧道名称";
   }
   if (!draft.entry_machine_id?.trim()) {
-    return "请选择公网入口边缘服务器";
+    return "请选择公网入口";
   }
   if (!draft.target_machine_id?.trim()) {
-    return "请选择 NAT 目标边缘服务器";
+    return "请选择无公网主机";
   }
   if (draft.entry_machine_id === draft.target_machine_id) {
-    return "入口边缘服务器与 NAT 目标边缘服务器不能为同一台节点";
+    return "公网入口与无公网主机不能为同一台边缘服务器";
   }
 
   const autoCreateTarget = draft.auto_create_target_inbound === true;
@@ -949,7 +949,7 @@ export function validateReverseTunnelDraft(
     }
   } else {
     if (!draft.target_inbound_id?.trim()) {
-      return "请选择目标节点上的入站配置";
+      return "请选择无公网主机上的入站配置";
     }
 
     const port = draft.entry_local_port;
@@ -965,7 +965,7 @@ export function validateReverseTunnelDraft(
 
   if (draft.auto_create_entry_outbound === true && draft.entry_outbound_tag?.trim()) {
     if (RESERVED_OUTBOUND_TAGS.has(draft.entry_outbound_tag.trim().toLowerCase())) {
-      return "入口出站 Tag 不能使用保留名称 direct、block 或 reject";
+      return "公网入口的出站名称不能使用保留名称 direct、block 或 reject";
     }
   }
 
@@ -1007,7 +1007,7 @@ export function validateReverseTunnelDraft(
       draft.up_mbps < 0 ||
       draft.up_mbps > MAX_TUNNEL_BANDWIDTH_MBPS
     ) {
-      return "无公网机上行带宽（up_mbps）必须为 0–10000 之间的整数（Mbps）";
+      return "无公网主机上行带宽（up_mbps）必须为 0–10000 之间的整数（Mbps）";
     }
   }
 
@@ -1018,7 +1018,7 @@ export function validateReverseTunnelDraft(
       draft.down_mbps < 0 ||
       draft.down_mbps > MAX_TUNNEL_BANDWIDTH_MBPS
     ) {
-      return "入口机下行带宽（down_mbps）必须为 0–10000 之间的整数（Mbps）";
+      return "公网入口下行带宽（down_mbps）必须为 0–10000 之间的整数（Mbps）";
     }
   }
 
@@ -1064,7 +1064,7 @@ export function validateReverseTunnelDraft(
       effectiveUpMbps === 0 &&
       effectiveDownMbps === 0
     ) {
-      return "Brutal 固定速率模式要求至少填写一个方向的带宽（无公网机上行或入口机下行大于 0 Mbps）";
+      return "Brutal 固定速率模式要求至少填写一个方向的带宽（无公网主机上行或公网入口下行大于 0 Mbps）";
     }
     if (
       draft.obfs_type === "salamander" &&
@@ -1131,7 +1131,7 @@ export function validateReverseTunnelDraft(
         options?.entryInbounds,
       );
       if (conflict) {
-        return `公网 UDP 端口 ${udpPort} 与入口节点 Hysteria2 入站「${conflict.inboundTag}」的监听/跳跃端口（${conflict.rangeText}）冲突，请更换端口`;
+        return `公网 UDP 端口 ${udpPort} 与公网入口 Hysteria2 入站「${conflict.inboundTag}」的监听/跳跃端口（${conflict.rangeText}）冲突，请更换端口`;
       }
     }
   }
@@ -1183,7 +1183,7 @@ export function resolveInboundDefaultsForMachine(
 export function formatNetworkModeLabel(mode?: NetworkMode | string): string {
   switch (mode) {
     case "nat_reverse":
-      return "NAT 反向中转";
+      return "无公网主机";
     case "public":
       return "公网直连";
     default:
@@ -1723,12 +1723,12 @@ export function validateWizardStep(
 
     if (draft.template === "nat_reverse_landing") {
       if (!draft.entry_machine_id.trim()) {
-        errors.push("请选择公网入口边缘服务器 (entry_machine_id)");
+        errors.push("请选择公网入口 (entry_machine_id)");
       } else if (
         draft.machine_mode === "existing" &&
         draft.entry_machine_id.trim() === draft.existing_machine_id.trim()
       ) {
-        errors.push("公网入口边缘服务器不能与 NAT 目标边缘服务器为同一台节点");
+        errors.push("公网入口不能与无公网主机为同一台边缘服务器");
       }
       if (!isValidPort(draft.entry_local_port)) {
         errors.push("入口本地转发端口必须在 1–65535 之间");
@@ -1743,7 +1743,7 @@ export function validateWizardStep(
       }
       const entry = machines?.find((machine) => machine.id === draft.entry_machine_id);
       if (draft.tunnel_transport === "quic_mux" && !endpoint && entry && !entry.public_ip?.trim()) {
-        errors.push("入口边缘服务器没有公网地址，请填写可直连入口的域名或端点");
+        errors.push("公网入口没有公网地址，请填写可直连入口的域名或端点");
       }
     }
 

@@ -410,7 +410,7 @@ export function MachinesPage() {
                         <div className="flex flex-col gap-0.5">
                           <span>{m.region || "—"}</span>
                           <span className="font-mono text-xs text-muted-foreground">
-                            {m.public_ip || "NAT / 无公网 IP"}
+                            {m.public_ip || "无公网 IP"}
                           </span>
                         </div>
                       </TableCell>
@@ -442,7 +442,7 @@ export function MachinesPage() {
                                   variant="outline"
                                   className="border-amber-500/50 text-amber-600 dark:text-amber-400"
                                 >
-                                  未绑定公网隧道
+                                  还没有反向隧道
                                 </Badge>
                                 <Button
                                   variant="outline"
@@ -468,7 +468,7 @@ export function MachinesPage() {
                                     ? formatTunnelStateText(tun, live)
                                     : "已停用";
                                   const prefix = tun.enabled
-                                    ? "已回连"
+                                    ? "反向隧道"
                                     : "隧道已停用";
                                   const isConnected =
                                     tun.enabled &&
@@ -574,7 +574,7 @@ export function MachinesPage() {
                             }}
                           >
                             <ActivityIcon data-icon="inline-start" />
-                            遥测
+                            状态
                           </Button>
                           <Button
                             variant="outline"
@@ -679,7 +679,7 @@ export function MachinesPage() {
       >
         <SheetContent className="sm:max-w-lg">
           <SheetHeader>
-            <SheetTitle>边缘服务器遥测与运维 ({inspecting?.name ?? ""})</SheetTitle>
+            <SheetTitle>边缘服务器运行状态与维护 ({inspecting?.name ?? ""})</SheetTitle>
             <SheetDescription>
               由 edgelink-agent 上报的运行状态、本地 DNS / 隧道状态与运维审计日志。
             </SheetDescription>
@@ -695,7 +695,7 @@ export function MachinesPage() {
                 }}
               >
                 <TabsList className="w-full">
-                  <TabsTrigger value="telemetry">遥测与控制</TabsTrigger>
+                  <TabsTrigger value="telemetry">运行状态与控制</TabsTrigger>
                   <TabsTrigger value="audit">运维审计日志</TabsTrigger>
                 </TabsList>
 
@@ -708,7 +708,7 @@ export function MachinesPage() {
                   ) : null}
 
                   <div className="flex flex-col gap-2">
-                    <h3 className="font-medium">实时遥测</h3>
+                    <h3 className="font-medium">实时状态</h3>
                     <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
                       <span className="text-muted-foreground">sing-box 存活</span>
                       <span>{telemetry.singbox_alive ? "运行中" : "未运行 / 未知"}</span>

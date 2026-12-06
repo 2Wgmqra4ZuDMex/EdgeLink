@@ -432,7 +432,14 @@ export function InboundsPage() {
               </div>
             )
           ) : (
-            <Table>
+            <Table className="min-w-[56rem] table-fixed">
+              <colgroup>
+                <col className="w-[20%]" />
+                <col className="w-[36%]" />
+                <col className="w-[22%]" />
+                <col className="w-[14%]" />
+                <col className="w-[8%]" />
+              </colgroup>
               <TableHeader>
                 <TableRow>
                   <TableHead>订阅线路</TableHead>
@@ -452,7 +459,7 @@ export function InboundsPage() {
                     : null;
                   return (
                     <TableRow key={route.id}>
-                      <TableCell className="font-medium">
+                      <TableCell className="font-medium wrap-anywhere whitespace-normal">
                         <div className="flex flex-col gap-0.5">
                           <span>{route.name}</span>
                           {entryMach ? (
@@ -462,11 +469,11 @@ export function InboundsPage() {
                           ) : null}
                         </div>
                       </TableCell>
-                      <TableCell className="font-mono text-xs">
+                      <TableCell className="font-mono text-xs wrap-anywhere whitespace-normal">
                         {route.server_addr}:{route.server_port}
                         {route.sni ? ` (SNI: ${route.sni})` : ""}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="wrap-anywhere whitespace-normal">
                         <div className="flex flex-col gap-0.5">
                           <span className={outbound.kind === "unavailable" ? "text-destructive" : undefined}>
                             {outbound.label}
@@ -477,7 +484,7 @@ export function InboundsPage() {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge variant="secondary">{route.rate}x</Badge>
                           <Badge variant={route.visible ? "default" : "outline"}>
                             {route.visible ? "订阅可见" : "隐藏"}

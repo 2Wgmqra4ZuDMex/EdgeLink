@@ -1044,7 +1044,7 @@ export function buildOutboundTemplateSettings(
         new Set([...form.group_outbounds, ...splitTagList(form.group_extra_tags_raw)]),
       );
       if (mergedTags.length === 0) {
-        return { settings: null, error: "策略组至少需要选择一个候选出站 Tag" };
+        return { settings: null, error: "策略组至少需要选择一个候选出站名称" };
       }
       const out: Record<string, unknown> = {
         outbounds: mergedTags,
@@ -1159,7 +1159,7 @@ export function validateOutboundDraft(params: {
     return { error: "请选择所属边缘服务器" };
   }
   if (!params.tag.trim()) {
-    return { error: "请输入出站 Tag" };
+    return { error: "请输入出站名称" };
   }
   if (params.detour_outbound_id) {
     if (params.editing_outbound_id && params.detour_outbound_id === params.editing_outbound_id) {
@@ -1696,7 +1696,7 @@ export function validateRelayChainDraft(
   const reverseTunnels = context.reverseTunnels ?? [];
 
   if (!draft.entry_machine_id.trim()) {
-    errors.push("请选择入口边缘服务器");
+    errors.push("请选择公网入口");
   }
 
   // Mode-specific checks
@@ -1704,7 +1704,7 @@ export function validateRelayChainDraft(
     if (!draft.landing_machine_id.trim()) {
       errors.push("请选择落地边缘服务器");
     } else if (draft.landing_machine_id === draft.entry_machine_id) {
-      errors.push("入口边缘服务器与落地边缘服务器不能相同（禁止自环）");
+      errors.push("公网入口与落地边缘服务器不能相同（禁止自环）");
     }
 
     if (draft.landing_inbound_source === "existing") {
@@ -1768,7 +1768,7 @@ export function validateRelayChainDraft(
       const tun = reverseTunnels.find((t) => t.id === draft.reverse_tunnel_id);
       if (tun) {
         if (tun.entry_machine_id !== draft.entry_machine_id) {
-          errors.push("所选反向隧道不属于当前入口边缘服务器");
+          errors.push("所选反向隧道不属于当前公网入口");
         }
         if (!tun.enabled) {
           errors.push("所选反向隧道当前处于停用状态");
@@ -1835,7 +1835,7 @@ export function validateRelayChainDraft(
     const detour = existingById.get(draft.detour_outbound_id);
     if (!detour) {
       if (context.outbounds !== undefined) {
-        errors.push("所选前置出站不属于当前入口边缘服务器或不存在");
+        errors.push("所选前置出站不属于当前公网入口或不存在");
       }
     } else if (NON_DETOURABLE_OUTBOUND_TYPES.has(detour.type)) {
       errors.push(`前置出站「${detour.tag}」(${detour.type}) 不能作为链式跳点`);
@@ -1858,7 +1858,7 @@ export function validateRelayChainDraft(
       const existing = existingById.get(hop.outbound_id);
       if (!existing) {
         if (context.outbounds !== undefined) {
-          errors.push(`第 ${i + 1} 跳所选已有出站不属于当前入口边缘服务器或不存在`);
+          errors.push(`第 ${i + 1} 跳所选已有出站不属于当前公网入口或不存在`);
         }
       } else if (NON_DETOURABLE_OUTBOUND_TYPES.has(existing.type)) {
         errors.push(`第 ${i + 1} 跳出站「${existing.tag}」(${existing.type}) 不能作为前置跳点`);
@@ -1887,9 +1887,9 @@ export function validateRelayChainDraft(
   const landingTag = draft.outbound_tag.trim();
   if (landingTag) {
     if (RESERVED_OUTBOUND_TAGS.has(landingTag.toLowerCase())) {
-      errors.push(`落地出站 Tag「${landingTag}」为保留名称 (direct/block/reject)`);
+      errors.push(`落地出站名称「${landingTag}」为保留名称 (direct/block/reject)`);
     } else if (usedTags.has(landingTag)) {
-      errors.push(`落地出站 Tag「${landingTag}」与已有出站或跳点冲突`);
+      errors.push(`落地出站名称「${landingTag}」与已有出站或跳点冲突`);
     } else {
       usedTags.add(landingTag);
     }
@@ -1929,7 +1929,7 @@ export function validateRelayChainDraft(
   if (draft.server_port.trim()) {
     const sp = Number(draft.server_port);
     if (!Number.isInteger(sp) || sp < 1 || sp > 65535) {
-      errors.push("订阅节点端口必须是 1-65535 的整数");
+      errors.push("订阅线路端口必须是 1-65535 的整数");
     }
   }
   if (draft.rate.trim()) {

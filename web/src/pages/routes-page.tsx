@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   PencilIcon,
@@ -41,6 +41,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api-client";
 import { safeJsonParse } from "@/lib/format";
+import { compareRouteRules } from "@/lib/phase2-helpers";
 import { summarizeRouteMatchJSON } from "@/lib/phase3-helpers";
 import { resolveSubscriptionLineOutbound } from "@/lib/subscription-line-outbound";
 import type {
@@ -95,6 +96,8 @@ export function RoutesPage() {
   const [machines, setMachines] = useState<Machine[]>([]);
   const [inbounds, setInbounds] = useState<Inbound[]>([]);
   const [nodes, setNodes] = useState<Node[]>([]);
+  const [nodesLoadFailed, setNodesLoadFailed] = useState(false);
+  const nodesRequestId = useRef(0);
   const [outbounds, setOutbounds] = useState<Outbound[]>([]);
   const [tunnels, setTunnels] = useState<ReverseTunnel[]>([]);
   const [routeRules, setRouteRules] = useState<RouteRule[]>([]);
@@ -115,8 +118,17 @@ export function RoutesPage() {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setNodes([]);
+    setNodesLoadFailed(false);
+    const requestId = ++nodesRequestId.current;
+    void api.nodes.list().catch(() => null).then((nodeList) => {
+      if (requestId === nodesRequestId.current) {
+        setNodes(nodeList ?? []);
+        setNodesLoadFailed(nodeList === null);
+      }
+    });
     try {
-      const [mList, inbList, outList, ruleList, tunList, presetRes, nodeList] =
+      const [mList, inbList, outList, ruleList, tunList, presetRes] =
         await Promise.all([
           api.machines.list(),
           api.inbounds.list(),
@@ -124,7 +136,6 @@ export function RoutesPage() {
           api.routeRules.list(),
           api.reverseTunnels.list(),
           api.chains.presets().catch(() => null),
-          api.nodes.list(),
         ]);
       setMachines(mList);
       setInbounds(inbList);
@@ -132,7 +143,6 @@ export function RoutesPage() {
       setRouteRules(ruleList);
       setTunnels(tunList);
       setPresets(presetRes);
-      setNodes(nodeList);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载路由列表失败");
     } finally {
@@ -162,15 +172,7 @@ export function RoutesPage() {
       machineFilter === "all"
         ? routeRules
         : routeRules.filter((r) => r.machine_id === machineFilter);
-    return base.slice().sort((a, b) => {
-      if (a.priority !== b.priority) {
-        return a.priority - b.priority;
-      }
-      if (a.created_at !== b.created_at) {
-        return a.created_at < b.created_at ? -1 : 1;
-      }
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
+    return base.slice().sort(compareRouteRules);
   }, [routeRules, machineFilter]);
 
   const lineRoutes = useMemo(() => {
@@ -178,7 +180,7 @@ export function RoutesPage() {
     return nodes.flatMap((line) => {
       const inbound = inboundMap.get(line.inbound_id);
       if (
-        !line.outbound_tag?.trim() || inbound?.protocol !== "hysteria2" ||
+        !line.outbound_tag?.trim() || !inbound?.enabled || inbound.protocol !== "hysteria2" ||
         (machineFilter !== "all" && inbound.machine_id !== machineFilter)
       ) {
         return [];
@@ -282,6 +284,11 @@ export function RoutesPage() {
           <p className="text-xs text-muted-foreground">
             每台服务器的第一条规则是系统自带的域名识别，不需要管。
           </p>
+          {nodesLoadFailed ? (
+            <p className="text-xs text-muted-foreground" role="status">
+              订阅线路读取失败，由线路决定的出口暂时没有显示。
+            </p>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

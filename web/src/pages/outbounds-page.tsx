@@ -93,6 +93,38 @@ function TunnelStatus({ tunnel, live }: { tunnel: ReverseTunnel; live?: TunnelTe
   );
 }
 
+function TunnelDetails({ tunnel, targetInbound }: { tunnel: ReverseTunnel; targetInbound?: Inbound }) {
+  return (
+    <dl className="flex flex-wrap gap-x-6 gap-y-3 text-xs">
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">隧道名称</dt>
+        <dd>{tunnel.name}</dd>
+      </div>
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">连接地址</dt>
+        <dd className="font-mono">{tunnel.entry_listen_endpoint}</dd>
+      </div>
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">传输方式与协议</dt>
+        <dd className="flex flex-wrap gap-1">
+          <Badge variant="outline">{formatTunnelTransportLabel(tunnel.transport)}</Badge>
+          <Badge variant="secondary">{formatTunnelProtocolsLabel(tunnel.protocols)}</Badge>
+          {tunnel.transport === "wss_yamux" && isLoopbackTunnelBindAddr(tunnel.entry_bind_addr) ? (
+            <Badge variant="secondary">Nginx 443 隐藏路径</Badge>
+          ) : null}
+        </dd>
+      </div>
+      <div className="flex flex-col gap-1">
+        <dt className="text-muted-foreground">本地端口 → 隧道专用入站</dt>
+        <dd>
+          <code>127.0.0.1:{tunnel.entry_local_port}</code> →{" "}
+          {targetInbound ? `${targetInbound.tag} (:${targetInbound.listen_port})` : "—"}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
 export function OutboundsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const autoExpandTunnels = searchParams.get("tab") === "tunnels";
@@ -322,6 +354,24 @@ export function OutboundsPage() {
     return `${target} → ${entry}`;
   };
 
+  const renderTunnelDetailsToggle = (rowKey: string) => {
+    const expanded = expandedRows[rowKey] ?? autoExpandTunnels;
+    return (
+      <Button
+        variant="outline"
+        size="xs"
+        aria-expanded={expanded}
+        onClick={() => setExpandedRows((prev) => ({
+          ...prev,
+          [rowKey]: !(prev[rowKey] ?? autoExpandTunnels),
+        }))}
+      >
+        隧道详情
+        <ChevronDownIcon className={expanded ? "rotate-180" : undefined} data-icon="inline-end" />
+      </Button>
+    );
+  };
+
   const renderTunnelActions = (tunnel: ReverseTunnel) => (
     <div className="flex flex-wrap items-center justify-end gap-2">
       <div className="flex items-center gap-1.5">
@@ -453,8 +503,8 @@ export function OutboundsPage() {
                   const machine = machineMap.get(out.machine_id);
                   const detour = out.detour_outbound_id ? outboundMap.get(out.detour_outbound_id) : undefined;
                   const tunnel = tunnelByOutbound.get(out.id);
-                  const expanded = expandedRows[out.id] ?? autoExpandTunnels;
-                  const targetInbound = tunnel && inboundMap.get(tunnel.target_inbound_id);
+                  const rowKey = `outbound:${out.id}`;
+                  const expanded = expandedRows[rowKey] ?? autoExpandTunnels;
 
                   return (
                     <Fragment key={out.id}>
@@ -507,18 +557,7 @@ export function OutboundsPage() {
                             </Button>
                             {tunnel ? (
                               <>
-                                <Button
-                                  variant="outline"
-                                  size="xs"
-                                  aria-expanded={expanded}
-                                  onClick={() => setExpandedRows((prev) => ({
-                                    ...prev,
-                                    [out.id]: !(prev[out.id] ?? autoExpandTunnels),
-                                  }))}
-                                >
-                                  隧道详情
-                                  <ChevronDownIcon className={expanded ? "rotate-180" : undefined} data-icon="inline-end" />
-                                </Button>
+                                {renderTunnelDetailsToggle(rowKey)}
                                 <Button
                                   variant="outline"
                                   size="xs"
@@ -548,29 +587,7 @@ export function OutboundsPage() {
                         <TableRow className="bg-muted/20">
                           <TableCell colSpan={6} className="px-4 py-3 whitespace-normal">
                             <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
-                              <dl className="flex flex-wrap gap-x-6 gap-y-3 text-xs">
-                                <div className="flex flex-col gap-1">
-                                  <dt className="text-muted-foreground">连接地址</dt>
-                                  <dd className="font-mono">{tunnel.entry_listen_endpoint}</dd>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  <dt className="text-muted-foreground">传输方式与协议</dt>
-                                  <dd className="flex flex-wrap gap-1">
-                                    <Badge variant="outline">{formatTunnelTransportLabel(tunnel.transport)}</Badge>
-                                    <Badge variant="secondary">{formatTunnelProtocolsLabel(tunnel.protocols)}</Badge>
-                                    {tunnel.transport === "wss_yamux" && isLoopbackTunnelBindAddr(tunnel.entry_bind_addr) ? (
-                                      <Badge variant="secondary">Nginx 443 隐藏路径</Badge>
-                                    ) : null}
-                                  </dd>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  <dt className="text-muted-foreground">本地端口 → 隧道专用入站</dt>
-                                  <dd>
-                                    <code>127.0.0.1:{tunnel.entry_local_port}</code> →{" "}
-                                    {targetInbound ? `${targetInbound.tag} (:${targetInbound.listen_port})` : "—"}
-                                  </dd>
-                                </div>
-                              </dl>
+                              <TunnelDetails tunnel={tunnel} targetInbound={inboundMap.get(tunnel.target_inbound_id)} />
                               {renderTunnelActions(tunnel)}
                             </div>
                           </TableCell>
@@ -591,18 +608,30 @@ export function OutboundsPage() {
             <CardTitle>还没有出站的反向隧道</CardTitle>
           </CardHeader>
           <CardContent className="divide-y">
-            {tunnelsWithoutOutbound.map((tunnel) => (
-              <div key={tunnel.id} className="flex flex-wrap items-center gap-x-6 gap-y-2 py-3 first:pt-0 last:pb-0">
-                <div className="flex min-w-40 flex-col gap-0.5">
-                  <span className="text-sm font-medium">{tunnel.name}</span>
-                  <span className="text-xs text-muted-foreground">{tunnelDirection(tunnel)}</span>
+            {tunnelsWithoutOutbound.map((tunnel) => {
+              const rowKey = `tunnel:${tunnel.id}`;
+              const expanded = expandedRows[rowKey] ?? autoExpandTunnels;
+              return (
+                <div key={tunnel.id} className="py-3 first:pt-0 last:pb-0">
+                  <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                    <div className="flex min-w-40 flex-col gap-0.5">
+                      <span className="text-sm font-medium">{tunnel.name}</span>
+                      <span className="text-xs text-muted-foreground">{tunnelDirection(tunnel)}</span>
+                    </div>
+                    <div className="flex-1">
+                      <TunnelStatus tunnel={tunnel} live={liveTunnelTelemetryMap.get(tunnel.id)} />
+                    </div>
+                    {renderTunnelDetailsToggle(rowKey)}
+                    {renderTunnelActions(tunnel)}
+                  </div>
+                  {expanded ? (
+                    <div className="mt-3 rounded-md bg-muted/20 px-4 py-3">
+                      <TunnelDetails tunnel={tunnel} targetInbound={inboundMap.get(tunnel.target_inbound_id)} />
+                    </div>
+                  ) : null}
                 </div>
-                <div className="flex-1">
-                  <TunnelStatus tunnel={tunnel} live={liveTunnelTelemetryMap.get(tunnel.id)} />
-                </div>
-                {renderTunnelActions(tunnel)}
-              </div>
-            ))}
+              );
+            })}
           </CardContent>
         </Card>
       ) : null}

@@ -56,3 +56,23 @@ test("marks missing and disabled outbounds unavailable even if another machine h
     });
   }
 });
+
+test("rejects an enabled block outbound without treating policy groups or WireGuard as blocked", () => {
+  const line = { outbound_tag: outbound.tag };
+  assert.deepEqual(resolveSubscriptionLineOutbound(
+    line, inbound, [{ ...outbound, type: "block" }], [], machines, [],
+  ), { kind: "unavailable", label: "出站会拦截流量，线路不通" });
+  for (const type of ["selector", "urltest", "wireguard"] as const) {
+    assert.equal(resolveSubscriptionLineOutbound(
+      line, inbound, [{ ...outbound, type }], [], machines, [],
+    ).kind, "outbound");
+  }
+});
+
+test("an earlier catch-all reject also wins in the line's route-list detail", () => {
+  const specific = { ...rule, priority: 100, outbound_tag: "direct" };
+  const catchAll = { ...rule, id: "catch-all", match_json: "{}", outbound_tag: "block" };
+  assert.deepEqual(resolveSubscriptionLineOutbound(
+    {}, inbound, [], [], machines, [specific, catchAll],
+  ), { kind: "route", label: "按路由列表", detail: "阻断" });
+});

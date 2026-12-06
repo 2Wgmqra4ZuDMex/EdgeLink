@@ -32,6 +32,10 @@ export function resolveSubscriptionLineOutbound(
   if (!outbound) {
     return { kind: "unavailable", label: "出站已停用，线路不通" };
   }
+  // The center puts block outbounds in rejectTags rather than routableTags.
+  if (outbound.type === "block") {
+    return { kind: "unavailable", label: "出站会拦截流量，线路不通" };
+  }
 
   const tunnel = findReverseTunnelForOutbound(outbound, tunnels);
   const target = tunnel && machines.find((machine) => machine.id === tunnel.target_machine_id);

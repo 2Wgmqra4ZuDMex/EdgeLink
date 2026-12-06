@@ -2650,7 +2650,7 @@ function ruleTargetsInboundTag(
   return false;
 }
 
-function compareRouteRules<
+export function compareRouteRules<
   TRule extends Pick<RouteRule, "priority"> &
     Partial<Pick<RouteRule, "created_at" | "id">>,
 >(a: TRule, b: TRule): number {
@@ -2661,7 +2661,20 @@ function compareRouteRules<
   const createdA = a.created_at ?? "";
   const createdB = b.created_at ?? "";
   if (createdA !== createdB) {
-    return createdA < createdB ? -1 : 1;
+    const timeDiff = Date.parse(createdA) - Date.parse(createdB);
+    if (Number.isNaN(timeDiff)) {
+      return createdA < createdB ? -1 : 1;
+    }
+    if (timeDiff !== 0) {
+      return timeDiff;
+    }
+    // Go timestamps can carry more precision than Date.parse preserves.
+    const subMillisecond = (value: string) =>
+      Number((value.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] ?? "").slice(3, 9).padEnd(6, "0"));
+    const precisionDiff = subMillisecond(createdA) - subMillisecond(createdB);
+    if (precisionDiff !== 0) {
+      return precisionDiff;
+    }
   }
   const idA = a.id ?? "";
   const idB = b.id ?? "";
@@ -2747,38 +2760,33 @@ export function resolveInboundRouteSummary<
 
   const sortedRules = routeRules
     .filter((r) => r.machine_id === inbound.machine_id && r.enabled !== false)
-    .slice()
     .sort(compareRouteRules);
 
-  let pureInboundRule: TRule | null = null;
-  let partialInboundRule: TRule | null = null;
-  let catchAllRule: TRule | null = null;
-
+  let matchedRule: TRule | null = null;
+  let hasPartialRules = false;
   const cleanTag = inbound.tag.trim();
   for (const rule of sortedRules) {
     const matchObj = parseJsonObjectSafe(rule.match_json || "{}");
     if (!matchObj) {
       continue;
     }
-    const keys = Object.keys(matchObj);
-    if (cleanTag && ruleTargetsInboundTag(matchObj, cleanTag)) {
-      if (keys.length === 1) {
-        if (!pureInboundRule) {
-          pureInboundRule = rule;
-        }
-      } else if (!partialInboundRule) {
-        partialInboundRule = rule;
-      }
-    } else if (keys.length === 0 && !catchAllRule) {
-      catchAllRule = rule;
+    const hasInboundCondition = Object.hasOwn(matchObj, "inbound");
+    if (hasInboundCondition && (!cleanTag || !ruleTargetsInboundTag(matchObj, cleanTag))) {
+      continue;
     }
+    if (Object.keys(matchObj).every((key) => key === "inbound")) {
+      matchedRule = rule;
+      break;
+    }
+    hasPartialRules = true;
   }
 
-  const matchedRule = pureInboundRule ?? partialInboundRule ?? catchAllRule;
+  const label = (outbound: string) =>
+    `出口：${outbound}${hasPartialRules ? "（部分流量另走）" : ""}`;
   if (!matchedRule) {
     return {
       kind: "direct",
-      label: "出口：本机直出",
+      label: label("本机直出"),
       outboundTag: "direct",
       isTunnelReceiver: false,
       isDefaultDirect: true,
@@ -2796,7 +2804,7 @@ export function resolveInboundRouteSummary<
   if (lowerTag === "direct") {
     return {
       kind: "direct",
-      label: "出口：本机直出",
+      label: label("本机直出"),
       outboundTag: "direct",
       isTunnelReceiver: false,
       isDefaultDirect: false,
@@ -2827,7 +2835,7 @@ export function resolveInboundRouteSummary<
   ) {
     return {
       kind: "block",
-      label: "出口：阻断",
+      label: label("阻断"),
       outboundTag,
       isTunnelReceiver: false,
       isDefaultDirect: false,
@@ -2852,7 +2860,7 @@ export function resolveInboundRouteSummary<
           : formatShortProtocolLabel(matchedOutbound.type);
       return {
         kind: "nat_tunnel",
-        label: `出口：${outboundTag}（经 ${targetName} · ${protoBadge}）`,
+        label: label(`${outboundTag}（经 ${targetName} · ${protoBadge}）`),
         outboundTag,
         isTunnelReceiver: false,
         isDefaultDirect: false,
@@ -2867,7 +2875,7 @@ export function resolveInboundRouteSummary<
     if (isOutboundDirectNoOverride(matchedOutbound)) {
       return {
         kind: "direct",
-        label: "出口：本机直出",
+        label: label("本机直出"),
         outboundTag,
         isTunnelReceiver: false,
         isDefaultDirect: false,
@@ -2882,7 +2890,7 @@ export function resolveInboundRouteSummary<
 
   return {
     kind: "outbound",
-    label: `出口：${outboundTag}`,
+    label: label(outboundTag),
     outboundTag,
     isTunnelReceiver: false,
     isDefaultDirect: false,

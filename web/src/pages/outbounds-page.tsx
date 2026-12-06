@@ -561,7 +561,9 @@ export function OutboundsPage() {
                                   </span>
                                 </div>
                                 {matchedTunnel.status_reason ? (
-                                  <span className="text-xs text-destructive">{matchedTunnel.status_reason}</span>
+                                  <span className="max-w-64 whitespace-normal break-words text-xs text-destructive">
+                                    {matchedTunnel.status_reason}
+                                  </span>
                                 ) : live?.last_error ? (
                                   <span className="max-w-48 truncate text-[11px] text-destructive">
                                     {live.last_error}
@@ -830,15 +832,17 @@ export function OutboundsPage() {
                             <div className="flex flex-col gap-0.5">
                               <div className="flex items-center gap-2">
                                 <TunnelStatusBadge status={effectiveStatus} />
-                                {tun.status_reason ? (
-                                  <span className="text-xs text-destructive">{tun.status_reason}</span>
-                                ) : null}
                                 <span className="font-mono text-xs text-muted-foreground">
                                   {effectiveLatency > 0
                                     ? `${effectiveLatency} ms`
                                     : "—"}
                                 </span>
                               </div>
+                              {tun.status_reason ? (
+                                <span className="max-w-64 whitespace-normal break-words text-xs text-destructive">
+                                  {tun.status_reason}
+                                </span>
+                              ) : null}
                               {live?.last_error ? (
                                 <span className="max-w-48 truncate text-[11px] text-destructive">
                                   {live.last_error}

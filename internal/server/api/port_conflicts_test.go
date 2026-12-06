@@ -151,26 +151,46 @@ func TestReverseTunnelAPI_SalamanderOfflineAndDowngradedReconnect(t *testing.T) 
 	}
 	awaitState(entryWS, true)
 	awaitState(targetWS, true)
+	update := path + "/" + created.ID
+	assertBlocked := func(wantReason string) {
+		t.Helper()
+		detail := doReq(t, srv, http.MethodGet, update, nil, auth)
+		if detail.Code != http.StatusOK {
+			t.Fatalf("get tunnel: status %d", detail.Code)
+		}
+		var blocked domain.ReverseTunnel
+		mustUnmarshalPortConflictJSON(t, detail.Body.Bytes(), &blocked)
+		if blocked.Status != "error" || !blocked.Enabled || blocked.ObfsType != domain.TunnelObfsSalamander {
+			t.Fatal("expected a visible error while preserving saved obfuscation settings")
+		}
+		if blocked.StatusReason != wantReason {
+			t.Errorf("tunnel reason = %q, want %q", blocked.StatusReason, wantReason)
+		}
+		list := doReq(t, srv, http.MethodGet, path, nil, auth)
+		if list.Code != http.StatusOK {
+			t.Fatalf("list tunnels: status %d", list.Code)
+		}
+		var items []domain.ReverseTunnel
+		mustUnmarshalPortConflictJSON(t, list.Body.Bytes(), &items)
+		if len(items) != 1 || items[0].ID != created.ID || items[0].StatusReason != wantReason {
+			t.Error("expected the tunnel list to report the same reason as the detail")
+		}
+	}
 	_ = targetWS.Close()
 	deadline := time.Now().Add(10 * time.Second)
-	for hub.TunnelSalamanderReady(entry.ID, target.ID) && time.Now().Before(deadline) {
+	for hub.IsMachineConnected(target.ID) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	// A stale, persisted supported version must never authorize enabling the tunnel.
 	reportAgentVersion(t, st, target, "v0.6.4")
-	update := path + "/" + created.ID
+	assertBlocked("有边缘节点离线，中心暂不下发此隧道。边缘可能仍在使用旧配置，应用不含此隧道的配置后才会撤下。")
 	if rec := doReq(t, srv, http.MethodPut, update, map[string]any{"enabled": true}, auth); rec.Code != http.StatusBadRequest {
 		t.Fatalf("offline agent with cached supported version: status %d", rec.Code)
 	}
 	oldWS := connectSalamanderTestAgent(t, server.URL, st, target, "v0.6.2")
 	awaitState(oldWS, false)
 	awaitState(entryWS, false)
-	var blocked domain.ReverseTunnel
-	rec = doReq(t, srv, http.MethodGet, update, nil, auth)
-	mustUnmarshalPortConflictJSON(t, rec.Body.Bytes(), &blocked)
-	if blocked.Status != "error" || blocked.StatusReason == "" || !blocked.Enabled || blocked.ObfsType != domain.TunnelObfsSalamander {
-		t.Fatal("expected a visible error while preserving saved obfuscation settings")
-	}
+	assertBlocked("边缘版本不符合要求（两端均须为 v0.6.3 或更新的正式版），中心暂不下发此隧道。边缘可能仍在使用旧配置，应用不含此隧道的配置后才会撤下。")
 	newWS := connectSalamanderTestAgent(t, server.URL, st, target, "edgelink-agent/v0.6.4")
 	awaitState(newWS, true)
 	awaitState(entryWS, true)

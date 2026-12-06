@@ -477,6 +477,7 @@ export function MachinesPage() {
                                     <Badge
                                       key={tun.id}
                                       variant={isConnected ? "default" : "secondary"}
+                                      className={tun.status_reason ? "h-auto max-w-64 whitespace-normal break-words" : undefined}
                                       render={
                                         <Link
                                           to={`/outbounds?machine=${encodeURIComponent(m.id)}`}

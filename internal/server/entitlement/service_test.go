@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -232,7 +233,7 @@ func TestConcurrentApplyGrantSingleBumpAndSingleEvent(t *testing.T) {
 	}
 }
 
-func TestNilBusSafeAndHookBusLifecycle(t *testing.T) {
+func TestNilBusSafe(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "nilbus.db")
 	st, err := sqlite.Open(dbPath)
@@ -263,26 +264,47 @@ func TestNilBusSafeAndHookBusLifecycle(t *testing.T) {
 	}); err != nil || !applied {
 		t.Fatalf("ApplyGrant with nil bus failed: applied=%v err=%v", applied, err)
 	}
+}
 
-	// HookBus panic recovery, drain, idempotent Close, no Publish panic after Close, zero goroutine leak.
-	beforeGoroutines := runtime.NumGoroutine()
+func TestHookBus_PanicRecoveryAndClose(t *testing.T) {
 	bus := NewHookBus(8)
+	t.Cleanup(bus.Close)
 
+	panicked := make(chan struct{})
+	var panicCalls atomic.Int64
 	var delivered atomic.Int64
-	unsubPanic := bus.Subscribe(func(evt domain.Event) {
+	unsubPanic := bus.Subscribe(func(domain.Event) {
+		if panicCalls.Add(1) == 1 {
+			defer close(panicked)
+		}
 		panic("boom subscriber")
 	})
-	bus.Subscribe(func(evt domain.Event) {
+	bus.Subscribe(func(domain.Event) {
 		delivered.Add(1)
 	})
 
-	for i := 0; i < 5; i++ {
-		if ok := bus.Publish(domain.Event{ID: "e", Type: domain.EventEntitlementApplied}); !ok {
-			t.Fatalf("expected Publish %d to succeed", i)
-		}
+	evt := domain.Event{ID: "e", Type: domain.EventEntitlementApplied}
+	if !bus.Publish(evt) {
+		t.Fatal("expected first Publish to succeed")
+	}
+	select {
+	case <-panicked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("panicking subscriber was not invoked")
 	}
 	unsubPanic()
 	unsubPanic() // idempotent unsubscribe
+
+	// The callback confirms the dispatcher started, so the stack check must see it live.
+	if !hasHookBusRunGoroutine() {
+		t.Fatal("expected active (*HookBus).run goroutine before Close")
+	}
+	const eventCount = 5
+	for i := 1; i < eventCount; i++ {
+		if !bus.Publish(evt) {
+			t.Fatalf("expected Publish %d to succeed", i+1)
+		}
+	}
 
 	bus.Close()
 	bus.Close() // idempotent Close
@@ -290,20 +312,29 @@ func TestNilBusSafeAndHookBusLifecycle(t *testing.T) {
 	if ok := bus.Publish(domain.Event{ID: "after-close", Type: domain.EventEntitlementApplied}); ok {
 		t.Fatal("expected Publish after Close to return false")
 	}
-	if delivered.Load() != 5 {
-		t.Fatalf("expected all 5 queued events delivered despite panicking subscriber, got %d", delivered.Load())
+	if got := delivered.Load(); got != eventCount {
+		t.Fatalf("expected all %d queued events delivered despite panicking subscriber, got %d", eventCount, got)
+	}
+	if got := panicCalls.Load(); got != 1 {
+		t.Fatalf("expected panicking subscriber to be invoked only before unsubscribe, got %d calls", got)
 	}
 
-	// Allow runtime scheduler a moment to reap exited worker goroutine.
 	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= beforeGoroutines {
-			break
+	for hasHookBusRunGoroutine() {
+		if time.Now().After(deadline) {
+			t.Fatal("HookBus leaked (*HookBus).run goroutine after Close")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if after := runtime.NumGoroutine(); after > beforeGoroutines {
-		t.Fatalf("HookBus leaked goroutines: before=%d after=%d", beforeGoroutines, after)
+}
+
+func hasHookBusRunGoroutine() bool {
+	for size := 64 * 1024; ; size *= 2 {
+		buf := make([]byte, size)
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Contains(string(buf[:n]), "edgelink/internal/server/entitlement.(*HookBus).run(")
+		}
 	}
 }
 

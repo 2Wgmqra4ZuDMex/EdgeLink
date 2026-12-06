@@ -1348,7 +1348,7 @@ export function InboundFormDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+        <DialogContent className="max-h-[calc(100dvh-2rem)] gap-3 overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>{isEdit ? "编辑入站" : "新增入站"}</DialogTitle>
             <DialogDescription>
@@ -1367,7 +1367,7 @@ export function InboundFormDialog({
             }}
             className="flex flex-col gap-4"
           >
-            <FieldGroup className="gap-3">
+            <FieldGroup className="gap-2">
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="inbound-machine">所属边缘服务器</FieldLabel>
@@ -2187,7 +2187,7 @@ export function InboundFormDialog({
               ) : null}
             </FieldGroup>
 
-            <DialogFooter>
+            <DialogFooter className="py-3">
               <Button
                 type="button"
                 variant="outline"

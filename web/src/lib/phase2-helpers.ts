@@ -28,6 +28,7 @@ import {
   matchesCertDomain,
   parseDomainList,
 } from "./nginx-templates.ts";
+import { canonicalizeIPOrCIDR } from "./phase3-helpers.ts";
 
 export const DEFAULT_DNS_SETTINGS: DNSSettings = {
   cache_limit_mb: 32,
@@ -405,39 +406,21 @@ type TunnelEntryCertLike = Pick<CertificateView, "id" | "domains" | "status"> &
   Partial<Pick<CertificateView, "days_remaining" | "not_after">>;
 
 export function parsePortHoppingRanges(spec: string): PortRange[] {
-  if (!spec || !spec.trim()) {
+  if (!spec) {
     return [];
   }
-  const normalized = spec.replace(/\s*([-:])\s*/g, "$1");
-  const tokens = normalized.split(/[\s,;，；]+/);
+  // Go's strings.TrimSpace also recognizes U+0085, which JavaScript's \s omits.
+  const normalized = spec.replace(/[\s\u0085]*([-:])[\s\u0085]*/g, "$1");
+  const tokens = normalized.split(/[\s\u0085,;，；]+/);
   const ranges: PortRange[] = [];
-  for (const rawToken of tokens) {
-    const token = rawToken.trim();
-    if (!token) {
-      continue;
-    }
-    if (/^\d+$/.test(token)) {
-      const port = Number(token);
-      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
-        ranges.push({ start: port, end: port });
-      }
-      continue;
-    }
-    const rangeMatch = token.match(/^(\d+)[-:](\d+)$/);
+  for (const token of tokens) {
+    const rangeMatch = token.match(/^(\+?\d+)(?:[-:](\+?\d+))?$/);
     if (!rangeMatch) {
       continue;
     }
     const start = Number(rangeMatch[1]);
-    const end = Number(rangeMatch[2]);
-    if (
-      Number.isInteger(start) &&
-      Number.isInteger(end) &&
-      start >= 1 &&
-      start <= 65535 &&
-      end >= 1 &&
-      end <= 65535 &&
-      start <= end
-    ) {
+    const end = Number(rangeMatch[2] ?? rangeMatch[1]);
+    if (isValidPort(start) && isValidPort(end) && start <= end) {
       ranges.push({ start, end });
     }
   }
@@ -691,6 +674,13 @@ export type BuiltReverseTunnelDefaults = ReverseTunnelPayload & {
 
 export const DEFAULT_REVERSE_TUNNEL_TRANSPORT: TunnelTransport = "quic_mux";
 
+function quicHostMayOverlapIPv4Loopback(host: string): boolean {
+  const ip = canonicalizeIPOrCIDR(host.replace(/^\[|\]$/g, "").replace(/\.$/, ""))
+    ?.replace(/^::ffff:/, "");
+  // Like the Center Node, assume hostnames and wildcard addresses can overlap.
+  return ip === undefined || ip === "0.0.0.0" || ip === "::" || ip === "127.0.0.1";
+}
+
 export function buildReverseTunnelDefaults(params: {
   entryMachine?: Pick<Machine, "id" | "name" | "public_ip"> | null;
   targetMachine?: Pick<Machine, "id" | "name"> | null;
@@ -702,7 +692,7 @@ export function buildReverseTunnelDefaults(params: {
   >[];
   entrySiteDomain?: string;
   behindNginx443?: boolean;
-  entryInbounds?: readonly Hysteria2InboundLike[];
+  entryInbounds?: readonly (Hysteria2InboundLike & Partial<Pick<Inbound, "id">>)[];
   certificates?: readonly TunnelEntryCertLike[];
   existingTunnels?: readonly (Pick<
     ReverseTunnel,
@@ -711,7 +701,12 @@ export function buildReverseTunnelDefaults(params: {
     Partial<
       Pick<
         ReverseTunnel,
-        "transport" | "entry_listen_endpoint" | "entry_bind_addr"
+        | "transport"
+        | "entry_listen_endpoint"
+        | "entry_bind_addr"
+        | "enabled"
+        | "protocols"
+        | "target_inbound_id"
       >
     >)[];
 }): BuiltReverseTunnelDefaults {
@@ -769,7 +764,6 @@ export function buildReverseTunnelDefaults(params: {
     ...usedQuicPorts,
   ]);
   const wireGuardPort = pickFreeUDPPort(51820, usedUDPPorts, hy2Ranges);
-  const quicPort = pickFreeUDPPort(29443, usedUDPPorts, hy2Ranges);
 
   let loopbackBindPort = 28443;
   while (
@@ -826,6 +820,27 @@ export function buildReverseTunnelDefaults(params: {
     const effectiveHost = matchedCert
       ? formatHostForPort(matchedCert.matchedDomain)
       : host;
+    if (quicHostMayOverlapIPv4Loopback(effectiveHost)) {
+      for (const tunnel of entryTunnels) {
+        if (
+          tunnel.enabled === false ||
+          (tunnel.transport !== "wss_yamux" && tunnel.transport !== "quic_mux")
+        ) {
+          continue;
+        }
+        const protocols = tunnel.protocols || "auto";
+        const targetProtocol = protocols === "auto" && tunnel.target_inbound_id
+          ? params.entryInbounds?.find((inbound) => inbound.id === tunnel.target_inbound_id)?.protocol
+          : undefined;
+        // Auto follows the target inbound. With no target metadata, reserve the port conservatively.
+        const autoMayForwardUDP = protocols === "auto" &&
+          (!targetProtocol || targetProtocol === "hysteria2" || targetProtocol === "shadowsocks");
+        if (protocols === "udp" || protocols === "tcp_udp" || autoMayForwardUDP) {
+          usedUDPPorts.add(tunnel.entry_local_port);
+        }
+      }
+    }
+    const quicPort = pickFreeUDPPort(29443, usedUDPPorts, hy2Ranges);
     entryListenEndpoint = `quic://${effectiveHost}:${quicPort}`;
     if (matchedCert) {
       matchedCertId = matchedCert.certificateId;

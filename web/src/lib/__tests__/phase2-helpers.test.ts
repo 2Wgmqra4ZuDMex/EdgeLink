@@ -503,6 +503,66 @@ test("buildReverseTunnelDefaults defaults to QUIC on UDP 29443 with BBR and no b
   assert.equal(draft.obfs_type, "");
 });
 
+test("buildReverseTunnelDefaults skips overlapping enabled loopback UDP forwards for QUIC", () => {
+  const existing = {
+    entry_machine_id: "m-entry",
+    entry_local_port: 29443,
+    target_inbound_id: "target-hy2",
+    transport: "wss_yamux",
+    protocols: "udp",
+    enabled: true,
+  } as const;
+  const params = {
+    entryMachine: { id: "m-entry", name: "entry", public_ip: "203.0.113.10" },
+    targetMachine: { id: "m-nat", name: "target" },
+    entryInbounds: [
+      { id: "target-hy2", machine_id: "m-nat", protocol: "hysteria2", listen_port: 10443 },
+      { id: "target-vless", machine_id: "m-nat", protocol: "vless", listen_port: 10444 },
+      { id: "target-ss", machine_id: "m-nat", protocol: "shadowsocks", listen_port: 10445 },
+    ],
+    entryNginxSites: [{
+      id: "site-1", machine_id: "m-entry", kind: "http_site" as const, domains: ["entry.example.test"],
+      listen_ports: [443], enabled: true,
+    }],
+    certificates: [{ id: "cert-1", domains: ["entry.example.test"], status: "valid" }],
+  };
+
+  for (const [tunnel, port, description] of [
+    [existing, 29444, "WSS UDP"],
+    [{ ...existing, transport: "quic_mux", protocols: "tcp_udp" }, 29444, "QUIC TCP and UDP"],
+    [{ ...existing, protocols: "auto" }, 29444, "automatic Hysteria2 UDP"],
+    [{ ...existing, protocols: undefined, target_inbound_id: "target-ss" }, 29444, "legacy automatic Shadowsocks UDP"],
+    [{ ...existing, protocols: "tcp" }, 29443, "TCP only"],
+    [{ ...existing, protocols: "auto", target_inbound_id: "target-vless" }, 29443, "automatic VLESS TCP"],
+    [{ ...existing, enabled: false }, 29443, "disabled tunnel"],
+    [{ ...existing, entry_machine_id: "m-other" }, 29443, "different entry machine"],
+    [{ ...existing, transport: "wireguard" }, 29443, "WireGuard local port"],
+  ] as const) {
+    const draft = buildReverseTunnelDefaults({ ...params, existingTunnels: [tunnel] });
+    assert.equal(draft.transport, "quic_mux");
+    assert.equal(draft.certificate_id, "cert-1");
+    assert.equal(draft.entry_listen_endpoint, `quic://entry.example.test:${port}`, description);
+  }
+
+  for (const [host, endpoint] of [
+    ["203.0.113.10", "quic://203.0.113.10:29443"],
+    ["2001:db8::1", "quic://[2001:db8::1]:29443"],
+    ["localhost.", "quic://localhost.:29444"],
+    ["0.0.0.0", "quic://0.0.0.0:29444"],
+    ["0:0:0:0:0:0:0:0", "quic://[0:0:0:0:0:0:0:0]:29444"],
+    ["::ffff:127.0.0.1", "quic://[::ffff:127.0.0.1]:29444"],
+    ["::ffff:0:0", "quic://[::ffff:0:0]:29444"],
+  ]) {
+    const draft = buildReverseTunnelDefaults({
+      ...params,
+      entryMachine: { ...params.entryMachine, public_ip: host },
+      certificates: [],
+      existingTunnels: [existing],
+    });
+    assert.equal(draft.entry_listen_endpoint, endpoint, host);
+  }
+});
+
 test("buildReverseTunnelDefaults uses the Nginx 443 hidden path for explicit WSS and skips occupied QUIC ports", () => {
   const nginxSites: Pick<
     NginxConfig,
@@ -871,7 +931,7 @@ test("formatTLSModeLabel maps known TLS modes and falls back cleanly", () => {
 test("suggestFreeInboundPort skips HY2 hopping ranges and both endpoints for all aliases", () => {
   for (const [key, range, expected] of [
     ["port_hopping", "8441-8445", 8446],
-    ["ports", ["8443-8445"], 8446],
+    ["ports", "8443-8445", 8446],
     ["mport", "8441:8443", 8444],
   ] as const) {
     const inbound = {
@@ -1661,6 +1721,33 @@ test("filterOutboundsByMachine matches owned outbounds and NAT reverse-tunnel ou
     filterOutboundsByMachine(outbounds, tunnels, "m-nat-unbound"),
     [],
   );
+});
+
+test("parsePortHoppingRanges accepts Go decimal ports with signs, leading zeros, whitespace, and either range separator", () => {
+  assert.deepEqual(parsePortHoppingRanges("\t+00001 , +8443\u0085-\u0085+8445, 29443 : +29444, +65535\n"), [
+    { start: 1, end: 1 },
+    { start: 8443, end: 8445 },
+    { start: 29443, end: 29444 },
+    { start: 65535, end: 65535 },
+  ]);
+  assert.deepEqual(parsePortHoppingRanges("+0,+65536,+1e4,0x20,-8443,++22,+5:+4,4:-5"), []);
+});
+
+test("HY2 inbound, QUIC, and WireGuard defaults skip plus-prefixed hopping ports", () => {
+  const entryInbounds = [{
+    machine_id: "m-entry",
+    protocol: "hysteria2",
+    listen_port: 9443,
+    enabled: true,
+    settings_json: JSON.stringify({ port_hopping: "+8443,+29443-+29445,+51820:+51821" }),
+  }];
+  const params = {
+    entryMachine: { id: "m-entry", name: "entry", public_ip: "203.0.113.10" },
+    entryInbounds,
+  };
+  assert.equal(suggestFreeInboundPort("m-entry", "hysteria2", entryInbounds), 8444);
+  assert.equal(buildReverseTunnelDefaults(params).entry_listen_endpoint, "quic://203.0.113.10:29446");
+  assert.equal(buildReverseTunnelDefaults({ ...params, transport: "wireguard" }).entry_listen_endpoint, "203.0.113.10:51822");
 });
 
 test("parsePortHoppingRanges and buildReverseTunnelDefaults avoid HY2 port_hopping ranges for QUIC and WireGuard", () => {

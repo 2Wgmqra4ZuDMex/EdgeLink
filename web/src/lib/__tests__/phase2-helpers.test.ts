@@ -489,7 +489,21 @@ test("validateWizardDomainAgainstCert accepts trailing-dot wildcard cert SANs", 
   assert.equal(apexRes.valid, false);
 });
 
-test("buildReverseTunnelDefaults defaults to wss_yamux, supports Nginx 443 hidden path, and supports quic_mux", () => {
+test("buildReverseTunnelDefaults defaults to QUIC on UDP 29443 with BBR and no bandwidth limits or obfuscation", () => {
+  const draft = buildReverseTunnelDefaults({
+    entryMachine: { id: "m-entry", name: "entry", public_ip: "203.0.113.10" },
+    targetMachine: { id: "m-nat", name: "target" },
+  });
+
+  assert.equal(draft.transport, "quic_mux");
+  assert.equal(draft.entry_listen_endpoint, "quic://203.0.113.10:29443");
+  assert.equal(draft.congestion_control, "bbr");
+  assert.equal(draft.up_mbps, 0);
+  assert.equal(draft.down_mbps, 0);
+  assert.equal(draft.obfs_type, "");
+});
+
+test("buildReverseTunnelDefaults uses the Nginx 443 hidden path for explicit WSS and skips occupied QUIC ports", () => {
   const nginxSites: Pick<
     NginxConfig,
     "id" | "machine_id" | "kind" | "domains" | "listen_ports" | "enabled"
@@ -524,10 +538,11 @@ test("buildReverseTunnelDefaults defaults to wss_yamux, supports Nginx 443 hidde
     "dls.mozheyu.top",
   ]);
 
-  const defaultWss = buildReverseTunnelDefaults({
+  const wssDraft = buildReverseTunnelDefaults({
     entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
     targetMachine: { id: "m-nat", name: "cmcc" },
     targetInbound: { id: "inb-hy2", listen_port: 18443, tag: "hy2-local" },
+    transport: "wss_yamux",
     entryNginxSites: nginxSites,
     existingTunnels: [
       {
@@ -538,16 +553,16 @@ test("buildReverseTunnelDefaults defaults to wss_yamux, supports Nginx 443 hidde
       },
     ],
   });
-  assert.equal(defaultWss.transport, "wss_yamux");
+  assert.equal(wssDraft.transport, "wss_yamux");
   assert.match(
-    defaultWss.entry_listen_endpoint,
+    wssDraft.entry_listen_endpoint,
     /^wss:\/\/dls\.mozheyu\.top\/el-tun-[0-9a-f]{16}$/,
   );
-  assert.equal(defaultWss.entry_bind_addr, "127.0.0.1:28444");
-  assert.equal(defaultWss.tls_fingerprint, "chrome");
-  assert.equal(defaultWss.protocols, "auto");
-  assert.equal(defaultWss.entry_local_port, 18444);
-  assert.equal(validateReverseTunnelDraft(defaultWss), null);
+  assert.equal(wssDraft.entry_bind_addr, "127.0.0.1:28444");
+  assert.equal(wssDraft.tls_fingerprint, "chrome");
+  assert.equal(wssDraft.protocols, "auto");
+  assert.equal(wssDraft.entry_local_port, 18444);
+  assert.equal(validateReverseTunnelDraft(wssDraft), null);
 
   const quicDraft = buildReverseTunnelDefaults({
     entryMachine: { id: "m-entry", name: "dallas", public_ip: "45.58.52.188" },
@@ -851,6 +866,56 @@ test("formatTLSModeLabel maps known TLS modes and falls back cleanly", () => {
   assert.equal(formatTLSModeLabel("custom_tls"), "custom_tls");
   assert.equal(formatTLSModeLabel(""), "—");
   assert.equal(formatTLSModeLabel(undefined), "—");
+});
+
+test("suggestFreeInboundPort skips HY2 hopping ranges and both endpoints for all aliases", () => {
+  for (const [key, range, expected] of [
+    ["port_hopping", "8441-8445", 8446],
+    ["ports", ["8443-8445"], 8446],
+    ["mport", "8441:8443", 8444],
+  ] as const) {
+    const inbound = {
+      machine_id: "m1",
+      protocol: "hysteria2",
+      listen_port: 9443,
+      enabled: true,
+      settings_json: JSON.stringify({ [key]: range }),
+    };
+    assert.equal(suggestFreeInboundPort("m1", "hysteria2", [inbound]), expected, key);
+  }
+});
+
+test("suggestFreeInboundPort skips same-machine HY2 ranges for loopback and ignores disabled or other-machine ranges", () => {
+  const inbound = {
+    machine_id: "m1",
+    protocol: "hysteria2",
+    listen: "203.0.113.10",
+    listen_port: 9443,
+    enabled: true,
+    settings_json: JSON.stringify({ port_hopping: "10442-10444" }),
+  };
+  const options = { loopback: true };
+  assert.equal(suggestFreeInboundPort("m1", "hysteria2", [inbound], options), 10445);
+  assert.equal(suggestFreeInboundPort("m1", "hysteria2", [
+    { ...inbound, enabled: false },
+    { ...inbound, machine_id: "m2" },
+  ], options), 10443);
+});
+
+test("suggestFreeInboundPort leaves VLESS and Trojan suggestions inside HY2 hopping ranges unchanged", () => {
+  const inbound = {
+    machine_id: "m1",
+    protocol: "hysteria2",
+    listen_port: 9443,
+    enabled: true,
+    settings_json: JSON.stringify({ port_hopping: "8441-8445,10442-10444" }),
+  };
+  for (const protocol of ["vless", "trojan"]) {
+    assert.equal(suggestFreeInboundPort("m1", protocol, [inbound], {
+      machine: { edge_443_mode: "nginx_stream_sni" },
+    }), 8443);
+    assert.equal(suggestFreeInboundPort("m1", protocol, [inbound], { loopback: true }), 10443);
+  }
 });
 
 test("suggestFreeInboundPort avoids occupied ports, v2ray_api 10085, and selects 443 vs 8443+", () => {

@@ -397,9 +397,9 @@ export interface PortRange {
 
 type Hysteria2InboundLike = Pick<
   Inbound,
-  "machine_id" | "protocol" | "listen_port"
+  "machine_id" | "listen_port"
 > &
-  Partial<Pick<Inbound, "tag" | "settings_json" | "enabled">>;
+  Partial<Pick<Inbound, "protocol" | "tag" | "settings_json" | "enabled">>;
 
 type TunnelEntryCertLike = Pick<CertificateView, "id" | "domains" | "status"> &
   Partial<Pick<CertificateView, "days_remaining" | "not_after">>;
@@ -689,6 +689,8 @@ export type BuiltReverseTunnelDefaults = ReverseTunnelPayload & {
   target_inbound_id: string;
 };
 
+export const DEFAULT_REVERSE_TUNNEL_TRANSPORT: TunnelTransport = "quic_mux";
+
 export function buildReverseTunnelDefaults(params: {
   entryMachine?: Pick<Machine, "id" | "name" | "public_ip"> | null;
   targetMachine?: Pick<Machine, "id" | "name"> | null;
@@ -715,7 +717,7 @@ export function buildReverseTunnelDefaults(params: {
 }): BuiltReverseTunnelDefaults {
   const entryMachineId = params.entryMachine?.id ?? "";
   const targetMachineId = params.targetMachine?.id ?? "";
-  const transport: TunnelTransport = params.transport ?? "wss_yamux";
+  const transport = params.transport ?? DEFAULT_REVERSE_TUNNEL_TRANSPORT;
 
   const entryTunnels = (params.existingTunnels ?? []).filter(
     (t) => !entryMachineId || t.entry_machine_id === entryMachineId,
@@ -2313,7 +2315,7 @@ export function formatTLSModeLabel(mode?: TLSMode | string): string {
 export function suggestFreeInboundPort(
   machineId: string,
   protocol: InboundProtocol | string,
-  existingInbounds: readonly (Pick<Inbound, "machine_id" | "listen_port"> & Partial<Pick<Inbound, "listen">>)[],
+  existingInbounds: readonly (Hysteria2InboundLike & Partial<Pick<Inbound, "listen">>)[],
   options?: {
     machine?: Pick<Machine, "edge_443_mode"> | null;
     loopback?: boolean;
@@ -2418,7 +2420,13 @@ export function suggestFreeInboundPort(
     return 443;
   }
 
-  let port = options?.loopback ? 10443 : 8443;
+  const preferredPort = options?.loopback ? 10443 : 8443;
+  if (normalizedProto === "hysteria2") {
+    const ranges = listMachineHysteria2UDPRanges(machineId, existingInbounds);
+    return pickFreeUDPPort(preferredPort, usedPorts, ranges.map(({ range }) => range));
+  }
+
+  let port = preferredPort;
   while (usedPorts.has(port) && port < 65535) {
     port += 1;
   }

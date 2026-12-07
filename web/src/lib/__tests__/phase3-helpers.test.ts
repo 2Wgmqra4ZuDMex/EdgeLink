@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   appendIPToSecurityBlacklist,
   applyOutboundTemplatePreset,
-  buildChainRequestPayload,
   buildOutboundTemplateSettings,
   buildResidentialSocksSettings,
   buildRouteRuleMatchObject,
@@ -12,9 +11,7 @@ import {
   canonicalizeIPOrCIDR,
   compareAgentVersions,
   createDefaultDeploymentFormState,
-  createDefaultRelayChainDraft,
   createDeploymentHeaderRow,
-  createEmptyChainHopDraft,
   DEFAULT_CLOUDFLARE_WARP_PUBLIC_KEY,
   DEFAULT_WARP_ENDPOINT,
   filterCredentialsForDeployProvider,
@@ -57,7 +54,6 @@ import {
   validateManualUpgradeInput,
   validateOutboundDraft,
   validatePosixCertPath,
-  validateRelayChainDraft,
   validateRouteRuleMatchForm,
   validateRouteRuleMatchJSON,
   validateSSHPostCommand,
@@ -67,84 +63,9 @@ import type {
   AccessCredentialView,
   AlertChannelView,
   CertDeployment,
-  Inbound,
-  Machine,
   Outbound,
   ReleaseAsset,
-  ReverseTunnel,
 } from "../../types/api.ts";
-
-const sampleMachines: Machine[] = [
-  {
-    id: "m-entry",
-    name: "HK Entry",
-    region: "HK",
-    network_mode: "public",
-    edge_443_mode: "nginx_stream_sni",
-    public_ip: "203.0.113.10",
-    dns_mode: "system",
-    dns_settings_json: "{}",
-    ops_ssh_enabled: false,
-    status: "online",
-    capabilities_json: "{}",
-    desired_version: 1,
-    applied_version: 1,
-    last_error: "",
-    telemetry_json: "{}",
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-  },
-  {
-    id: "m-land",
-    name: "US Landing",
-    region: "US",
-    network_mode: "public",
-    edge_443_mode: "singbox_direct",
-    public_ip: "198.51.100.20",
-    dns_mode: "unbound_local",
-    dns_settings_json: "{}",
-    ops_ssh_enabled: false,
-    status: "online",
-    capabilities_json: "{}",
-    desired_version: 1,
-    applied_version: 1,
-    last_error: "",
-    telemetry_json: "{}",
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-  },
-];
-
-const sampleInbounds: Inbound[] = [
-  {
-    id: "inb-entry-443",
-    machine_id: "m-entry",
-    tag: "vless-reality-443",
-    protocol: "vless",
-    listen: "0.0.0.0",
-    listen_port: 443,
-    tls_mode: "reality",
-    transport_json: "{}",
-    settings_json: "{}",
-    enabled: true,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-  },
-  {
-    id: "inb-land-1443",
-    machine_id: "m-land",
-    tag: "land-hy2",
-    protocol: "hysteria2",
-    listen: "0.0.0.0",
-    listen_port: 1443,
-    tls_mode: "acme_cert",
-    transport_json: "{}",
-    settings_json: "{}",
-    enabled: true,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-  },
-];
 
 const sampleOutbounds: Outbound[] = [
   {
@@ -193,54 +114,6 @@ const sampleOutbounds: Outbound[] = [
     tag: "pre-hop-socks",
     type: "socks",
     settings_json: '{"server":"127.0.0.1","server_port":1080}',
-    enabled: true,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-  },
-];
-
-const sampleTunnels: ReverseTunnel[] = [
-  {
-    id: "tun-active",
-    name: "hk-nat-1",
-    entry_machine_id: "m-entry",
-    target_machine_id: "m-land",
-    transport: "wss_yamux",
-    entry_listen_endpoint: "wss://hk.example.com:8443/tun",
-    entry_local_port: 18443,
-    target_inbound_id: "inb-land-1443",
-    status: "connected",
-    latency_ms: 25,
-    enabled: true,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-  },
-  {
-    id: "tun-disabled",
-    name: "hk-nat-off",
-    entry_machine_id: "m-entry",
-    target_machine_id: "m-land",
-    transport: "wireguard",
-    entry_listen_endpoint: "203.0.113.10:51820",
-    entry_local_port: 18444,
-    target_inbound_id: "inb-land-1443",
-    status: "pending",
-    latency_ms: 0,
-    enabled: false,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-  },
-  {
-    id: "tun-other-entry",
-    name: "us-nat",
-    entry_machine_id: "m-land",
-    target_machine_id: "m-entry",
-    transport: "wss_yamux",
-    entry_listen_endpoint: "wss://us.example.com:8443/tun",
-    entry_local_port: 18445,
-    target_inbound_id: "inb-entry-443",
-    status: "connected",
-    latency_ms: 30,
     enabled: true,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
@@ -451,160 +324,6 @@ test("route rule preset builder, parser, and cross-machine DNS invariant validat
   assert.equal(allowDirectResolve.error, undefined);
 });
 
-test("validateRelayChainDraft enforces self-loop, reality protocol, reverse tunnel, hop ordering, and tag rules", () => {
-  const ctx = {
-    machines: sampleMachines,
-    inbounds: sampleInbounds,
-    outbounds: sampleOutbounds,
-    reverseTunnels: sampleTunnels,
-  };
-
-  // Self-loop rejected
-  const selfLoopDraft = createDefaultRelayChainDraft(ctx);
-  selfLoopDraft.landing_machine_id = selfLoopDraft.entry_machine_id;
-  const selfLoopErrs = validateRelayChainDraft(selfLoopDraft, ctx);
-  assert.ok(selfLoopErrs.some((e) => e.includes("自环")));
-
-  // Reality on non-VLESS landing_inbound rejected
-  const badRealityDraft = createDefaultRelayChainDraft(ctx);
-  badRealityDraft.landing_inbound_source = "create";
-  badRealityDraft.landing_inbound_protocol = "trojan";
-  badRealityDraft.landing_inbound_tls_mode = "reality";
-  const badRealityErrs = validateRelayChainDraft(badRealityDraft, ctx);
-  assert.ok(badRealityErrs.some((e) => e.includes("Reality")));
-
-  // Reverse tunnel belonging to another machine or disabled rejected
-  const otherTunnelDraft = createDefaultRelayChainDraft(ctx);
-  otherTunnelDraft.mode = "reverse_tunnel";
-  otherTunnelDraft.reverse_tunnel_id = "tun-other-entry";
-  assert.ok(
-    validateRelayChainDraft(otherTunnelDraft, ctx).some((e) =>
-      e.includes("不属于当前公网入口"),
-    ),
-  );
-
-  const disabledTunnelDraft = createDefaultRelayChainDraft(ctx);
-  disabledTunnelDraft.mode = "reverse_tunnel";
-  disabledTunnelDraft.reverse_tunnel_id = "tun-disabled";
-  assert.ok(
-    validateRelayChainDraft(disabledTunnelDraft, ctx).some((e) => e.includes("停用")),
-  );
-
-  // Reserved tag, duplicate tag, non-detourable hop, and existing hop after detour rejected
-  const badHopsDraft = createDefaultRelayChainDraft(ctx);
-  badHopsDraft.detour_outbound_id = "out-hop-socks";
-  badHopsDraft.outbound_tag = "direct";
-  const existingAfterDetour = createEmptyChainHopDraft("h1");
-  existingAfterDetour.mode = "existing";
-  existingAfterDetour.outbound_id = "out-direct";
-  const badBlockHop = createEmptyChainHopDraft("h2");
-  badBlockHop.mode = "inline";
-  badBlockHop.type = "block";
-  badBlockHop.tag = "pre-hop-socks";
-  badHopsDraft.hops = [existingAfterDetour, badBlockHop];
-
-  const hopErrs = validateRelayChainDraft(badHopsDraft, ctx);
-  assert.ok(hopErrs.some((e) => e.includes("不能排在前置出站")));
-  assert.ok(hopErrs.some((e) => e.includes("block")));
-  assert.ok(hopErrs.some((e) => e.includes("冲突")));
-  assert.ok(hopErrs.some((e) => e.includes("保留名称")));
-
-  // Raw route_match_json with action: "resolve" rejected in chains
-  const resolveDraft = createDefaultRelayChainDraft(ctx);
-  resolveDraft.use_raw_route_match = true;
-  resolveDraft.route_match_json = '{"action":"resolve"}';
-  assert.ok(
-    validateRelayChainDraft(resolveDraft, ctx).some((e) => e.includes("resolve")),
-  );
-});
-
-test("buildChainRequestPayload constructs exact Go chainRequest fields and omits node_name/group_ids when entry has 0 inbounds", () => {
-  const ctx = {
-    machines: sampleMachines,
-    inbounds: sampleInbounds,
-    outbounds: sampleOutbounds,
-    reverseTunnels: sampleTunnels,
-  };
-
-  // edgelink_machine with inline hop + urltest group
-  const draft = createDefaultRelayChainDraft(ctx);
-  draft.landing_inbound_source = "existing";
-  draft.landing_inbound_id = "inb-land-1443";
-  draft.group_outbound_type = "urltest";
-  draft.group_outbound_tag = "ai-auto-group";
-  const hop = createEmptyChainHopDraft("h1");
-  hop.mode = "inline";
-  hop.tag = "mid-socks";
-  hop.type = "socks";
-  hop.server = "10.0.0.2";
-  hop.server_port = "1080";
-  draft.hops = [hop];
-  draft.node_name = "HK-US-AI";
-  draft.group_ids = ["grp-vip"];
-
-  const payload = buildChainRequestPayload(draft, { hasEntryInbound: true });
-  assert.equal(payload.mode, "edgelink_machine");
-  assert.equal(payload.entry_machine_id, "m-entry");
-  assert.equal(payload.landing_machine_id, "m-land");
-  assert.equal(payload.landing_inbound_id, "inb-land-1443");
-  assert.equal(payload.group_outbound_type, "urltest");
-  assert.equal(payload.group_outbound_tag, "ai-auto-group");
-  assert.equal(payload.node_name, "HK-US-AI");
-  assert.deepEqual(payload.group_ids, ["grp-vip"]);
-  assert.deepEqual(payload.hops, [
-    {
-      tag: "mid-socks",
-      type: "socks",
-      settings: { server: "10.0.0.2", server_port: 1080, version: "5" },
-    },
-  ]);
-
-  // reverse_tunnel direct mode & residential_socks mode
-  const revDraft = createDefaultRelayChainDraft(ctx);
-  revDraft.mode = "reverse_tunnel";
-  revDraft.reverse_tunnel_id = "tun-active";
-  revDraft.reverse_tunnel_forward_mode = "direct";
-  const revPayload = buildChainRequestPayload(revDraft, { hasEntryInbound: true });
-  assert.equal(revPayload.mode, "reverse_tunnel");
-  assert.equal(revPayload.reverse_tunnel_id, "tun-active");
-  assert.equal(revPayload.outbound_type, "direct");
-
-  const socksDraft = createDefaultRelayChainDraft(ctx);
-  socksDraft.mode = "residential_socks";
-  socksDraft.socks_type = "http";
-  socksDraft.socks_server = "res.proxy.local";
-  socksDraft.socks_port = "8080";
-  const socksPayload = buildChainRequestPayload(socksDraft, { hasEntryInbound: true });
-  assert.deepEqual(socksPayload.socks, {
-    type: "http",
-    server: "res.proxy.local",
-    server_port: 8080,
-  });
-
-  // When entry machine has 0 enabled inbounds, node_name and group_ids MUST be omitted
-  const noEntryInboundPayload = buildChainRequestPayload(draft, {
-    hasEntryInbound: false,
-  });
-  assert.equal(noEntryInboundPayload.node_name, undefined);
-  assert.equal(noEntryInboundPayload.group_ids, undefined);
-  assert.equal(noEntryInboundPayload.entry_inbound_id, undefined);
-
-  // WARP mode payload
-  const warpDraft = createDefaultRelayChainDraft(ctx);
-  warpDraft.mode = "warp";
-  warpDraft.warp_private_key = "warp-priv-123";
-  warpDraft.warp_reserved_raw = "1, 2, 3";
-  const warpPayload = buildChainRequestPayload(warpDraft, { hasEntryInbound: true });
-  assert.deepEqual(warpPayload.warp, {
-    private_key: "warp-priv-123",
-    public_key: DEFAULT_CLOUDFLARE_WARP_PUBLIC_KEY,
-    endpoint: DEFAULT_WARP_ENDPOINT,
-    addresses: ["172.16.0.2/32"],
-    reserved: [1, 2, 3],
-    mtu: 1280,
-  });
-});
-
 test("parseByteList preserves duplicate WARP reserved bytes and rejects non-decimal values", () => {
   assert.deepEqual(parseByteList("12, 12, 34"), { bytes: [12, 12, 34] });
   assert.deepEqual(parseByteList("0, 0, 0"), { bytes: [0, 0, 0] });
@@ -623,138 +342,6 @@ test("parseEndpointHostPort requires strict decimal ports", () => {
   assert.ok(hexPort.error?.includes("1-65535"));
   const sciPort = parseEndpointHostPort("1.2.3.4:1e2");
   assert.ok(sciPort.error?.includes("1-65535"));
-});
-
-test("buildChainRequestPayload omits rule_set for inbound and custom route modes", () => {
-  const ctx = {
-    machines: sampleMachines,
-    inbounds: sampleInbounds,
-    outbounds: sampleOutbounds,
-    reverseTunnels: sampleTunnels,
-  };
-
-  const inboundDraft = createDefaultRelayChainDraft(ctx);
-  inboundDraft.route_mode = "inbound";
-  inboundDraft.extra_rule_set_raw = "geosite-youtube";
-  const inboundPayload = buildChainRequestPayload(inboundDraft, { hasEntryInbound: true });
-  assert.equal(inboundPayload.route_mode, "inbound");
-  assert.equal(inboundPayload.rule_set, undefined);
-
-  const customDraft = createDefaultRelayChainDraft(ctx);
-  customDraft.route_mode = "custom";
-  customDraft.domain_suffix_raw = "example.com";
-  const customPayload = buildChainRequestPayload(customDraft, { hasEntryInbound: true });
-  assert.equal(customPayload.route_mode, "custom");
-  assert.equal(customPayload.rule_set, undefined);
-  assert.deepEqual(customPayload.domain_suffix, ["example.com"]);
-
-  const aiDraft = createDefaultRelayChainDraft(ctx);
-  const aiPayload = buildChainRequestPayload(aiDraft, { hasEntryInbound: true });
-  assert.deepEqual(aiPayload.rule_set, ["geosite-openai", "geosite-anthropic"]);
-});
-
-test("validateRelayChainDraft rejects empty existing landing_inbound_id, hysteria2 none auto-create, and cross-machine hop outbound_id", () => {
-  const crossMachineOutbounds: Outbound[] = [
-    ...sampleOutbounds,
-    {
-      id: "out-land-socks",
-      machine_id: "m-land",
-      tag: "land-socks",
-      type: "socks",
-      settings_json: '{"server":"127.0.0.1","server_port":1080}',
-      enabled: true,
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z",
-    },
-  ];
-  const ctx = {
-    machines: sampleMachines,
-    inbounds: sampleInbounds,
-    outbounds: crossMachineOutbounds,
-    reverseTunnels: sampleTunnels,
-  };
-
-  const emptyExistingDraft = createDefaultRelayChainDraft(ctx);
-  emptyExistingDraft.landing_inbound_source = "existing";
-  emptyExistingDraft.landing_inbound_id = "";
-  assert.ok(
-    validateRelayChainDraft(emptyExistingDraft, ctx).some((e) =>
-      e.includes("已有入站"),
-    ),
-  );
-
-  const hy2CreateDraft = createDefaultRelayChainDraft(ctx);
-  hy2CreateDraft.landing_inbound_source = "create";
-  hy2CreateDraft.landing_inbound_protocol = "hysteria2";
-  hy2CreateDraft.landing_inbound_tls_mode = "none";
-  assert.ok(
-    validateRelayChainDraft(hy2CreateDraft, ctx).some((e) =>
-      e.includes("Hysteria2"),
-    ),
-  );
-
-  const crossHopDraft = createDefaultRelayChainDraft(ctx);
-  const crossHop = createEmptyChainHopDraft("h-cross");
-  crossHop.mode = "existing";
-  crossHop.outbound_id = "out-land-socks";
-  crossHopDraft.hops = [crossHop];
-  assert.ok(
-    validateRelayChainDraft(crossHopDraft, ctx).some((e) =>
-      e.includes("不属于当前公网入口或不存在"),
-    ),
-  );
-});
-
-test("http and socks inline hops respect tls_enabled without silent TLS emission", () => {
-  const ctx = {
-    machines: sampleMachines,
-    inbounds: sampleInbounds,
-    outbounds: sampleOutbounds,
-    reverseTunnels: sampleTunnels,
-  };
-
-  const draft = createDefaultRelayChainDraft(ctx);
-  const httpPlain = createEmptyChainHopDraft("h-http-plain");
-  httpPlain.type = "http";
-  httpPlain.tls_enabled = false;
-  httpPlain.server = "10.0.0.2";
-  httpPlain.server_port = "8080";
-  httpPlain.server_name = "stale.example.com";
-
-  const httpTls = createEmptyChainHopDraft("h-http-tls");
-  httpTls.type = "http";
-  httpTls.tls_enabled = true;
-  httpTls.server = "10.0.0.3";
-  httpTls.server_port = "8443";
-  httpTls.server_name = "proxy.example.com";
-
-  const socksHop = createEmptyChainHopDraft("h-socks");
-  socksHop.type = "socks";
-  socksHop.tls_enabled = true;
-  socksHop.server = "10.0.0.4";
-  socksHop.server_port = "1080";
-  socksHop.server_name = "stale.example.com";
-
-  draft.hops = [httpPlain, httpTls, socksHop];
-  const payload = buildChainRequestPayload(draft, { hasEntryInbound: true });
-  assert.deepEqual(payload.hops, [
-    {
-      type: "http",
-      settings: { server: "10.0.0.2", server_port: 8080 },
-    },
-    {
-      type: "http",
-      settings: {
-        server: "10.0.0.3",
-        server_port: 8443,
-        tls: { enabled: true, server_name: "proxy.example.com" },
-      },
-    },
-    {
-      type: "socks",
-      settings: { server: "10.0.0.4", server_port: 1080, version: "5" },
-    },
-  ]);
 });
 
 test("OutboundDialog builder omits TLS when tls_enabled is false and protects extra keys on edit round-trip", () => {

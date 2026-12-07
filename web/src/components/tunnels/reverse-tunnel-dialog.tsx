@@ -44,6 +44,7 @@ import { api } from "@/lib/api-client";
 import { matchesCertDomain } from "@/lib/nginx-templates";
 import {
   buildReverseTunnelDefaults,
+  DEFAULT_REVERSE_TUNNEL_TRANSPORT,
   extractTunnelPublicUDPPort,
   findTunnelPortHoppingConflict,
   generateTunnelWsPath,
@@ -258,7 +259,7 @@ export function NatTunnelOrchestrationForm({
   const [name, setName] = useState("");
   const [entryMachineId, setEntryMachineId] = useState("");
   const [targetMachineId, setTargetMachineId] = useState("");
-  const [transport, setTransport] = useState<TunnelTransport>("wss_yamux");
+  const [transport, setTransport] = useState<TunnelTransport>(DEFAULT_REVERSE_TUNNEL_TRANSPORT);
   const [innerProtocol, setInnerProtocol] = useState<TunnelInnerProtocol>("vless");
   const [autoCreateTargetInbound, setAutoCreateTargetInbound] = useState(true);
   const [autoCreateEntryOutbound, setAutoCreateEntryOutbound] = useState(true);
@@ -423,7 +424,6 @@ export function NatTunnelOrchestrationForm({
         entryMachine: entryCandidate,
         targetMachine: targetCandidate,
         targetInbound: undefined,
-        transport: "wss_yamux",
         entryNginxSites: nginxConfigs,
         entryInbounds: inbounds,
         certificates,

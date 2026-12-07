@@ -14,11 +14,7 @@ import type {
   AuthStatusResponse,
   CertDeployment,
   CertificateView,
-  ChainListItem,
   ChainPresetsResponse,
-  ChainPreviewResponse,
-  ChainProvisionResponse,
-  ChainRequest,
   ControlActionResponse,
   CreateMachineResponse,
   DNSMode,
@@ -756,18 +752,7 @@ export const api = {
       }),
   },
   chains: {
-    list: () => request<ChainListItem[]>("/chains"),
     presets: () => request<ChainPresetsResponse>("/chains/presets"),
-    preview: (payload: ChainRequest) =>
-      request<ChainPreviewResponse>("/chains/preview", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }),
-    provision: (payload: ChainRequest) =>
-      request<ChainProvisionResponse>("/chains/provision", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }),
   },
   releases: {
     latest: () => request<ReleaseInfo>("/releases/latest"),

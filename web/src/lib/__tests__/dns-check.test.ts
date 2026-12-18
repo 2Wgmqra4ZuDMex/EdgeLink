@@ -248,14 +248,22 @@ test("DNS check presentation: a reapply pre-empted by a whole-machine apply", ()
   assert.match(lost.detail, /恢复失败，当前方式未知/);
 });
 
-test("DNS check presentation: a target that has not been applied is not shown as waiting", () => {
-  // The target (v4) failed after a skipped DNS step; the result belongs to the applied v3.
+test("DNS check presentation: a target that has not been applied yet reads neutrally", () => {
+  // Applied v3, target v4: either still being applied (the seconds after a
+  // push) or failed after a skipped DNS step. The panel cannot tell which, so
+  // it must not read as a failure, nor as waiting for a check.
   const p = formatDNSCheck(
     machine({ version: 3, state: "unchecked", status_reason: "version_mismatch" }, { applied_version: 3, desired_version: 4 }),
   );
-  assert.equal(p.label, "新配置 v4 未应用成功，结果对应 v3");
-  assert.match(p.detail, /目标配置 v4 还没在这台机器上应用成功，检测结果对应已应用的 v3/);
+  assert.equal(p.label, "新配置 v4 尚未应用，结果对应 v3");
+  assert.match(p.detail, /目标配置 v4 还没有在这台机器上应用（可能正在应用，也可能应用失败），检测结果对应已应用的 v3/);
+  assert.doesNotMatch(p.label, /失败|成功/);
   assert.doesNotMatch(`${p.label}${p.detail}`, /等待确认|未检测|通过/);
+  // An old error message does not change it: last_error is not tied to a version.
+  const withOldError = formatDNSCheck(
+    machine({ version: 3, state: "unchecked", status_reason: "version_mismatch" }, { applied_version: 3, desired_version: 4, last_error: "sing-box check failed" }),
+  );
+  assert.equal(withOldError.label, p.label);
   // Applied version caught up, result still from the previous one: waiting.
   const waiting = formatDNSCheck(
     machine({ version: 3, state: "unchecked", status_reason: "version_mismatch" }, { applied_version: 4, desired_version: 4 }),

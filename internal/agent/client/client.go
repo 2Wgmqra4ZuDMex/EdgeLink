@@ -164,6 +164,8 @@ type Client struct {
 	dnsJobCh        chan dnsJob
 	dnsJobKind      string
 	dnsJobCancel    context.CancelFunc
+	dnsLastTrial    dnsTrial
+	dnsLastApplyAt  time.Time
 	dnsCompatLogged bool
 	dnsInterval     time.Duration
 	dnsInitialDelay time.Duration

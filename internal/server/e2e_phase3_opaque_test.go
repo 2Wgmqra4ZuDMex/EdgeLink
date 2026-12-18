@@ -6998,12 +6998,17 @@ func opaqueRunTier3(t *testing.T, bins opaqueBinaries) {
 				DNSCheck       *struct {
 					AutoSupported bool   `json:"auto_supported"`
 					Method        string `json:"method"`
+					ChoiceReason  string `json:"choice_reason"`
+					Standard      string `json:"standard"`
 					State         string `json:"state"`
 					Version       int64  `json:"version"`
 				} `json:"dns_check"`
 			}
 			srv.doJSON(http.MethodGet, srv.apiPath("/api/machines/"+land.ID), nil, true, http.StatusOK, &view)
+			// udp_ok and a standard candidate trial only come from the automatic
+			// path; the legacy path would report reason "legacy" and no trials.
 			return view.DNSCheck != nil && view.DNSCheck.AutoSupported && view.DNSCheck.Method == "standard" &&
+				view.DNSCheck.ChoiceReason == "udp_ok" && view.DNSCheck.Standard == "ok" &&
 				view.DNSCheck.State == "available" && view.DNSCheck.Version == view.DesiredVersion
 		}, "landing dns_check shows automatic standard recursion for the current target")
 	})

@@ -911,6 +911,99 @@ func TestClient_DNSCheckLifecycle(t *testing.T) {
 	})
 }
 
+func TestClient_DNSResultVisibility(t *testing.T) {
+	newClient := func(t *testing.T, method string) (*Client, *autoDNSMock, string) {
+		t.Helper()
+		dir := t.TempDir()
+		statePath := filepath.Join(dir, "state.json")
+		mock := newAutoDNSMock(method)
+		cl := newDNSTestClient(t, statePath, mock, &mockDriver{})
+		cl.dnsInitialDelay = time.Hour
+		cl.dnsInterval = time.Hour
+		cl.beginDNSSession(true)
+		return cl, mock, statePath
+	}
+
+	t.Run("check_keeps_last_candidate_trials_and_reason", func(t *testing.T) {
+		cl, _, _ := newClient(t, dnsmgr.MethodTCPOnly)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		applied := cl.dnsCheckSnapshot()
+		if applied.TCPOnly != "ok" || applied.ChoiceReason != dnsmgr.ChoiceUDPFailed {
+			t.Fatalf("apply report = %+v", applied)
+		}
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindCheck})
+		r := cl.dnsCheckSnapshot()
+		if r.Kind != "check" || r.Seq <= applied.Seq {
+			t.Fatalf("expected a new check result, got %+v", r)
+		}
+		if r.TCPOnly != "ok" || r.ChoiceReason != dnsmgr.ChoiceUDPFailed || r.Standard != applied.Standard {
+			t.Fatalf("a read-only check must keep the last candidate trials and reason: %+v", r)
+		}
+	})
+
+	t.Run("periodic_check_waits_after_an_apply_result", func(t *testing.T) {
+		cl, mock, _ := newClient(t, dnsmgr.MethodStandard)
+		cl.dnsInitialDelay = 20 * time.Millisecond
+		cl.dnsInterval = 500 * time.Millisecond
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { defer wg.Done(); cl.dnsCheckLoop(ctx) }()
+		defer func() { cancel(); wg.Wait() }()
+		time.Sleep(200 * time.Millisecond)
+		if _, _, _, c := mock.counts(); c != 0 {
+			t.Fatalf("the first periodic check must not replace a fresh apply result before it is reported (checks=%d)", c)
+		}
+		if r := cl.dnsCheckSnapshot(); r.Kind != "apply" {
+			t.Fatalf("apply result replaced: %+v", r)
+		}
+		waitCond(t, 3*time.Second, func() bool { _, _, _, c := mock.counts(); return c >= 1 }, "periodic check after the interval")
+	})
+
+	t.Run("upgraded_legacy_record_reports_legacy_reason", func(t *testing.T) {
+		dir := t.TempDir()
+		statePath := filepath.Join(dir, "state.json")
+		sha := shaHex([]byte(dnsTestTemplate))
+		if err := os.WriteFile(statePath, []byte(`{"machine_id":"m","applied_version":1,"singbox_sha256":"","dns_sha256":"`+sha+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mock := newAutoDNSMock(dnsmgr.MethodStandard)
+		cl := newDNSTestClient(t, statePath, mock, &mockDriver{})
+		cl.beginDNSSession(true)
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindCheck})
+		r := cl.dnsCheckSnapshot()
+		if r == nil || r.Method != dnsmgr.MethodStandard || r.ChoiceReason != dnsmgr.ChoiceLegacy {
+			t.Fatalf("an upgraded edge must report the kept standard method with reason legacy: %+v", r)
+		}
+	})
+
+	t.Run("switch_to_system_replaces_old_result_once", func(t *testing.T) {
+		cl, _, _ := newClient(t, dnsmgr.MethodStandard)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		applyDNSFrame(t, cl, singboxFrame(2, &protocol.DesiredDNS{Mode: "system"}, "a"))
+		r := cl.dnsCheckSnapshot()
+		if r == nil || r.Method != dnsmgr.MethodSystem || r.Version != 2 || r.UDP != "" || r.Local != "" || r.Standard != "" {
+			t.Fatalf("system mode must replace the old Unbound result: %+v", r)
+		}
+		seq := r.Seq
+		applyDNSFrame(t, cl, singboxFrame(3, &protocol.DesiredDNS{Mode: "system"}, "b"))
+		if r := cl.dnsCheckSnapshot(); r.Seq != seq {
+			t.Fatalf("staying in system mode must not publish new results: %+v", r)
+		}
+	})
+
+	t.Run("system_after_first_failure_on_new_machine", func(t *testing.T) {
+		cl, mock, _ := newClient(t, dnsmgr.MethodStandard)
+		mock.failReason = dnsmgr.ReasonPathsFailed
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		applyDNSFrame(t, cl, singboxFrame(2, &protocol.DesiredDNS{Mode: "system"}, "a"))
+		if r := cl.dnsCheckSnapshot(); r.Method != dnsmgr.MethodSystem || r.Version != 2 || r.Reason != "" || r.UDP != "" {
+			t.Fatalf("an earlier failure must not stay visible after switching to system DNS: %+v", r)
+		}
+	})
+}
+
 func TestClient_DNSAutoHandshakeWithoutWelcomeConfirmation(t *testing.T) {
 	hub := newMockHub(t)
 	mock := newAutoDNSMock(dnsmgr.MethodTCPOnly)

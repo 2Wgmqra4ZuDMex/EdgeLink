@@ -135,6 +135,8 @@ func (c *Client) beginDNSSession(negotiated bool) {
 	c.dnsSession++
 	c.dnsEpoch++
 	c.dnsReport = nil
+	c.dnsLastTrial = dnsTrial{}
+	c.dnsLastApplyAt = time.Time{}
 	c.dnsJobKind = ""
 	c.dnsJobCh = make(chan dnsJob, 1)
 	if c.dnsAuto != nil && !negotiated && !c.dnsCompatLogged {
@@ -185,10 +187,27 @@ func (c *Client) publishDNSReport(session, epoch uint64, rep *protocol.DNSCheckR
 			return false
 		}
 	}
+	if rep.Kind == dnsKindCheck {
+		// A read-only check refreshes paths, samples and time; it keeps the
+		// candidate trials of the last apply/reapply for the same method.
+		if c.dnsLastTrial.method == rep.Method {
+			rep.Standard, rep.TCPOnly = c.dnsLastTrial.standard, c.dnsLastTrial.tcpOnly
+		}
+	} else {
+		c.dnsLastTrial = dnsTrial{method: rep.Method, standard: rep.Standard, tcpOnly: rep.TCPOnly}
+		c.dnsLastApplyAt = c.now()
+	}
 	c.dnsSeq++
 	rep.Seq = c.dnsSeq
 	c.dnsReport = rep
 	return true
+}
+
+// dnsTrial is the candidate trial outcome of the last apply/reapply result.
+type dnsTrial struct {
+	method   string
+	standard string
+	tcpOnly  string
 }
 
 // dnsCheckSnapshot returns a copy of the latest report for heartbeats.
@@ -220,7 +239,11 @@ func buildDNSReport(kind string, version int64, rec dnsRecord, method string, ch
 		OmittedOptions: append([]string(nil), rec.omitted...),
 		Reason:         reason,
 	}
-	if method == dnsmgr.MethodUnknown || method == dnsmgr.MethodNone {
+	if rep.ChoiceReason == "" && rec.method == "" && rec.sha != "" && method == dnsmgr.MethodStandard {
+		// Applied by a release without automatic selection: kept as standard.
+		rep.ChoiceReason = dnsmgr.ChoiceLegacy
+	}
+	if method == dnsmgr.MethodUnknown || method == dnsmgr.MethodNone || method == dnsmgr.MethodSystem {
 		rep.ChoiceReason = ""
 		rep.AppliedOptions = nil
 		rep.OmittedOptions = nil
@@ -267,6 +290,19 @@ type dnsAutoStep struct {
 	restore func(context.Context) error
 	report  *protocol.DNSCheckReport
 	changed bool
+	// sameSelection: the method record is exactly what was in effect before.
+	sameSelection bool
+}
+
+func sameDNSRecord(a, b dnsRecord) bool {
+	return a.sha == b.sha && a.base == b.base && a.method == b.method && a.reason == b.reason &&
+		strings.Join(a.applied, ",") == strings.Join(b.applied, ",") && strings.Join(a.omitted, ",") == strings.Join(b.omitted, ",")
+}
+
+func (c *Client) hasNonSystemDNSReport() bool {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	return c.dnsReport != nil && c.dnsReport.Method != dnsmgr.MethodSystem
 }
 
 // applyDNSAuto runs the DNS step of a Desired State on a dns_auto_v1
@@ -340,6 +376,16 @@ func (c *Client) applyDNSAuto(ctx context.Context, payload protocol.SyncDesiredS
 		stepStatus = "reloaded"
 	}
 	steps["dns"] = protocol.ApplyStepResult{Status: stepStatus, DurationMS: dur}
+	res.sameSelection = sameDNSRecord(prevRec, res.next)
+	if out.Selected != nil && out.Selected.Method == dnsmgr.MethodSystem {
+		// Leaving local recursion (or never having had it) replaces any
+		// earlier Unbound result once; staying in system mode publishes nothing.
+		if prevRec.sha != "" || c.hasNonSystemDNSReport() {
+			res.changed = true
+			res.report = buildDNSReport(dnsKindApply, payload.DesiredVersion, dnsRecord{}, dnsmgr.MethodSystem, nil, "")
+		}
+		return res, true
+	}
 	if !out.Skipped && out.Check != nil {
 		res.changed = true
 		res.report = buildDNSReport(dnsKindApply, payload.DesiredVersion, res.next, reportMethod(res.next), out.Check, "")
@@ -387,7 +433,7 @@ func (c *Client) finishDNSAuto(st *dnsAutoStep, prevApplied, version int64, pers
 		return
 	}
 	if !st.changed {
-		if persistErr == nil {
+		if persistErr == nil && st.sameSelection {
 			c.reassociateDNSReport(prevApplied, version)
 		}
 		return
@@ -526,6 +572,15 @@ func (c *Client) dnsCheckLoop(ctx context.Context) {
 			return
 		case <-timer.C:
 			c.dnsMu.Lock()
+			if !c.dnsLastApplyAt.IsZero() {
+				// Let a fresh apply/reapply result reach the Center Node (it
+				// rides on the next heartbeat) before a check replaces it.
+				if wait := c.dnsInterval - c.now().Sub(c.dnsLastApplyAt); wait > 0 {
+					c.dnsMu.Unlock()
+					timer.Reset(wait)
+					continue
+				}
+			}
 			idle := c.dnsJobKind == ""
 			if idle {
 				c.dnsJobKind = dnsKindCheck

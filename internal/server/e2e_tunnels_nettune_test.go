@@ -149,12 +149,14 @@ func e2eStartCustomEdgeAgent(
 		LogDir:         nginxLogDir,
 		AutoInstall:    &autoInstall,
 	})
+	writeE2EUnboundMain(t, unboundConf, unboundConfD)
 	dnsMgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 		UnboundBin:      bins.legacyNginxBin,
 		MainConfigPath:  unboundConf,
 		ManagedConfPath: unboundManaged,
 		AutoInstall:     &autoInstall,
 		ProbeFunc:       func(context.Context) error { return nil },
+		Exchange:        e2eFakeDNSExchange,
 	})
 
 	wssCfg := opts.wssConfig

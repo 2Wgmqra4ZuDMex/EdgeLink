@@ -938,6 +938,7 @@ func opaqueStartInProcessAgentWithProbe(
 		}
 	}(watchLn)
 
+	writeE2EUnboundMain(t, unboundConf, unboundConfD)
 	autoInstall := false
 	dnsMgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 		UnboundBin:      unboundBin,
@@ -945,6 +946,7 @@ func opaqueStartInProcessAgentWithProbe(
 		ManagedConfPath: unboundManaged,
 		AutoInstall:     &autoInstall,
 		ProbeFunc:       probeFn,
+		Exchange:        e2eFakeDNSExchange,
 	})
 	nginxMgr := nginx.NewHostManager(nginx.Config{
 		NginxBin:       nginxBin,
@@ -1760,12 +1762,14 @@ func opaqueRunTier1F1(t *testing.T, bins opaqueBinaries) {
 		t.Setenv("PATH", binDir)
 		dir := opaqueSpaceFreeTempDir(t)
 		autoInstall := true
+		writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 		mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 			UnboundBin:      "unbound",
 			MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 			ManagedConfPath: filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf"),
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       func(context.Context) error { return nil },
+			Exchange:        e2eFakeDNSExchange,
 		})
 		out, err := mgr.Apply(context.Background(), &protocol.DesiredDNS{
 			Mode:       "unbound_local",
@@ -1793,12 +1797,14 @@ func opaqueRunTier1F1(t *testing.T, bins opaqueBinaries) {
 		t.Setenv("PATH", binDir)
 		dir := opaqueSpaceFreeTempDir(t)
 		autoInstall := true
+		writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 		mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 			UnboundBin:      "unbound",
 			MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 			ManagedConfPath: filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf"),
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       func(context.Context) error { return nil },
+			Exchange:        e2eFakeDNSExchange,
 		})
 		if _, err := mgr.Apply(context.Background(), &protocol.DesiredDNS{
 			Mode:       "unbound_local",
@@ -1825,12 +1831,14 @@ func opaqueRunTier1F1(t *testing.T, bins opaqueBinaries) {
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		autoInstall := false
+		writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 		mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 			UnboundBin:      unboundBin,
 			MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 			ManagedConfPath: filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf"),
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       func(context.Context) error { return nil },
+			Exchange:        e2eFakeDNSExchange,
 		})
 		out, err := mgr.Apply(context.Background(), &protocol.DesiredDNS{
 			Mode:       "unbound_local",
@@ -1859,12 +1867,14 @@ func opaqueRunTier1F1(t *testing.T, bins opaqueBinaries) {
 			t.Setenv("PATH", binDir)
 			dir := opaqueSpaceFreeTempDir(t)
 			autoInstall := true
+			writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 			mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 				UnboundBin:      "unbound",
 				MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 				ManagedConfPath: filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf"),
 				AutoInstall:     &autoInstall,
 				ProbeFunc:       func(context.Context) error { return nil },
+				Exchange:        e2eFakeDNSExchange,
 			})
 			out, err := mgr.Apply(context.Background(), &protocol.DesiredDNS{
 				Mode:       "unbound_local",
@@ -1916,12 +1926,14 @@ func opaqueRunTier1F1(t *testing.T, bins opaqueBinaries) {
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		autoInstall := false
+		writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 		mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 			UnboundBin:      unboundBin,
 			MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 			ManagedConfPath: filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf"),
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       func(context.Context) error { return nil },
+			Exchange:        e2eFakeDNSExchange,
 		})
 		desired := &protocol.DesiredDNS{
 			Mode:       "unbound_local",
@@ -4738,12 +4750,14 @@ func opaqueRunTier2F1(t *testing.T, bins opaqueBinaries) {
 	t.Run("Tier2_F1_SystemDNSModeSkipsAptGet", func(t *testing.T) {
 		dir := opaqueSpaceFreeTempDir(t)
 		autoInstall := true
+		writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 		mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 			UnboundBin:      "nonexistent-unbound",
 			MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 			ManagedConfPath: filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf"),
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       func(context.Context) error { return nil },
+			Exchange:        e2eFakeDNSExchange,
 		})
 		out, err := mgr.Apply(context.Background(), &protocol.DesiredDNS{Mode: "system"})
 		if err != nil || out.AutoInstalled {
@@ -4763,12 +4777,14 @@ func opaqueRunTier2F1(t *testing.T, bins opaqueBinaries) {
 		if runtime.GOOS != "linux" {
 			autoInstall = true // On Windows/macOS even AutoInstall=true must fail cleanly without apt-get.
 		}
+		writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 		mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 			UnboundBin:      filepath.Join(dir, "missing-unbound"),
 			MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 			ManagedConfPath: filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf"),
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       func(context.Context) error { return nil },
+			Exchange:        e2eFakeDNSExchange,
 		})
 		if _, err := mgr.Apply(context.Background(), &protocol.DesiredDNS{
 			Mode:       "unbound_local",
@@ -4791,12 +4807,14 @@ func opaqueRunTier2F1(t *testing.T, bins opaqueBinaries) {
 
 		managed := filepath.Join(dir, "unbound.conf.d", "zz-edgelink.conf")
 		autoInstall := false
+		writeE2EUnboundMain(t, filepath.Join(dir, "unbound.conf"), filepath.Join(dir, "unbound.conf.d"))
 		mgr := dnsmgr.NewUnboundHostManager(dnsmgr.Config{
 			UnboundBin:      unboundBin,
 			MainConfigPath:  filepath.Join(dir, "unbound.conf"),
 			ManagedConfPath: managed,
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       func(context.Context) error { return nil },
+			Exchange:        e2eFakeDNSExchange,
 		})
 		goodText := "server:\n    interface: 127.0.0.1\n    port: 53\n"
 		if _, err := mgr.Apply(context.Background(), &protocol.DesiredDNS{

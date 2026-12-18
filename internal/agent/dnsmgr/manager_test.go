@@ -3,7 +3,6 @@ package dnsmgr
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -14,7 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/miekg/dns"
 
 	"edgelink/internal/pkg/protocol"
 )
@@ -49,8 +49,13 @@ func newTestManager(t *testing.T) (*UnboundHostManager, string, string) {
 	mgr.stat = func(string) (os.FileInfo, error) {
 		return nil, os.ErrNotExist
 	}
-	mgr.readinessTimeout = 80 * time.Millisecond
-	mgr.readinessInterval = 10 * time.Millisecond
+	if err := os.MkdirAll(filepath.Dir(mainConf), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostMain := "server:\n  verbosity: 1\nremote-control:\n  control-enable: no\ninclude: \"" + filepath.Join(filepath.Dir(managedConf), "*.conf") + "\"\n"
+	if err := os.WriteFile(mainConf, []byte(hostMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return mgr, mainConf, managedConf
 }
 
@@ -101,7 +106,7 @@ func TestUnboundHostManager_KnotStubUnsupported(t *testing.T) {
 }
 
 func TestUnboundHostManager_AutoInstallApplyProbeAndIdempotentSkip(t *testing.T) {
-	mgr, _, managedConf := newTestManager(t)
+	mgr, mainConf, managedConf := newTestManager(t)
 	installed := false
 	alive := false
 	var calls []cmdCall
@@ -175,7 +180,10 @@ func TestUnboundHostManager_AutoInstallApplyProbeAndIdempotentSkip(t *testing.T)
 				}
 			}
 		}
-		if c.bin == "/usr/sbin/unbound-checkconf" && len(c.args) == 1 && c.args[0] == managedConf {
+		if c.bin == "/usr/sbin/unbound-checkconf" && len(c.args) == 1 {
+			if c.args[0] != mainConf {
+				t.Fatalf("unbound-checkconf must validate the main config, not %s", c.args[0])
+			}
 			sawCheckConf = true
 		}
 	}
@@ -183,7 +191,7 @@ func TestUnboundHostManager_AutoInstallApplyProbeAndIdempotentSkip(t *testing.T)
 		t.Fatalf("expected DEBIAN_FRONTEND=noninteractive in apt-get install, calls=%+v", calls)
 	}
 	if !sawCheckConf {
-		t.Fatalf("expected unbound-checkconf on %s, calls=%+v", managedConf, calls)
+		t.Fatalf("expected unbound-checkconf on %s, calls=%+v", mainConf, calls)
 	}
 	if probeCalls == 0 {
 		t.Fatal("expected readiness probe to be called")
@@ -301,10 +309,7 @@ func TestUnboundHostManager_CheckConfAndProbeFailuresRollBack(t *testing.T) {
 
 func TestUnboundHostManager_SwitchBackToSystemRemovesManagedFileOnly(t *testing.T) {
 	mgr, mainConf, managedConf := newTestManager(t)
-	if err := os.MkdirAll(filepath.Dir(mainConf), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	hostMain := "# host owned unbound.conf\nserver:\n  verbosity: 1\n"
+	hostMain := "# host owned unbound.conf\nserver:\n  verbosity: 1\ninclude: \"" + filepath.Join(filepath.Dir(managedConf), "*.conf") + "\"\n"
 	if err := os.WriteFile(mainConf, []byte(hostMain), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -405,32 +410,6 @@ func TestUnboundHostManager_VersionReloadAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestProbeLocalDNS_RealLoopbackUDPPacket(t *testing.T) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("ListenPacket: %v", err)
-	}
-	defer pc.Close()
-
-	go func() {
-		buf := make([]byte, 512)
-		n, addr, rerr := pc.ReadFrom(buf)
-		if rerr != nil || n < 12 {
-			return
-		}
-		resp := make([]byte, n)
-		copy(resp, buf[:n])
-		resp[2] |= 0x80 // QR=1 response bit
-		_, _ = pc.WriteTo(resp, addr)
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := probeLocalDNS(ctx, pc.LocalAddr().String()); err != nil {
-		t.Fatalf("probeLocalDNS against loopback UDP responder failed: %v", err)
-	}
-}
-
 func listenMatchingLoopbackTCPAndUDP(t *testing.T) (net.Listener, net.PacketConn) {
 	t.Helper()
 
@@ -488,51 +467,33 @@ func listenMatchingLoopbackTCPAndUDP(t *testing.T) (net.Listener, net.PacketConn
 	return nil, nil
 }
 
-func TestProbeLocalDNS_TCPFallbackWhenUDPSilentlyDrops(t *testing.T) {
-	tcpLn, udpPC := listenMatchingLoopbackTCPAndUDP(t)
-	defer tcpLn.Close()
-	defer udpPC.Close()
-
-	// Drain UDP packets without ever sending a response (simulating silent UDP drop).
-	go func() {
-		buf := make([]byte, 512)
-		for {
-			if _, _, rerr := udpPC.ReadFrom(buf); rerr != nil {
-				return
-			}
+func TestUnboundHostManager_LegacyReadinessUsesRealSamples(t *testing.T) {
+	mgr, _, _ := newTestManager(t)
+	mgr.lookPath = func(file string) (string, error) {
+		switch file {
+		case "unbound":
+			return "/usr/sbin/unbound", nil
+		case "unbound-checkconf":
+			return "/usr/sbin/unbound-checkconf", nil
+		case "unbound-control":
+			return "/usr/sbin/unbound-control", nil
+		default:
+			return "", errors.New("not found")
 		}
-	}()
-
-	// Respond to TCP DNS query with a valid DNS header (QR=1).
-	go func() {
-		conn, aerr := tcpLn.Accept()
-		if aerr != nil {
-			return
-		}
-		defer conn.Close()
-		hdr := make([]byte, 2)
-		if _, rerr := io.ReadFull(conn, hdr); rerr != nil {
-			return
-		}
-		qLen := int(binary.BigEndian.Uint16(hdr))
-		if qLen < 12 || qLen > 4096 {
-			return
-		}
-		q := make([]byte, qLen)
-		if _, rerr := io.ReadFull(conn, q); rerr != nil {
-			return
-		}
-		q[2] |= 0x80
-		resp := make([]byte, 2+len(q))
-		binary.BigEndian.PutUint16(resp[:2], uint16(len(q)))
-		copy(resp[2:], q)
-		_, _ = conn.Write(resp)
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-	defer cancel()
-	if err := probeLocalDNS(ctx, tcpLn.Addr().String()); err != nil {
-		t.Fatalf("probeLocalDNS TCP fallback failed under 400ms budget when UDP dropped packets: %v", err)
+	}
+	mgr.runCmd = func(context.Context, []string, string, ...string) (string, error) { return "", nil }
+	mgr.aliveProbe = func(context.Context) bool { return false }
+	// A responder that only echoes a valid header (the old false success) must not pass.
+	mgr.exchange = func(_ context.Context, _ string, _ string, q *dns.Msg) (*dns.Msg, error) {
+		r := new(dns.Msg)
+		r.SetReply(q)
+		r.RecursionAvailable = true
+		return r, nil
+	}
+	_, err := mgr.Apply(context.Background(), makeDesiredUnbound("server:\n  interface: 127.0.0.1\n"))
+	var rb *RollbackError
+	if !errors.As(err, &rb) || !strings.Contains(err.Error(), "readiness") {
+		t.Fatalf("header-only answers must fail readiness, got %v", err)
 	}
 }
 

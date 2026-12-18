@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/miekg/dns"
 	"gopkg.in/yaml.v3"
 
 	"edgelink/internal/agent/client"
@@ -265,29 +266,141 @@ func runUnboundHelper(args []string) int {
 	return 0
 }
 
+// expandUnboundIncludes returns the config lines of path with include: globs
+// expanded, mirroring how unbound-checkconf reads the main config.
+func expandUnboundIncludes(path string, depth int) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "include:") && depth < 4 {
+			pattern := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "include:")), "\"")
+			matches, _ := filepath.Glob(pattern)
+			for _, m := range matches {
+				sub, err := expandUnboundIncludes(m, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, sub...)
+			}
+			continue
+		}
+		out = append(out, line)
+	}
+	return out, nil
+}
+
+var e2eUnboundOptionDefaults = map[string]string{
+	"interface-automatic": "no",
+	"port":                "53",
+	"do-udp":              "yes",
+	"do-tcp":              "yes",
+	"tcp-upstream":        "no",
+	"tls-upstream":        "no",
+	"outgoing-num-tcp":    "10",
+	"discard-timeout":     "1900",
+	"control-enable":      "yes",
+}
+
 func runUnboundCheckconfHelper(args []string) int {
-	var confPath string
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			confPath = a
+	var confPath, opt string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-o" && i+1 < len(args) {
+			opt = args[i+1]
+			i++
+			continue
+		}
+		if !strings.HasPrefix(args[i], "-") {
+			confPath = args[i]
 		}
 	}
 	if confPath == "" {
 		fmt.Fprintln(os.Stderr, "unbound-checkconf: missing config path")
 		return 1
 	}
-	data, err := os.ReadFile(confPath)
+	lines, err := expandUnboundIncludes(confPath, 0)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "unbound-checkconf: read %s: %v\n", confPath, err)
 		return 1
 	}
-	content := string(data)
+	if opt != "" {
+		var vals []string
+		for _, l := range lines {
+			if idx := strings.Index(l, ":"); idx > 0 && strings.TrimSpace(l[:idx]) == opt {
+				vals = append(vals, strings.TrimSpace(l[idx+1:]))
+			}
+		}
+		switch {
+		case opt == "interface" || opt == "access-control":
+			for _, v := range vals {
+				fmt.Println(v)
+			}
+		case len(vals) > 0:
+			fmt.Println(vals[len(vals)-1])
+		default:
+			fmt.Println(e2eUnboundOptionDefaults[opt])
+		}
+		return 0
+	}
+	content := strings.Join(lines, "\n")
 	if strings.Contains(content, "edgelink-invalid-directive") {
 		fmt.Fprintf(os.Stderr, "%s: error: unknown keyword 'edgelink-invalid-directive'\n", confPath)
 		return 1
 	}
 	appendHelperLog(filepath.Dir(os.Args[0]), "unbound-calls.log", "checkconf")
 	return 0
+}
+
+// writeE2EUnboundMain writes a host-owned main config that includes the managed
+// directory, as the Debian package does, with remote control explicitly off.
+func writeE2EUnboundMain(t testing.TB, mainConf, confD string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(mainConf), 0o755); err != nil {
+		t.Fatalf("mkdir unbound main dir: %v", err)
+	}
+	body := "server:\n  verbosity: 1\nremote-control:\n  control-enable: no\ninclude: \"" + filepath.Join(confD, "*.conf") + "\"\n"
+	if err := os.WriteFile(mainConf, []byte(body), 0o644); err != nil {
+		t.Fatalf("write unbound main config: %v", err)
+	}
+}
+
+// e2eFakeDNSExchange answers authoritative path samples and local first-ask
+// samples in memory so E2E tests never send a real DNS query.
+func e2eFakeDNSExchange(_ context.Context, _ string, _ string, q *dns.Msg) (*dns.Msg, error) {
+	r := new(dns.Msg)
+	r.SetReply(q)
+	if len(q.Question) != 1 {
+		return r, nil
+	}
+	qq := q.Question[0]
+	if !q.RecursionDesired {
+		r.Authoritative = true
+		soa, err := dns.NewRR(qq.Name + " 86400 IN SOA a.example. hostmaster.example. 1 1800 900 604800 86400")
+		if err != nil {
+			return nil, err
+		}
+		r.Answer = append(r.Answer, soa)
+		return r, nil
+	}
+	r.RecursionAvailable = true
+	var rrText string
+	switch qq.Qtype {
+	case dns.TypeA:
+		rrText = qq.Name + " 60 IN A 1.2.3.4"
+	case dns.TypeAAAA:
+		rrText = qq.Name + " 60 IN AAAA 2606:4700::1"
+	default:
+		return r, nil
+	}
+	rr, err := dns.NewRR(rrText)
+	if err != nil {
+		return nil, err
+	}
+	r.Answer = append(r.Answer, rr)
+	return r, nil
 }
 
 func runUnboundControlHelper(args []string) int {
@@ -903,6 +1016,7 @@ func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Con
 	linkOrCopyHelper(e.t, exe, unboundBinPath)
 	linkOrCopyHelper(e.t, exe, filepath.Join(binDir, "unbound-checkconf"+suffix))
 	linkOrCopyHelper(e.t, exe, filepath.Join(binDir, "unbound-control"+suffix))
+	writeE2EUnboundMain(e.t, mainConf, confD)
 
 	autoInstall := false
 	dnsApplyDone := &atomic.Int64{}
@@ -913,6 +1027,7 @@ func (e *e2eEnv) startAgentWithDNS(machineToken string, probeFn func(context.Con
 			ManagedConfPath: managedConf,
 			AutoInstall:     &autoInstall,
 			ProbeFunc:       probeFn,
+			Exchange:        e2eFakeDNSExchange,
 		}),
 		applyDone: dnsApplyDone,
 	}

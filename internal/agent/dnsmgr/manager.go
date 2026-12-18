@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"edgelink/internal/pkg/protocol"
@@ -24,18 +24,26 @@ const (
 	defaultMainConfigPath  = "/etc/unbound/unbound.conf"
 	defaultManagedConfPath = "/etc/unbound/unbound.conf.d/zz-edgelink.conf"
 	defaultListenAddr      = "127.0.0.1:53"
-	defaultReadyTimeout    = 3 * time.Second
-	defaultReadyInterval   = 150 * time.Millisecond
+	probeFuncTimeout       = 3 * time.Second
+	aliveDialTimeout       = 800 * time.Millisecond
 )
 
-// ApplyOutcome reports the actions taken during Manager.Apply.
+// ApplyOutcome reports the actions taken during Manager.Apply or ApplyAuto.
 type ApplyOutcome struct {
 	Changed       bool
 	Reloaded      bool
 	Skipped       bool
 	RolledBack    bool
 	AutoInstalled bool
-	SHA256        string
+	// SHA256 is the digest of the file actually written (the effective config).
+	SHA256 string
+	// Check carries path and local sample results of an automatic selection.
+	Check *Check
+	// Selected is set only when an automatic selection is in effect.
+	Selected *Selection
+	// Restore undoes this apply once (original bytes and running config) when a
+	// later Desired State step fails. Nil when nothing was changed.
+	Restore func(context.Context) error
 }
 
 // RollbackError wraps an apply/reload failure along with any secondary error
@@ -109,7 +117,10 @@ type Config struct {
 	MainConfigPath  string
 	ManagedConfPath string
 	AutoInstall     *bool
-	ProbeFunc       func(context.Context) error
+	// ProbeFunc replaces process liveness and legacy readiness checks in tests.
+	ProbeFunc func(context.Context) error
+	// Exchange replaces real DNS exchanges (path and local sample checks) in tests.
+	Exchange ExchangeFunc
 }
 
 type cmdRunner func(ctx context.Context, env []string, bin string, args ...string) (string, error)
@@ -120,19 +131,19 @@ type fileStat func(name string) (os.FileInfo, error)
 // with on-demand installation, unbound-checkconf verification, 127.0.0.1:53 readiness
 // probing, and byte-exact rollback.
 type UnboundHostManager struct {
-	cfg               Config
-	autoInstall       bool
-	goos              string
-	lookPath          pathLookup
-	runCmd            cmdRunner
-	stat              fileStat
-	aliveProbe        func(context.Context) bool
-	probeFunc         func(context.Context) error
-	readinessTimeout  time.Duration
-	readinessInterval time.Duration
+	cfg         Config
+	autoInstall bool
+	goos        string
+	lookPath    pathLookup
+	runCmd      cmdRunner
+	stat        fileStat
+	aliveProbe  func(context.Context) bool
+	probeFunc   func(context.Context) error
+	exchange    ExchangeFunc
 
-	applyMu sync.Mutex
-	lastSHA string
+	applyMu    sync.Mutex
+	lastSHA    string
+	checkRound atomic.Uint64
 }
 
 var (
@@ -152,17 +163,20 @@ func NewUnboundHostManager(cfg Config) *UnboundHostManager {
 		cfg.ManagedConfPath = defaultManagedConfPath
 	}
 	autoInstall := cfg.AutoInstall == nil || *cfg.AutoInstall
+	exchange := cfg.Exchange
+	if exchange == nil {
+		exchange = defaultExchange
+	}
 
 	return &UnboundHostManager{
-		cfg:               cfg,
-		autoInstall:       autoInstall,
-		goos:              runtime.GOOS,
-		lookPath:          exec.LookPath,
-		runCmd:            execCmdRunner,
-		stat:              os.Stat,
-		probeFunc:         cfg.ProbeFunc,
-		readinessTimeout:  defaultReadyTimeout,
-		readinessInterval: defaultReadyInterval,
+		cfg:         cfg,
+		autoInstall: autoInstall,
+		goos:        runtime.GOOS,
+		lookPath:    exec.LookPath,
+		runCmd:      execCmdRunner,
+		stat:        os.Stat,
+		probeFunc:   cfg.ProbeFunc,
+		exchange:    exchange,
 	}
 }
 
@@ -387,7 +401,9 @@ func (m *UnboundHostManager) Version(ctx context.Context) string {
 	return ""
 }
 
-// IsAlive checks whether Unbound is currently running and serving DNS without acquiring applyMu.
+// IsAlive is a process hint only: the Unbound service is active or something
+// accepts connections on the loopback DNS port. It never proves resolution
+// works; use CheckDNS for that. It does not acquire applyMu.
 func (m *UnboundHostManager) IsAlive(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -408,39 +424,41 @@ func (m *UnboundHostManager) IsAlive(ctx context.Context) bool {
 			}
 		}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-	defer cancel()
-	return probeLocalDNS(probeCtx, defaultListenAddr) == nil
+	d := net.Dialer{Timeout: aliveDialTimeout}
+	conn, err := d.DialContext(ctx, "tcp", defaultListenAddr)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func (m *UnboundHostManager) checkConfLocked(ctx context.Context) error {
+	_, err := m.checkMainConf(ctx)
+	return err
+}
+
+// checkMainConf validates the main configuration the service actually loads,
+// which includes the managed file. The bare managed fragment is never checked
+// on its own: package defaults such as remote control make it fail or pass
+// for reasons that do not apply to the merged config.
+func (m *UnboundHostManager) checkMainConf(ctx context.Context) (string, error) {
 	checkBin, err := m.lookupTool("unbound-checkconf")
 	if err != nil || strings.TrimSpace(checkBin) == "" {
-		return fmt.Errorf("unbound-checkconf binary not found")
+		return "", fmt.Errorf("unbound-checkconf binary not found")
 	}
-
-	var targets []string
-	if fileExists(m.cfg.ManagedConfPath) {
-		targets = append(targets, m.cfg.ManagedConfPath)
+	if !fileExists(m.cfg.MainConfigPath) {
+		return "", fmt.Errorf("unbound main config %s not found", m.cfg.MainConfigPath)
 	}
-	if fileExists(m.cfg.MainConfigPath) {
-		targets = append(targets, m.cfg.MainConfigPath)
-	}
-	if len(targets) == 0 {
-		targets = append(targets, m.cfg.ManagedConfPath)
-	}
-
-	for _, target := range targets {
-		out, cerr := m.runCmd(ctx, nil, checkBin, target)
-		if cerr != nil {
-			msg := strings.TrimSpace(out)
-			if msg == "" {
-				msg = cerr.Error()
-			}
-			return fmt.Errorf("unbound-checkconf %s failed: %s", target, msg)
+	out, cerr := m.runCmd(ctx, nil, checkBin, m.cfg.MainConfigPath)
+	if cerr != nil {
+		msg := strings.TrimSpace(out)
+		if msg == "" {
+			msg = cerr.Error()
 		}
+		return out, fmt.Errorf("unbound-checkconf %s failed: %s", m.cfg.MainConfigPath, msg)
 	}
-	return nil
+	return out, nil
 }
 
 func (m *UnboundHostManager) reloadOrStartLocked(ctx context.Context) error {
@@ -484,44 +502,26 @@ func (m *UnboundHostManager) reloadOrStartLocked(ctx context.Context) error {
 	return errors.New(strings.Join(errs, "; "))
 }
 
+// waitReady runs one round of real first-ask samples against the local
+// resolver (ProbeFunc replaces it in tests). A process or header check is not
+// enough to call the resolver ready.
 func (m *UnboundHostManager) waitReady(ctx context.Context, listenAddr string) error {
-	timeout := m.readinessTimeout
-	if timeout <= 0 {
-		timeout = defaultReadyTimeout
+	if m.probeFunc != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, probeFuncTimeout)
+		defer cancel()
+		if err := m.probeFunc(probeCtx); err != nil {
+			return fmt.Errorf("dns readiness check on %s failed: %w", listenAddr, err)
+		}
+		return nil
 	}
-	interval := m.readinessInterval
-	if interval <= 0 {
-		interval = defaultReadyInterval
+	res := checkLocalWith(ctx, m.exchange, listenAddr, localSampleSets[0], localProbeOptions{total: localCheckTimeout, slow: defaultLocalSlow, now: time.Now})
+	if res.Status == SampleOK {
+		return nil
 	}
-
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for attempt := 0; ; attempt++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		if m.probeFunc != nil {
-			lastErr = m.probeFunc(probeCtx)
-		} else {
-			lastErr = probeLocalDNS(probeCtx, listenAddr)
-		}
-		cancel()
-		if lastErr == nil {
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			break
-		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return fmt.Errorf("dns readiness check on %s failed: %w", listenAddr, lastErr)
+	return fmt.Errorf("dns readiness check on %s failed: samples %d/%d (%s)", listenAddr, res.Passed, res.Total, res.Detail)
 }
 
 func (m *UnboundHostManager) lookupTool(name string) (string, error) {
@@ -580,107 +580,6 @@ func validateLoopbackListenAddr(addr string) error {
 	}
 	if port != "53" {
 		return fmt.Errorf("dns listen_addr %q must bind port 53", addr)
-	}
-	return nil
-}
-
-func probeLocalDNS(ctx context.Context, listenAddr string) error {
-	if strings.TrimSpace(listenAddr) == "" {
-		listenAddr = defaultListenAddr
-	}
-	// 17-byte minimal DNS standard query for "." (root) IN NS, RD=1.
-	query := []byte{
-		0x45, 0x4C, // ID = "EL"
-		0x01, 0x00, // Flags: Standard query, RD=1
-		0x00, 0x01, // QDCOUNT = 1
-		0x00, 0x00, // ANCOUNT = 0
-		0x00, 0x00, // NSCOUNT = 0
-		0x00, 0x00, // ARCOUNT = 0
-		0x00,       // QNAME = "." (root)
-		0x00, 0x02, // QTYPE = NS
-		0x00, 0x01, // QCLASS = IN
-	}
-
-	udpBudget := 250 * time.Millisecond
-	if d, ok := ctx.Deadline(); ok {
-		if half := time.Until(d) / 2; half > 0 && half < udpBudget {
-			udpBudget = half
-		}
-	}
-	udpCtx, cancelUDP := context.WithTimeout(ctx, udpBudget)
-	udpErr := probeDNSUDP(udpCtx, listenAddr, query)
-	cancelUDP()
-	if udpErr == nil {
-		return nil
-	}
-	if tcpErr := probeDNSTCP(ctx, listenAddr, query); tcpErr == nil {
-		return nil
-	}
-	return udpErr
-}
-
-func probeDNSUDP(ctx context.Context, addr string, query []byte) error {
-	dialer := net.Dialer{Timeout: 400 * time.Millisecond}
-	conn, err := dialer.DialContext(ctx, "udp", addr)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	deadline := time.Now().Add(400 * time.Millisecond)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
-
-	if _, err := conn.Write(query); err != nil {
-		return err
-	}
-	buf := make([]byte, 512)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return err
-	}
-	if n < 12 || buf[0] != query[0] || buf[1] != query[1] || (buf[2]&0x80) == 0 {
-		return errors.New("invalid DNS UDP response header")
-	}
-	return nil
-}
-
-func probeDNSTCP(ctx context.Context, addr string, query []byte) error {
-	dialer := net.Dialer{Timeout: 400 * time.Millisecond}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	deadline := time.Now().Add(400 * time.Millisecond)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
-
-	pkt := make([]byte, 2+len(query))
-	binary.BigEndian.PutUint16(pkt[:2], uint16(len(query)))
-	copy(pkt[2:], query)
-	if _, err := conn.Write(pkt); err != nil {
-		return err
-	}
-	hdr := make([]byte, 2)
-	if _, err := conn.Read(hdr); err != nil {
-		return err
-	}
-	msgLen := int(binary.BigEndian.Uint16(hdr))
-	if msgLen < 12 || msgLen > 4096 {
-		return errors.New("invalid DNS TCP response length")
-	}
-	resp := make([]byte, msgLen)
-	if _, err := conn.Read(resp); err != nil {
-		return err
-	}
-	if resp[0] != query[0] || resp[1] != query[1] || (resp[2]&0x80) == 0 {
-		return errors.New("invalid DNS TCP response header")
 	}
 	return nil
 }

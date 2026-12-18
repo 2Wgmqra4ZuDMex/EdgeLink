@@ -73,6 +73,12 @@ import {
 } from "@/components/shared/status-badge";
 import { api } from "@/lib/api-client";
 import {
+  dnsActionAvailability,
+  dnsCheckNotes,
+  formatDNSCheck,
+  formatDNSResult,
+} from "@/lib/dns-check";
+import {
   formatBytes,
   formatDateTime,
   formatUptime,
@@ -98,6 +104,92 @@ import type {
   ReverseTunnel,
   TunnelTelemetry,
 } from "@/types/api";
+
+function MachineDNSCheckSection({
+  machine,
+  busy,
+  onAction,
+}: {
+  machine: Machine;
+  busy: boolean;
+  onAction: (action: "check_dns" | "reapply_dns") => void;
+}) {
+  const view = machine.dns_check;
+  const shown = formatDNSCheck(machine);
+  const notes = dnsCheckNotes(machine);
+  const actions = dnsActionAvailability(machine);
+  const applyKind = view?.kind === "apply" || view?.kind === "reapply";
+  const hasReport = Boolean(view?.auto_supported && view.kind);
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="font-medium">本机 DNS 检测</h3>
+      <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
+        <span className="text-muted-foreground">所选模式</span>
+        <span>{formatDNSModeLabel(machine.dns_mode)}</span>
+        <span className="text-muted-foreground">实际方式</span>
+        <span>{shown.method}</span>
+        <span className="text-muted-foreground">选择原因</span>
+        <span>{shown.choice || "—"}</span>
+        <span className="text-muted-foreground">本机首问样本</span>
+        <span>{shown.label}</span>
+        {hasReport ? (
+          <>
+            <span className="text-muted-foreground">对外 UDP 通路</span>
+            <span>{formatDNSResult(view?.udp)}</span>
+            <span className="text-muted-foreground">对外 TCP 通路</span>
+            <span>{formatDNSResult(view?.tcp)}</span>
+            {applyKind ? (
+              <>
+                <span className="text-muted-foreground">标准递归试查</span>
+                <span>{view?.standard ? formatDNSResult(view.standard) : "未试"}</span>
+                <span className="text-muted-foreground">仅 TCP 试查</span>
+                <span>{view?.tcp_only ? formatDNSResult(view.tcp_only) : "未试"}</span>
+              </>
+            ) : null}
+            <span className="text-muted-foreground">首问耗时</span>
+            <span>{view?.local === "ok" || view?.local === "failed" ? `${view?.elapsed_ms ?? 0} ms` : "—"}</span>
+            <span className="text-muted-foreground">检测时间</span>
+            <span>{formatDateTime(view?.checked_at)}</span>
+            <span className="text-muted-foreground">检测对应版本</span>
+            <span>v{view?.version ?? "—"}（已应用 v{machine.applied_version}）</span>
+          </>
+        ) : null}
+      </div>
+      {notes.length > 0 ? (
+        <ul className="flex list-disc flex-col gap-1 pl-5 text-xs text-muted-foreground">
+          {notes.map((note) => (
+            <li key={note}>{note}</li>
+          ))}
+        </ul>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!actions.enabled || busy}
+          onClick={() => onAction("check_dns")}
+        >
+          {busy ? <Spinner data-icon="inline-start" /> : <ActivityIcon data-icon="inline-start" />}
+          再检测一次
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!actions.enabled || busy}
+          onClick={() => onAction("reapply_dns")}
+        >
+          {busy ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
+          重新应用 DNS
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {actions.enabled
+          ? "「再检测一次」只检查，不改配置；「重新应用 DNS」会重新选择方式，可能短暂影响解析。"
+          : `暂不可用：${actions.reason}`}
+      </p>
+    </div>
+  );
+}
 
 function formatTunnelStateText(
   tun: ReverseTunnel,
@@ -135,6 +227,7 @@ export function MachinesPage() {
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [reloadingNginxId, setReloadingNginxId] = useState<string | null>(null);
   const [reloadingDnsId, setReloadingDnsId] = useState<string | null>(null);
+  const [dnsActionId, setDnsActionId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Machine | null>(null);
   const [createdMachine, setCreatedMachine] = useState<CreateMachineResponse | null>(null);
@@ -253,6 +346,31 @@ export function MachinesPage() {
       toast.error(err instanceof Error ? err.message : "发送重载 DNS 指令失败");
     } finally {
       setReloadingDnsId(null);
+    }
+  };
+
+  const handleDNSAction = async (
+    machine: Machine,
+    action: "check_dns" | "reapply_dns",
+  ) => {
+    setDnsActionId(machine.id);
+    try {
+      const res = await api.machines.control(machine.id, action);
+      if (res.success) {
+        // 受理不等于检测完成：结果随下一次心跳上报，届时再刷新。
+        toast.success(
+          action === "check_dns"
+            ? `${machine.name} 已受理再检测，结果将在下一次心跳后刷新`
+            : `${machine.name} 已受理重新应用 DNS，结果将在下一次心跳后刷新`,
+        );
+        window.setTimeout(() => void loadMachines(), 16000);
+      } else {
+        toast.error(res.message || `${machine.name} 未受理该指令`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "发送 DNS 指令失败");
+    } finally {
+      setDnsActionId(null);
     }
   };
 
@@ -442,6 +560,11 @@ export function MachinesPage() {
                             <Badge variant="secondary">
                               {formatDNSModeLabel(m.dns_mode)}
                             </Badge>
+                            {m.dns_mode === "unbound_local" ? (
+                              <Badge variant="outline">
+                                DNS {formatDNSCheck(m).label}
+                              </Badge>
+                            ) : null}
                             {m.net_tune_profile && m.net_tune_profile !== "off" ? (
                               <Badge variant="secondary">
                                 {formatNetTuneLabel(m.net_tune_profile)}
@@ -728,6 +851,14 @@ export function MachinesPage() {
 
                   <Separator />
 
+                  <MachineDNSCheckSection
+                    machine={inspecting}
+                    busy={dnsActionId === inspecting.id}
+                    onAction={(action) => void handleDNSAction(inspecting, action)}
+                  />
+
+                  <Separator />
+
                   <div className="flex flex-col gap-2">
                     <h3 className="font-medium">网络调优状态</h3>
                     <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs">
@@ -807,7 +938,7 @@ export function MachinesPage() {
                       <span className="text-muted-foreground">Nginx 版本</span>
                       <span>{caps.nginx_version || "未安装 / —"}</span>
                       <span className="text-muted-foreground">Unbound 版本</span>
-                      <span>{caps.unbound_version || "未安装 / —"}</span>
+                      <span>{caps.unbound_version || "握手时未上报"}</span>
                       <span className="text-muted-foreground">最近心跳</span>
                       <span>{formatDateTime(inspecting.last_seen_at)}</span>
                     </div>

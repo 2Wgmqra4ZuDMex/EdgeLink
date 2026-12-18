@@ -31,6 +31,33 @@ export interface Machine {
   telemetry_json: string;
   created_at: string;
   updated_at: string;
+  /** DNS check of the current connection (Center Node with automatic DNS selection). */
+  dns_check?: DNSCheckView;
+}
+
+/** Latest automatic local DNS selection / check reported on the current connection. */
+export interface DNSCheckView {
+  version?: number;
+  seq?: number;
+  kind?: "apply" | "reapply" | "check";
+  method?: "standard" | "tcp_only" | "system" | "none" | "unknown";
+  choice_reason?: string;
+  udp?: string;
+  tcp?: string;
+  standard?: string;
+  tcp_only?: string;
+  local?: "ok" | "failed" | "unchecked";
+  detail?: string;
+  reason?: string;
+  passed?: number;
+  total?: number;
+  elapsed_ms?: number;
+  applied_options?: string[];
+  omitted_options?: string[];
+  auto_supported: boolean;
+  state: "available" | "unavailable" | "unchecked";
+  status_reason?: "offline" | "pending" | "version_mismatch" | "stale" | "unsupported";
+  checked_at?: string;
 }
 
 export interface CreateMachineResponse extends Machine {
@@ -535,7 +562,9 @@ export type MachineControlAction =
   | "reload_singbox"
   | "check_status"
   | "upgrade_agent"
-  | "nginx_log_summary";
+  | "nginx_log_summary"
+  | "check_dns"
+  | "reapply_dns";
 
 export interface ControlActionResponse {
   request_id: string;

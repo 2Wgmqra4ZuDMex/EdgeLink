@@ -394,6 +394,9 @@ export function MachineFormDialog({
                       <span className="text-xs text-muted-foreground">
                         仅在本机 127.0.0.1:53 监听，为代理出站提供独立无污染的本机递归 DNS 解析。
                       </span>
+                      <span className="text-xs text-muted-foreground">
+                        支持自动选择时，优先标准递归，必要时试仅 TCP；预览为标准模板。
+                      </span>
                     </div>
                     {isEdit ? (
                       <Button

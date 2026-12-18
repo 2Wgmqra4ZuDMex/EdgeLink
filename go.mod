@@ -8,6 +8,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/yamux v0.1.2
+	github.com/miekg/dns v1.1.72
 	github.com/refraction-networking/utls v1.8.2
 	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1
 	github.com/sagernet/sing v0.9.0-beta.4
@@ -32,7 +33,6 @@ require (
 	github.com/libp2p/go-netroute v0.2.1 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/metacubex/utls v1.8.7 // indirect
-	github.com/miekg/dns v1.1.72 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect

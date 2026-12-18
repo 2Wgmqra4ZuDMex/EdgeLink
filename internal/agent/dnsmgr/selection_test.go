@@ -38,6 +38,8 @@ type fakeUnbound struct {
 	reloads            []string // method of each loaded config: standard / tcp_only
 	reloadFailAt       map[int]bool
 	verbs              []string // systemctl reload/restart/start in order
+	pid                int      // systemd MainPID; a restart/start makes a new process
+	noShow             bool     // systemctl show unsupported
 	writesSeen         int
 	checkTargets       []string
 	unknown            map[string]bool
@@ -72,6 +74,7 @@ func newFakeUnbound(t *testing.T) *fakeUnbound {
 		tcpPath:   true,
 		localStd:  func(string, uint16) string { return ResultOK },
 		localTCP:  func(string, uint16) string { return ResultOK },
+		pid:       100,
 	}
 	f.writeMain("server:\n  verbosity: 1\nremote-control:\n  control-enable: no\ninclude: \"" + filepath.Join(filepath.Dir(f.managed), "*.conf") + "\"\n")
 	return f
@@ -258,6 +261,14 @@ func (f *fakeUnbound) runCmd(ctx context.Context, env []string, bin string, args
 				return "", nil
 			}
 			return "", errors.New("inactive")
+		case "show":
+			if f.noShow {
+				return "", errors.New("unknown option")
+			}
+			if !f.alive {
+				return "0\n", nil
+			}
+			return fmt.Sprintf("%d\n", f.pid), nil
 		case "reload", "restart", "start":
 			f.verbs = append(f.verbs, args[0])
 			n := len(f.reloads)
@@ -267,6 +278,9 @@ func (f *fakeUnbound) runCmd(ctx context.Context, env []string, bin string, args
 			}
 			if args[0] == "reload" && !f.alive {
 				return "not active", errors.New("exit status 1")
+			}
+			if args[0] != "reload" {
+				f.pid++
 			}
 			return "", f.load()
 		case "enable":
@@ -1175,6 +1189,83 @@ func TestFirstTakeoverRestarts(t *testing.T) {
 		}
 		if got := strings.Join(verbs(f), ","); got != "restart" {
 			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("second_candidate_reloads", func(t *testing.T) {
+		// Standard fails after the first-takeover restart; tcp_only must be
+		// loaded with a plain reload, not a second restart, also when the
+		// service PID cannot be read.
+		for _, noShow := range []bool{false, true} {
+			f := newFakeUnbound(t)
+			f.alive = true
+			f.noShow = noShow
+			f.localStd = func(string, uint16) string { return ResultServfail }
+			out, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Selected.Method != MethodTCPOnly {
+				t.Fatalf("selected = %+v", out.Selected)
+			}
+			if got := strings.Join(verbs(f), ","); got != "restart,reload" {
+				t.Fatalf("noShow=%v: only the first load of a takeover restarts, got %q", noShow, got)
+			}
+		}
+	})
+
+	t.Run("failed_takeover_retries_restart_only_once", func(t *testing.T) {
+		// A new machine whose first enable keeps failing: the rollback removes
+		// the managed file, so every retry looks like a first takeover. Only
+		// the first one restarts; the retries reload the process restarted then.
+		f := newFakeUnbound(t)
+		f.alive = true
+		fail := func(string, uint16) string { return ResultServfail }
+		f.localStd, f.localTCP = fail, fail
+		m := f.manager()
+		restarts := func() int { return strings.Count(strings.Join(verbs(f), ","), "restart") }
+		for i := 0; i < 3; i++ {
+			if _, err := m.ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err == nil {
+				t.Fatal("expected failure")
+			}
+			if _, ok := f.readManaged(); ok {
+				t.Fatal("rollback must remove the managed file")
+			}
+		}
+		if restarts() != 1 {
+			t.Fatalf("failed retries must not restart again: %v", verbs(f))
+		}
+		// It finally works: still no further restart, the running process
+		// was started from the managed config.
+		f.localStd = func(string, uint16) string { return ResultOK }
+		if _, err := m.ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		if restarts() != 1 {
+			t.Fatalf("success after retries must not restart: %v", verbs(f))
+		}
+	})
+
+	t.Run("takeover_restarts_again_for_another_process", func(t *testing.T) {
+		// Unbound was restarted by someone else (back on its default
+		// listeners) or this Edge Node restarted: the next takeover restarts.
+		f := newFakeUnbound(t)
+		f.alive = true
+		fail := func(string, uint16) string { return ResultServfail }
+		f.localStd, f.localTCP = fail, fail
+		m := f.manager()
+		_, _ = m.ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
+		f.mu.Lock()
+		f.pid += 10
+		f.mu.Unlock()
+		_, _ = m.ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
+		if got := strings.Count(strings.Join(verbs(f), ","), "restart"); got != 2 {
+			t.Fatalf("a different Unbound process must be restarted on takeover: %v", verbs(f))
+		}
+		fresh := f.manager()
+		_, _ = fresh.ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
+		if got := strings.Count(strings.Join(verbs(f), ","), "restart"); got != 3 {
+			t.Fatalf("after the Edge Node restarts, the first takeover restarts once more: %v", verbs(f))
 		}
 	})
 

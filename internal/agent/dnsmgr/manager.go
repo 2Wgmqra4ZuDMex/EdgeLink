@@ -144,6 +144,11 @@ type UnboundHostManager struct {
 	applyMu    sync.Mutex
 	lastSHA    string
 	checkRound atomic.Uint64
+	// takeoverPID is the Unbound MainPID this process restarted (or started)
+	// for a first takeover. Its sockets came from the managed config, so a
+	// retry after a rolled-back takeover reloads instead of restarting again.
+	// Guarded by applyMu; empty after the Edge Node itself restarts.
+	takeoverPID string
 }
 
 var (
@@ -475,9 +480,10 @@ func (m *UnboundHostManager) loadConfigLocked(ctx context.Context, firstTakeover
 	if m.goos == "linux" {
 		if sysBin, err := m.lookPath("systemctl"); err == nil && strings.TrimSpace(sysBin) != "" {
 			_, activeErr := m.runCmd(ctx, nil, sysBin, "is-active", "--quiet", "unbound")
-			if activeErr == nil && firstTakeover {
+			if activeErr == nil && firstTakeover && !m.sameTakeoverProcess(ctx, sysBin) {
 				out, rerr := m.runCmd(ctx, nil, sysBin, "restart", "unbound")
 				if rerr == nil {
+					m.takeoverPID = m.unboundMainPID(ctx, sysBin)
 					return nil
 				}
 				errs = append(errs, fmt.Sprintf("systemctl restart unbound failed: %v (%s)", rerr, strings.TrimSpace(out)))
@@ -495,6 +501,9 @@ func (m *UnboundHostManager) loadConfigLocked(ctx context.Context, firstTakeover
 			} else {
 				out, serr := m.runCmd(ctx, nil, sysBin, "start", "unbound")
 				if serr == nil {
+					if firstTakeover {
+						m.takeoverPID = m.unboundMainPID(ctx, sysBin)
+					}
 					return nil
 				}
 				errs = append(errs, fmt.Sprintf("systemctl start unbound failed: %v (%s)", serr, strings.TrimSpace(out)))
@@ -514,6 +523,26 @@ func (m *UnboundHostManager) loadConfigLocked(ctx context.Context, firstTakeover
 		return errors.New("unable to reload unbound: neither systemctl nor unbound-control is available")
 	}
 	return errors.New(strings.Join(errs, "; "))
+}
+
+// unboundMainPID returns systemd's MainPID for unbound, or "" if unknown.
+func (m *UnboundHostManager) unboundMainPID(ctx context.Context, sysBin string) string {
+	out, err := m.runCmd(ctx, nil, sysBin, "show", "--property=MainPID", "--value", "unbound")
+	pid := strings.TrimSpace(out)
+	if err != nil || pid == "" || pid == "0" {
+		return ""
+	}
+	return pid
+}
+
+// sameTakeoverProcess reports whether the running Unbound is the process this
+// Edge Node already (re)started for a takeover, so its listeners are only the
+// configured ones. Unknown PIDs never match: the takeover restarts again.
+func (m *UnboundHostManager) sameTakeoverProcess(ctx context.Context, sysBin string) bool {
+	if m.takeoverPID == "" {
+		return false
+	}
+	return m.unboundMainPID(ctx, sysBin) == m.takeoverPID
 }
 
 // waitReady runs one round of real first-ask samples against the local

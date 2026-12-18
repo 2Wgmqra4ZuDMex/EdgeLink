@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   dnsActionAvailability,
+  dnsActionPending,
   formatDNSCheck,
+  formatDNSControlFailure,
   formatDNSResult,
   showDNSCandidateTrials,
   showDNSCheckDetails,
@@ -150,7 +152,7 @@ test("DNS check presentation: restored or unpersisted results never read as a pa
     machine({ kind: "apply", version: 4, reason: "apply_failed", standard: "ok", local: "ok", passed: 2, state: "unavailable" }),
   );
   assert.doesNotMatch(restored.label, /通过/);
-  assert.equal(restored.label, "整机未切换，已恢复原 DNS");
+  assert.equal(restored.label, "整机切换失败，已恢复原 DNS");
   const unsaved = formatDNSCheck(
     machine({ kind: "reapply", reason: "state_write_failed", local: "ok", passed: 2, state: "unavailable" }),
   );
@@ -186,7 +188,8 @@ test("DNS check details: system mode hides old Unbound results and explains a ru
   const p = formatDNSCheck(sys);
   assert.equal(p.label, "未检测");
   assert.doesNotMatch(p.detail, /超时|网络错误|预检/);
-  assert.match(p.detail, /Unbound 进程仍在运行/);
+  assert.match(p.detail, /本机 53 端口上仍有解析服务在运行，系统 DNS 模式下线路不直接使用它/);
+  assert.doesNotMatch(p.detail, /Unbound/);
   const quiet = formatDNSCheck(machine(null, { dns_mode: "system", telemetry_json: "{}" }));
   assert.doesNotMatch(quiet.detail, /进程/);
   assert.equal(showDNSCheckDetails(machine({})), true);
@@ -206,6 +209,70 @@ test("DNS check presentation: a first enable that failed keeps the machine's ori
   );
   assert.match(p.detail, /本次未启用，这台机器仍使用原来的解析方式/);
   assert.doesNotMatch(p.detail, /保留原配置/);
+  assert.match(p.detail, /DNS 这一步失败会中止这次整机下发，之后的隧道、端口跳跃、网络调优和 sing-box 配置都没有切换，已应用版本不变/);
+  // Only a whole-machine apply aborts other steps; a reapply or a later-step failure does not say so.
+  const reapply = formatDNSCheck(machine({ kind: "reapply", reason: "local_failed", local: "failed", passed: 0, state: "unavailable" }));
+  assert.doesNotMatch(reapply.detail, /中止/);
+  const later = formatDNSCheck(machine({ kind: "apply", reason: "apply_failed", state: "unavailable" }));
+  assert.doesNotMatch(later.detail, /中止/);
+});
+
+test("DNS check presentation: an unsaved record reads differently on the two paths", () => {
+  const whole = formatDNSCheck(
+    machine({ kind: "apply", reason: "state_write_failed", standard: "ok", local: "ok", passed: 2, state: "unavailable" }),
+  );
+  assert.equal(whole.label, "新配置已生效，本机记录未保存");
+  assert.doesNotMatch(whole.label, /未启用|通过/);
+  assert.match(whole.detail, /这一版的 DNS（标准递归）和其他配置已在运行，但本机记录写入失败/);
+  assert.match(whole.detail, /重启后会按上次保存的记录启动，连上中心后重新应用这一版/);
+  const reapply = formatDNSCheck(
+    machine({ kind: "reapply", reason: "state_write_failed", local: "ok", passed: 2, state: "unavailable" }),
+  );
+  assert.equal(reapply.label, "本机记录未保存，未启用");
+  assert.match(reapply.detail, /重新应用的结果没能写入本机记录，已恢复并继续使用标准递归/);
+  assert.doesNotMatch(reapply.detail, /已在运行/);
+});
+
+test("DNS check presentation: a reapply pre-empted by a whole-machine apply", () => {
+  const p = formatDNSCheck(
+    machine({ kind: "reapply", reason: "reapply_preempted", method: "tcp_only", udp: undefined, tcp: undefined, local: undefined, passed: 0, total: 0, state: "unavailable" }),
+  );
+  assert.equal(p.label, "重新应用已取消");
+  assert.equal(p.method, "仅 TCP 递归");
+  assert.match(p.detail, /重新应用被整机下发打断，已取消，仍使用仅 TCP 递归/);
+  const lost = formatDNSCheck(machine({ kind: "reapply", reason: "rollback_failed", method: "unknown", state: "unavailable" }));
+  assert.match(lost.detail, /恢复失败，当前方式未知/);
+});
+
+test("DNS check presentation: a result of the previous target waits for the edge to confirm", () => {
+  const p = formatDNSCheck(machine({ version: 2, state: "unchecked", status_reason: "version_mismatch" }));
+  assert.equal(p.label, "等待确认新配置");
+  assert.doesNotMatch(p.label, /未检测|通过/);
+  assert.match(p.detail, /配置刚更新，正在等边缘服务器确认新配置，确认后显示检测结果/);
+  assert.doesNotMatch(p.detail, /其他配置版本/);
+  // Never checked stays "未检测".
+  assert.equal(formatDNSCheck(machine(null)).label, "未检测");
+  assert.equal(
+    formatDNSCheck(machine({ state: "unchecked", status_reason: "pending", local: undefined, passed: 0, total: 0, method: undefined })).label,
+    "未检测",
+  );
+});
+
+test("DNS actions stay disabled after acceptance until a new result or the last refresh", () => {
+  const accepted = { seq: 5, until: 1000 };
+  assert.equal(dnsActionPending(machine({ seq: 5 }), accepted, 500), true);
+  assert.equal(dnsActionPending(machine({ seq: 5 }), accepted, 1000), false);
+  assert.equal(dnsActionPending(machine({ seq: 6 }), accepted, 500), false);
+  assert.equal(dnsActionPending(machine(null), { until: 1000 }, 500), true);
+  assert.equal(dnsActionPending(machine({ seq: 5 }), undefined, 500), false);
+});
+
+test("DNS control refusals are shown in Chinese", () => {
+  assert.equal(formatDNSControlFailure("reload_dns", "dns busy", "x"), "边缘节点正在重新应用 DNS，请稍后再试");
+  assert.equal(formatDNSControlFailure("check_dns", "dns busy", "x"), "边缘节点正在检测或重新应用 DNS，请稍后再试");
+  assert.equal(formatDNSControlFailure("reapply_dns", "applied version changed", "x"), "配置版本已变化，请刷新后再试");
+  assert.equal(formatDNSControlFailure("check_dns", "weird <b>", "未受理"), "未受理");
+  assert.equal(formatDNSControlFailure("check_dns", undefined, "未受理"), "未受理");
 });
 
 test("DNS actions are disabled unless verifiable on this connection", () => {

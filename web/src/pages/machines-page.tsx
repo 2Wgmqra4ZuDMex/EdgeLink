@@ -74,8 +74,11 @@ import {
 import { api } from "@/lib/api-client";
 import {
   dnsActionAvailability,
+  dnsActionPending,
+  type DNSActionPendingState,
   dnsCheckNotes,
   formatDNSCheck,
+  formatDNSControlFailure,
   formatDNSResult,
   showDNSCandidateTrials,
   showDNSCheckDetails,
@@ -110,10 +113,13 @@ import type {
 function MachineDNSCheckSection({
   machine,
   busy,
+  pending,
   onAction,
 }: {
   machine: Machine;
   busy: boolean;
+  /** 已受理、结果未回来：两个按钮保持禁用。 */
+  pending: boolean;
   onAction: (action: "check_dns" | "reapply_dns") => void;
 }) {
   const view = machine.dns_check;
@@ -168,7 +174,7 @@ function MachineDNSCheckSection({
         <Button
           variant="outline"
           size="sm"
-          disabled={!actions.enabled || busy}
+          disabled={!actions.enabled || busy || pending}
           onClick={() => onAction("check_dns")}
         >
           {busy ? <Spinner data-icon="inline-start" /> : <ActivityIcon data-icon="inline-start" />}
@@ -177,7 +183,7 @@ function MachineDNSCheckSection({
         <Button
           variant="outline"
           size="sm"
-          disabled={!actions.enabled || busy}
+          disabled={!actions.enabled || busy || pending}
           onClick={() => onAction("reapply_dns")}
         >
           {busy ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
@@ -185,9 +191,11 @@ function MachineDNSCheckSection({
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">
-        {actions.enabled
-          ? "「再检测一次」只检查，不改配置；「重新应用 DNS」会重新选择方式，可能短暂影响解析。"
-          : `暂不可用：${actions.reason}`}
+        {!actions.enabled
+          ? `暂不可用：${actions.reason}`
+          : pending
+            ? "已受理，等待结果（最长约 40 秒后自动刷新）"
+            : "「再检测一次」只检查，不改配置；「重新应用 DNS」会重新选择方式，可能短暂影响解析。"}
       </p>
     </div>
   );
@@ -230,6 +238,7 @@ export function MachinesPage() {
   const [reloadingNginxId, setReloadingNginxId] = useState<string | null>(null);
   const [reloadingDnsId, setReloadingDnsId] = useState<string | null>(null);
   const [dnsActionId, setDnsActionId] = useState<string | null>(null);
+  const [dnsPending, setDnsPending] = useState<Record<string, DNSActionPendingState>>({});
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Machine | null>(null);
   const [createdMachine, setCreatedMachine] = useState<CreateMachineResponse | null>(null);
@@ -339,9 +348,13 @@ export function MachinesPage() {
     try {
       const res = await api.machines.control(machine.id, "reload_dns");
       if (res.success) {
-        toast.success(res.message || `${machine.name} DNS 重载成功`);
+        toast.success(`${machine.name} DNS 重载成功`);
       } else {
-        toast.error(res.message || `${machine.name} DNS 重载失败`);
+        toast.error(
+          res.message === "dns busy"
+            ? formatDNSControlFailure("reload_dns", res.message, "")
+            : res.message || `${machine.name} DNS 重载失败`,
+        );
       }
       await loadMachines();
     } catch (err) {
@@ -367,10 +380,22 @@ export function MachinesPage() {
         );
         // 检测最多约 10 秒（重新应用更久），结果随心跳（约 15 秒一次）上报：
         // 先在约一个心跳后刷新，再在两个半心跳后补刷一次。
+        setDnsPending((prev) => ({
+          ...prev,
+          [machine.id]: { seq: machine.dns_check?.seq, until: Date.now() + 40000 },
+        }));
         window.setTimeout(() => void loadMachines(), 16000);
-        window.setTimeout(() => void loadMachines(), 40000);
+        window.setTimeout(() => {
+          void loadMachines().finally(() =>
+            setDnsPending((prev) => {
+              const next = { ...prev };
+              delete next[machine.id];
+              return next;
+            }),
+          );
+        }, 40000);
       } else {
-        toast.error(res.message || `${machine.name} 未受理该指令`);
+        toast.error(formatDNSControlFailure(action, res.message, `${machine.name} 未受理该指令`));
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "发送 DNS 指令失败");
@@ -859,6 +884,7 @@ export function MachinesPage() {
                   <MachineDNSCheckSection
                     machine={inspecting}
                     busy={dnsActionId === inspecting.id}
+                    pending={dnsActionPending(inspecting, dnsPending[inspecting.id], Date.now())}
                     onAction={(action) => void handleDNSAction(inspecting, action)}
                   />
 

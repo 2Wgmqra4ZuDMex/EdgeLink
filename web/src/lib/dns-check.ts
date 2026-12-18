@@ -15,6 +15,8 @@ export const TCP_ONLY_HINT = "部分域名第一次解析可能较慢或超时";
 export const DISCARD_TIMEOUT_MISSING_HINT =
   "此机 Unbound 不支持延长迟到回复的保留时间，迟到的回复可能被丢弃，首次查询可能超时";
 const SAMPLE_NOTE = "只代表本次样本，可能命中缓存";
+/** 整机下发里 DNS 这一步失败时的后果（DNS 之前的证书、Nginx 步骤不在此列）。 */
+const DNS_ABORT_NOTE = "DNS 这一步失败会中止这次整机下发，之后的隧道、端口跳跃、网络调优和 sing-box 配置都没有切换，已应用版本不变";
 
 const METHOD_LABELS: Record<string, string> = {
   standard: "标准递归",
@@ -40,9 +42,21 @@ const STAGE_LABELS: Record<string, string> = {
   reload_failed: "重载失败",
   rollback_failed: "恢复失败",
   canceled: "已取消",
-  apply_failed: "整机未切换，已恢复原 DNS",
+  apply_failed: "整机切换失败，已恢复原 DNS",
+  // 「重新应用」写不进本机记录时会恢复原方式；整机下发那条路径见 stageLabel。
   state_write_failed: "本机记录未保存，未启用",
+  reapply_preempted: "重新应用已取消",
 };
+
+/** 整机下发时 DNS 和这一版配置都已在运行，只是 state.json 没写进去。 */
+const APPLY_STATE_WRITE_FAILED_LABEL = "新配置已生效，本机记录未保存";
+
+function stageLabel(view: DNSCheckView): string | undefined {
+  if (view.reason === "state_write_failed" && view.kind === "apply") {
+    return APPLY_STATE_WRITE_FAILED_LABEL;
+  }
+  return STAGE_LABELS[view.reason ?? ""];
+}
 
 /** 非可用状态下仍像「通过」的标签一律改成这个。 */
 const NOT_ENABLED_LABEL = "未启用";
@@ -64,7 +78,7 @@ const RESULT_LABELS: Record<string, string> = {
 const STATUS_REASON_NOTES: Record<string, string> = {
   offline: "边缘服务器离线，未检测",
   pending: "尚未收到本次连接的检测结果",
-  version_mismatch: "检测结果属于其他配置版本，等待新版本的检测",
+  version_mismatch: "配置刚更新，正在等边缘服务器确认新配置，确认后显示检测结果",
   stale: "检测结果已超过 10 分钟未更新",
   unsupported: "自动选择不可用：边缘节点版本较旧，沿用标准方式",
 };
@@ -131,7 +145,7 @@ export function dnsCheckNotes(machine: Machine): string[] {
   if (machine.dns_mode !== "unbound_local") {
     const notes = ["使用系统 DNS，不安装、不检测本机递归"];
     if (dnsProcessAlive(machine)) {
-      notes.push("本机 Unbound 进程仍在运行，但未用于解析，不作为检测结果");
+      notes.push("本机 53 端口上仍有解析服务在运行，系统 DNS 模式下线路不直接使用它，也不作为检测结果");
     }
     return notes;
   }
@@ -148,8 +162,14 @@ export function dnsCheckNotes(machine: Machine): string[] {
   const reason = view.reason ?? "";
   if (method === "unknown" || reason === "rollback_failed") {
     notes.push("恢复失败，当前方式未知");
+  } else if (reason === "state_write_failed" && view.kind === "apply") {
+    notes.push(
+      `这一版的 DNS（${methodText}）和其他配置已在运行，但本机记录写入失败；边缘节点重启后会按上次保存的记录启动，连上中心后重新应用这一版`,
+    );
   } else if (reason === "state_write_failed") {
-    notes.push("本机记录写入失败，结果不作为已启用");
+    notes.push(`重新应用的结果没能写入本机记录，已恢复并继续使用${methodText}`);
+  } else if (reason === "reapply_preempted") {
+    notes.push(`重新应用被整机下发打断，已取消，仍使用${methodText}`);
   } else if (reason && view.kind === "check") {
     notes.push(`运行中检测未通过，仍使用${methodText}，不会自动更换方式`);
   } else if (reason) {
@@ -158,6 +178,9 @@ export function dnsCheckNotes(machine: Machine): string[] {
       notes.push(`本次未启用，保留${methodText}`);
     } else {
       notes.push("本次未启用，这台机器仍使用原来的解析方式");
+    }
+    if (view.kind === "apply" && reason !== "apply_failed") {
+      notes.push(DNS_ABORT_NOTE);
     }
   }
 
@@ -192,8 +215,11 @@ export function formatDNSCheck(machine: Machine): DNSCheckPresentation {
       ? CHOICE_LABELS[view.choice_reason ?? ""] ?? ""
       : "";
   let label = "未检测";
-  if (view.state !== "unchecked") {
-    label = STAGE_LABELS[view.reason ?? ""] ?? sampleLabel(view);
+  if (view.status_reason === "version_mismatch") {
+    // 有过结果，但属于上一个配置版本：在等边缘服务器确认新配置，不是没检测过。
+    label = "等待确认新配置";
+  } else if (view.state !== "unchecked") {
+    label = stageLabel(view) ?? sampleLabel(view);
     // 只有「可用」才能显示为通过；其他状态绝不读起来像成功。
     if (view.state !== "available" && label.includes("通过") && !label.includes("未通过")) {
       label = NOT_ENABLED_LABEL;
@@ -202,9 +228,46 @@ export function formatDNSCheck(machine: Machine): DNSCheckPresentation {
   return { label, method, choice, detail };
 }
 
+const DNS_CONTROL_MESSAGES: Record<string, string> = {
+  "applied version changed": "配置版本已变化，请刷新后再试",
+  "local dns not managed": "这台机器当前没有可核对的本机 DNS 方式",
+  "dns auto selection unavailable": "自动选择不可用",
+};
+
+/** 边缘节点拒绝 DNS 指令的原因，换成中文；未知原文不原样显示。 */
+export function formatDNSControlFailure(
+  action: "reload_dns" | "check_dns" | "reapply_dns",
+  message: string | undefined,
+  fallback: string,
+): string {
+  if (message === "dns busy") {
+    // 重载只会被「重新应用」挡住（只读检测会让位）；检测和重新应用互相排队。
+    return action === "reload_dns"
+      ? "边缘节点正在重新应用 DNS，请稍后再试"
+      : "边缘节点正在检测或重新应用 DNS，请稍后再试";
+  }
+  return (message && DNS_CONTROL_MESSAGES[message]) || fallback;
+}
+
 export interface DNSActionAvailability {
   enabled: boolean;
   reason: string;
+}
+
+/** 「再检测一次」「重新应用 DNS」受理后的等待：受理时的结果序号和最晚补刷时间。 */
+export interface DNSActionPendingState {
+  seq?: number;
+  until: number;
+}
+
+/** 受理后、新结果回来（序号变化）或最后一次补刷之前，两个按钮保持禁用。 */
+export function dnsActionPending(
+  machine: Machine,
+  pending: DNSActionPendingState | undefined,
+  now: number,
+): boolean {
+  if (!pending || now >= pending.until) return false;
+  return machine.dns_check?.seq === pending.seq;
 }
 
 /** 「再检测一次」「重新应用 DNS」只在本次连接能核对时可用。 */

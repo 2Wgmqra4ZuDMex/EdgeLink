@@ -697,7 +697,17 @@ func (m *UnboundHostManager) verifyEffective(ctx context.Context, method string,
 		{"port", "53"},
 		{"do-udp", "yes"},
 		{"tcp-upstream", wantTCPUpstream},
-		{"tls-upstream", "no"},
+	}
+	// Unbound 1.13 (Debian 11) prints this setting only under its older
+	// alias "ssl-upstream"; both names set the same value.
+	tlsUpstream, err := m.effectiveScalar(ctx, checkBin, "tls-upstream")
+	if err != nil {
+		if tlsUpstream, err = m.effectiveScalar(ctx, checkBin, "ssl-upstream"); err != nil {
+			return false, err
+		}
+	}
+	if tlsUpstream != "no" {
+		return false, fmt.Errorf("effective tls-upstream is %q, want %q", tlsUpstream, "no")
 	}
 	if method == MethodTCPOnly {
 		expect = append(expect, [2]string{"do-tcp", "yes"})

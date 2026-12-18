@@ -152,6 +152,7 @@ var fakeDefaults = map[string]string{
 	"do-tcp":              "yes",
 	"tcp-upstream":        "no",
 	"tls-upstream":        "no",
+	"ssl-upstream":        "no",
 	"outgoing-num-tcp":    "10",
 	"discard-timeout":     "1900",
 	"control-enable":      "yes",
@@ -841,6 +842,23 @@ func TestEffectiveDNSConfig(t *testing.T) {
 		reloads, _, _ := f.state()
 		if len(reloads) != 0 {
 			t.Fatalf("conflict must not reload or try another candidate: %v", reloads)
+		}
+	})
+
+	t.Run("unbound_1_13_prints_ssl_upstream_only", func(t *testing.T) {
+		// Debian 11 (1.13.1) cannot print "tls-upstream" with -o; its alias
+		// "ssl-upstream" carries the same value.
+		f := newFakeUnbound(t)
+		f.unknown["tls-upstream"] = true
+		out, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
+		if err != nil || out.Selected == nil {
+			t.Fatalf("ApplyAuto on 1.13-style checkconf: %v", err)
+		}
+		f2 := newFakeUnbound(t)
+		f2.unknown["tls-upstream"] = true
+		f2.writeMain("server:\n  verbosity: 1\nremote-control:\n  control-enable: no\ninclude: \"" + filepath.Join(filepath.Dir(f2.managed), "*.conf") + "\"\nserver:\n  ssl-upstream: yes\n")
+		if _, err := f2.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); autoReason(err) != ReasonConfigConflict {
+			t.Fatalf("encrypted upstream via the alias must be refused, got %v", err)
 		}
 	})
 

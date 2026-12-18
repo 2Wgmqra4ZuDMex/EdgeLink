@@ -224,7 +224,11 @@ test("DNS check presentation: an unsaved record reads differently on the two pat
   assert.equal(whole.label, "新配置已生效，本机记录未保存");
   assert.doesNotMatch(whole.label, /未启用|通过/);
   assert.match(whole.detail, /这一版的 DNS（标准递归）和其他配置已在运行，但本机记录写入失败/);
-  assert.match(whole.detail, /重启后会按上次保存的记录启动，连上中心后重新应用这一版/);
+  assert.match(
+    whole.detail,
+    /边缘节点重启后，sing-box、隧道和端口跳跃先按上次保存的记录启动，本机 Unbound 仍用这一版的 DNS 配置；连上中心后会重新应用这一版/,
+  );
+  assert.doesNotMatch(whole.detail, /按上次保存的记录启动，连上/);
   const reapply = formatDNSCheck(
     machine({ kind: "reapply", reason: "state_write_failed", local: "ok", passed: 2, state: "unavailable" }),
   );
@@ -242,6 +246,22 @@ test("DNS check presentation: a reapply pre-empted by a whole-machine apply", ()
   assert.match(p.detail, /重新应用被整机下发打断，已取消，仍使用仅 TCP 递归/);
   const lost = formatDNSCheck(machine({ kind: "reapply", reason: "rollback_failed", method: "unknown", state: "unavailable" }));
   assert.match(lost.detail, /恢复失败，当前方式未知/);
+});
+
+test("DNS check presentation: a target that has not been applied is not shown as waiting", () => {
+  // The target (v4) failed after a skipped DNS step; the result belongs to the applied v3.
+  const p = formatDNSCheck(
+    machine({ version: 3, state: "unchecked", status_reason: "version_mismatch" }, { applied_version: 3, desired_version: 4 }),
+  );
+  assert.equal(p.label, "新配置 v4 未应用成功，结果对应 v3");
+  assert.match(p.detail, /目标配置 v4 还没在这台机器上应用成功，检测结果对应已应用的 v3/);
+  assert.doesNotMatch(`${p.label}${p.detail}`, /等待确认|未检测|通过/);
+  // Applied version caught up, result still from the previous one: waiting.
+  const waiting = formatDNSCheck(
+    machine({ version: 3, state: "unchecked", status_reason: "version_mismatch" }, { applied_version: 4, desired_version: 4 }),
+  );
+  assert.equal(waiting.label, "等待确认新配置");
+  assert.match(waiting.detail, /正在等边缘服务器确认新配置/);
 });
 
 test("DNS check presentation: a result of the previous target waits for the edge to confirm", () => {

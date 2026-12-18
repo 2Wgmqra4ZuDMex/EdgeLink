@@ -120,6 +120,19 @@ function detailNotes(detail?: string): string[] {
   return notes;
 }
 
+/**
+ * 结果属于已应用版本、而目标版本还没应用成功（例如 DNS 没变、后面某步失败）：
+ * 这不是「在等确认」，是这一版没应用上。只看前端已有的两个版本号。
+ */
+function targetNotApplied(machine: Machine): boolean {
+  const view = machine.dns_check;
+  return (
+    view?.status_reason === "version_mismatch" &&
+    view.version === machine.applied_version &&
+    machine.applied_version !== machine.desired_version
+  );
+}
+
 function dnsProcessAlive(machine: Machine): boolean {
   try {
     const tel = JSON.parse(machine.telemetry_json || "{}") as { dns_alive?: boolean };
@@ -152,7 +165,11 @@ export function dnsCheckNotes(machine: Machine): string[] {
   const view = machine.dns_check;
   if (!view) return ["中心节点没有提供检测结果"];
   const notes: string[] = [];
-  if (view.status_reason && STATUS_REASON_NOTES[view.status_reason]) {
+  if (targetNotApplied(machine)) {
+    notes.push(
+      `目标配置 v${machine.desired_version} 还没在这台机器上应用成功，检测结果对应已应用的 v${machine.applied_version}`,
+    );
+  } else if (view.status_reason && STATUS_REASON_NOTES[view.status_reason]) {
     notes.push(STATUS_REASON_NOTES[view.status_reason]);
   }
   if (!view.auto_supported) return notes;
@@ -164,7 +181,7 @@ export function dnsCheckNotes(machine: Machine): string[] {
     notes.push("恢复失败，当前方式未知");
   } else if (reason === "state_write_failed" && view.kind === "apply") {
     notes.push(
-      `这一版的 DNS（${methodText}）和其他配置已在运行，但本机记录写入失败；边缘节点重启后会按上次保存的记录启动，连上中心后重新应用这一版`,
+      `这一版的 DNS（${methodText}）和其他配置已在运行，但本机记录写入失败。边缘节点重启后，sing-box、隧道和端口跳跃先按上次保存的记录启动，本机 Unbound 仍用这一版的 DNS 配置；连上中心后会重新应用这一版`,
     );
   } else if (reason === "state_write_failed") {
     notes.push(`重新应用的结果没能写入本机记录，已恢复并继续使用${methodText}`);
@@ -215,7 +232,9 @@ export function formatDNSCheck(machine: Machine): DNSCheckPresentation {
       ? CHOICE_LABELS[view.choice_reason ?? ""] ?? ""
       : "";
   let label = "未检测";
-  if (view.status_reason === "version_mismatch") {
+  if (targetNotApplied(machine)) {
+    label = `新配置 v${machine.desired_version} 未应用成功，结果对应 v${machine.applied_version}`;
+  } else if (view.status_reason === "version_mismatch") {
     // 有过结果，但属于上一个配置版本：在等边缘服务器确认新配置，不是没检测过。
     label = "等待确认新配置";
   } else if (view.state !== "unchecked") {

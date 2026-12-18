@@ -40,6 +40,7 @@ type fakeUnbound struct {
 	writesSeen         int
 	checkTargets       []string
 	unknown            map[string]bool
+	badValue           map[string]bool
 	controlCerts       bool
 	controlForward     bool
 	controlTCPUpstream string
@@ -207,6 +208,9 @@ func (f *fakeUnbound) checkconf(args []string) (string, error) {
 				fmt.Sprintf("%s:%d: error: unknown keyword '%s'", l.file, l.no, l.key),
 				fmt.Sprintf("%s:%d: error: stray ':'", l.file, l.no),
 				fmt.Sprintf("%s:%d: error: unknown keyword '%s'", l.file, l.no, l.val))
+		}
+		if f.badValue[l.key] {
+			errs = append(errs, fmt.Sprintf("%s:%d: error: syntax error", l.file, l.no))
 		}
 		if l.key == "control-enable" {
 			control = l.val
@@ -644,6 +648,26 @@ func TestAutoSelection(t *testing.T) {
 		}
 	})
 
+	t.Run("reapply_with_unchanged_result_does_not_reload", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		m := f.manager()
+		desired := desiredTemplate(fakeTemplate)
+		if _, err := m.ApplyAuto(ctx, desired, Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		before, _, _ := f.state()
+		// Explicit reapply passes no previous selection: selection runs again,
+		// picks the same method and bytes, and must not reload.
+		out, err := m.ApplyAuto(ctx, desired, Selection{})
+		if err != nil || out.Selected == nil || out.Selected.Method != MethodStandard {
+			t.Fatalf("reapply = %+v %v", out.Selected, err)
+		}
+		after, _, _ := f.state()
+		if len(after) != len(before) || out.Reloaded || out.Changed {
+			t.Fatalf("unchanged reapply must not reload: reloads %v -> %v out=%+v", before, after, out)
+		}
+	})
+
 	t.Run("legacy_record_migrates_only_when_file_matches", func(t *testing.T) {
 		f := newFakeUnbound(t)
 		desired := desiredTemplate(fakeTemplate)
@@ -845,6 +869,28 @@ func TestEffectiveDNSConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("non_loopback_effective_interface_rejected", func(t *testing.T) {
+		for _, iface := range []string{"0.0.0.0", "192.0.2.10", "::"} {
+			f := newFakeUnbound(t)
+			f.writeMain("server:\n  verbosity: 1\nremote-control:\n  control-enable: no\ninclude: \"" + filepath.Join(filepath.Dir(f.managed), "*.conf") + "\"\nserver:\n  interface: " + iface + "\n")
+			out, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
+			if autoReason(err) != ReasonConfigConflict {
+				t.Fatalf("effective interface %s must be refused, got %v", iface, err)
+			}
+			if reloads, _, _ := f.state(); len(reloads) != 0 || out.Selected != nil {
+				t.Fatalf("interface %s: must stop before loading: reloads=%v", iface, reloads)
+			}
+		}
+	})
+
+	t.Run("non_loopback_allow_rejected", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		f.writeMain("server:\n  verbosity: 1\nremote-control:\n  control-enable: no\ninclude: \"" + filepath.Join(filepath.Dir(f.managed), "*.conf") + "\"\nserver:\n  access-control: 10.0.0.0/8 allow\n")
+		if _, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); autoReason(err) != ReasonConfigConflict {
+			t.Fatalf("non-loopback allow must be refused, got %v", err)
+		}
+	})
+
 	t.Run("unbound_1_13_prints_ssl_upstream_only", func(t *testing.T) {
 		// Debian 11 (1.13.1) cannot print "tls-upstream" with -o; its alias
 		// "ssl-upstream" carries the same value.
@@ -975,6 +1021,11 @@ func TestEffectiveDNSConfig(t *testing.T) {
 		base, err := m.ReadBase(*out.Selected)
 		if err != nil || base.ConfigText != fakeTemplate || base.SHA256 != out.Selected.BaseSHA {
 			t.Fatalf("ReadBase = %+v, %v", base, err)
+		}
+		wrongBase := out.Selected.Clone()
+		wrongBase.BaseSHA = strings.Repeat("a", 64)
+		if _, err := m.ReadBase(wrongBase); err == nil {
+			t.Fatal("ReadBase must verify the recorded template digest")
 		}
 		f.writeManaged(fakeTemplate + "  tcp-upstream: yes\n")
 		if _, err := m.ReadBase(*out.Selected); err == nil {
@@ -1122,6 +1173,16 @@ func TestTCPOptionalSettings(t *testing.T) {
 		_, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
 		if autoReason(err) != ReasonCheckconfFailed {
 			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("other_error_on_optional_line_is_not_omitted", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		f.udpPath = false
+		f.badValue = map[string]bool{OptionDiscardTimeout: true}
+		_, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
+		if autoReason(err) != ReasonCheckconfFailed {
+			t.Fatalf("a non-'unknown keyword' error on the added line must fail, got %v", err)
 		}
 	})
 

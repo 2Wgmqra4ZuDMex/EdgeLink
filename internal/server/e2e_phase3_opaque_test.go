@@ -1490,12 +1490,12 @@ type opaqueSSHExecRecord struct {
 }
 
 type opaqueMockSSH struct {
-	host           string
-	port           int
-	hostFP         string
-	clientPrivPEM  string
-	mu             sync.Mutex
-	execs          []opaqueSSHExecRecord
+	host          string
+	port          int
+	hostFP        string
+	clientPrivPEM string
+	mu            sync.Mutex
+	execs         []opaqueSSHExecRecord
 }
 
 func opaqueStartMockSSH(t *testing.T) *opaqueMockSSH {
@@ -6989,6 +6989,23 @@ func opaqueRunTier3(t *testing.T, bins opaqueBinaries) {
 		if !strings.Contains(dnsPrev.ConfigText, "interface: 127.0.0.1") {
 			t.Fatalf("landing unbound config missing 127.0.0.1 lock: %s", dnsPrev.ConfigText)
 		}
+		// The landing edge negotiated automatic selection on this connection:
+		// the Center Node shows the method actually in effect from its report,
+		// still attached after the later non-DNS version bumps.
+		opaqueWaitUntil(t, 15*time.Second, func() bool {
+			var view struct {
+				DesiredVersion int64 `json:"desired_version"`
+				DNSCheck       *struct {
+					AutoSupported bool   `json:"auto_supported"`
+					Method        string `json:"method"`
+					State         string `json:"state"`
+					Version       int64  `json:"version"`
+				} `json:"dns_check"`
+			}
+			srv.doJSON(http.MethodGet, srv.apiPath("/api/machines/"+land.ID), nil, true, http.StatusOK, &view)
+			return view.DNSCheck != nil && view.DNSCheck.AutoSupported && view.DNSCheck.Method == "standard" &&
+				view.DNSCheck.State == "available" && view.DNSCheck.Version == view.DesiredVersion
+		}, "landing dns_check shows automatic standard recursion for the current target")
 	})
 
 	t.Run("Tier3_CertHybridDistribute_Failure_Triggers_Alerting", func(t *testing.T) {

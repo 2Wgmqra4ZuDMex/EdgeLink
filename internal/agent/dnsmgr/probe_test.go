@@ -527,6 +527,35 @@ func TestDNSLocalUDPRequired(t *testing.T) {
 		}
 	})
 
+	t.Run("non_truncated_failures_never_fall_back_to_tcp", func(t *testing.T) {
+		for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNameError} {
+			f := &fakeDNS{handler: func(_ context.Context, _ string, _ string, q *dns.Msg) (*dns.Msg, error) {
+				if q.Question[0].Qtype == dns.TypeA {
+					return dnsReply(q, rcode, false, true), nil
+				}
+				return localOK(t, q), nil
+			}}
+			got := run(t, realOpts(2*time.Second), f)
+			if got.Status != SampleFailed {
+				t.Fatalf("rcode %d: result = %+v", rcode, got)
+			}
+			for _, c := range f.snapshot() {
+				if c.network == "tcp" {
+					t.Fatalf("rcode %d must not trigger a TCP retry (only TC does): %+v", rcode, c)
+				}
+			}
+		}
+		f := &fakeDNS{handler: func(_ context.Context, _ string, _ string, q *dns.Msg) (*dns.Msg, error) {
+			return dnsReply(q, dns.RcodeSuccess, false, true), nil
+		}}
+		run(t, realOpts(2*time.Second), f)
+		for _, c := range f.snapshot() {
+			if c.network == "tcp" {
+				t.Fatalf("NODATA must not trigger a TCP retry: %+v", c)
+			}
+		}
+	})
+
 	t.Run("truncated_tcp_reply_is_not_accepted", func(t *testing.T) {
 		f := &fakeDNS{handler: func(_ context.Context, _ string, _ string, q *dns.Msg) (*dns.Msg, error) {
 			r := localOK(t, q)

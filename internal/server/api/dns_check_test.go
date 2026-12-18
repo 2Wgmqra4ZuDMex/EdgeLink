@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,6 +226,49 @@ func TestMachineDNSCheckAPI(t *testing.T) {
 	}
 	if r := control(protocol.DNSCheckAction, nil); r.Code != http.StatusConflict {
 		t.Fatalf("system mode check_dns = %d %s", r.Code, r.Body)
+	}
+}
+
+func TestMachineDNSControlRefusesSystemMode(t *testing.T) {
+	ctx := context.Background()
+	origTimeout := controlActionTimeout
+	controlActionTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { controlActionTimeout = origTimeout })
+	srv, st, hub, _ := newTestAPIServer(t, "/ops")
+	admin, _ := bootstrapAndLogin(t, srv)
+	auth := map[string]string{"Authorization": "Bearer " + admin}
+	const token = "dns-system-mode-token"
+	machine := &domain.Machine{Name: "dns-system", TokenHash: crypto.HashToken(token), DNSMode: domain.DNSModeSystem}
+	if err := st.CreateMachine(ctx, machine); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := st.GetMachine(ctx, machine.ID)
+	desired := stored.DesiredVersion
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	agent := connectFakeDNSAgent(t, ts.URL, token, machine.ID, true, desired)
+	defer agent.ws.Close()
+	// Everything the hub checks is satisfied; only the selected mode is wrong.
+	agent.send(protocol.TypeHeartbeatTelemetry, protocol.HeartbeatTelemetryPayload{AppliedVersion: desired, DNSCheck: &protocol.DNSCheckReport{
+		Version: desired, Seq: 1, Kind: "check", Method: "standard", ChoiceReason: "udp_ok", UDP: "ok", TCP: "ok", Local: "ok", Passed: 2, Total: 2,
+	}})
+	waitForCond(t, func() bool { return hub.MachineDNSCheck(machine.ID, desired).State == "available" })
+
+	for _, action := range []string{protocol.DNSCheckAction, protocol.DNSReapplyAction} {
+		r := doReq(t, srv, http.MethodPost, "/ops/api/machines/"+machine.ID+"/control", map[string]any{"action": action}, auth)
+		if r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "本机安全递归解析") {
+			t.Fatalf("%s on a system-mode machine = %d %s, want 409 from the mode check", action, r.Code, r.Body)
+		}
+	}
+	_ = agent.ws.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	for {
+		_, raw, err := agent.ws.ReadMessage()
+		if err != nil {
+			break
+		}
+		if env, derr := protocol.DecodeEnvelope(raw); derr == nil && env.Type == protocol.TypeControlAction {
+			t.Fatalf("no DNS action may reach a system-mode machine: %s", raw)
+		}
 	}
 }
 

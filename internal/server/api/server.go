@@ -1233,7 +1233,27 @@ func (s *Server) handleListMachines(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, items)
+	out := make([]machineResponse, len(items))
+	for i := range items {
+		out[i] = s.machineView(items[i])
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// machineResponse is the admin view of a Machine plus the DNS check of its
+// current connection. The embedded fields keep the previous JSON contract.
+type machineResponse struct {
+	domain.Machine
+	DNSCheck *cluster.DNSCheckView `json:"dns_check,omitempty"`
+}
+
+func (s *Server) machineView(m domain.Machine) machineResponse {
+	resp := machineResponse{Machine: m}
+	if s.hub != nil {
+		v := s.hub.MachineDNSCheck(m.ID, m.DesiredVersion)
+		resp.DNSCheck = &v
+	}
+	return resp
 }
 
 func (s *Server) handleGetMachine(w http.ResponseWriter, r *http.Request, id string) {
@@ -1245,7 +1265,7 @@ func (s *Server) handleGetMachine(w http.ResponseWriter, r *http.Request, id str
 	if s.hub != nil && !s.hub.IsMachineConnected(id) {
 		m.Status = domain.MachineStatusOffline
 	}
-	writeJSON(w, http.StatusOK, m)
+	writeJSON(w, http.StatusOK, s.machineView(*m))
 }
 
 func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {

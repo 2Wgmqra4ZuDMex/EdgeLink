@@ -234,6 +234,13 @@ type agentConn struct {
 	centerFailureVersion       int64
 	edgeFailure                *domain.MachineSyncStatus
 	edgeFailureVersion         int64
+	// dns_auto_v1 negotiated on this connection, and the latest DNS evidence
+	// it reported (guarded by runtimeMu).
+	supportsDNSAuto  bool
+	heartbeatApplied int64
+	dnsReport        *protocol.DNSCheckReport
+	dnsReportAt      time.Time
+	dnsSeqMark       uint64
 }
 
 func (c *agentConn) recordPush(desiredVer int64, now time.Time) {
@@ -465,6 +472,7 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 	ac.machineID = machine.ID
 	ac.supportsSalamander = protocol.SupportsTunnelSalamander(hello.AgentVersion)
 	ac.supportsNginxAutoBlacklist = hello.NginxAutoBlacklist
+	ac.supportsDNSAuto = hello.DNSAutoV1
 	_ = ws.SetReadDeadline(time.Time{})
 
 	// Start dedicated writer goroutine before queuing any outbound messages.
@@ -520,6 +528,7 @@ func (h *Hub) serveConn(ws *websocket.Conn, headerToken string) {
 		HeartbeatIntervalSec: h.heartbeatIntervalSec,
 		NeedFullSync:         needFullSync,
 		DesiredVersion:       machine.DesiredVersion,
+		DNSAutoV1:            ac.supportsDNSAuto,
 	}
 	if err := h.sendEnvelope(ac, protocol.TypeAuthWelcome, machine.ID, welcome); err != nil {
 		ac.pushMu.Unlock()
@@ -907,6 +916,10 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			h.logger.Printf("hub: invalid heartbeat.telemetry from %s: %v", machineID, err)
 			return
 		}
+		// DNS evidence lives only on the current connection; it is not
+		// persisted with the raw telemetry.
+		dnsCheck := payload.DNSCheck
+		payload.DNSCheck = nil
 		telBytes, err := json.Marshal(payload)
 		if err != nil {
 			telBytes = []byte("{}")
@@ -936,6 +949,7 @@ func (h *Hub) handleAuthenticatedEnvelope(ac *agentConn, machineID string, env *
 			ac.heartbeatVersion = desiredVer
 		}
 		ac.runtimeMu.Unlock()
+		ac.observeHeartbeatDNS(payload.AppliedVersion, dnsCheck)
 
 		if desiredVer > 0 && payload.AppliedVersion < desiredVer && ac.shouldResyncOnHeartbeat(desiredVer, payload.AppliedVersion, now) {
 			h.spawnTracked(func() {
@@ -1649,7 +1663,19 @@ func (h *Hub) SendControlAction(ctx context.Context, machineID, action string, p
 	if action == protocol.NginxAutoBlacklistLogAction && !ac.supportsNginxAutoBlacklist {
 		return nil, fmt.Errorf("%w: 需要升级边缘", domain.ErrConflict)
 	}
+	if isDNSAutoAction(action) {
+		ac.runtimeMu.Lock()
+		supported := ac.supportsDNSAuto
+		ac.runtimeMu.Unlock()
+		if !supported {
+			return nil, fmt.Errorf("%w: 自动选择不可用", domain.ErrConflict)
+		}
+	}
+	return h.sendControlToConn(ctx, ac, machineID, action, params)
+}
 
+// sendControlToConn sends one control.action on ac and waits for its ack.
+func (h *Hub) sendControlToConn(ctx context.Context, ac *agentConn, machineID, action string, params map[string]string) (*protocol.ControlAckPayload, error) {
 	requestID := uuid.NewString()
 	ackCh := make(chan protocol.ControlAckPayload, 1)
 
@@ -1665,7 +1691,7 @@ func (h *Hub) SendControlAction(ctx context.Context, machineID, action string, p
 		machineID: machineID,
 		ch:        ackCh,
 	}
-	if action == protocol.NginxAutoBlacklistLogAction {
+	if action == protocol.NginxAutoBlacklistLogAction || isDNSAutoAction(action) {
 		pending.connID = ac.connID
 	}
 	h.pendingCtrl[requestID] = pending

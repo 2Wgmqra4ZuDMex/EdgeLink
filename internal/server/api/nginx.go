@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"edgelink/internal/domain"
+	"edgelink/internal/pkg/protocol"
 	"edgelink/internal/server/cert"
 	"edgelink/internal/server/cluster"
 	"edgelink/internal/server/compiler"
@@ -458,6 +459,9 @@ func (s *Server) handleMachineControl(w http.ResponseWriter, r *http.Request, ma
 	case "reload_nginx", "reload_dns", "restart_singbox", "reload_singbox", "check_status", "nginx_log_summary":
 	case "upgrade_agent":
 		timeout = upgradeActionTimeout
+	case protocol.DNSCheckAction, protocol.DNSReapplyAction:
+		s.handleMachineDNSControl(w, r, machineID, action, req.Params)
+		return
 	default:
 		writeJSONError(w, http.StatusBadRequest, "unsupported control action")
 		return
@@ -482,6 +486,48 @@ func (s *Server) handleMachineControl(w http.ResponseWriter, r *http.Request, ma
 			writeJSONError(w, http.StatusServiceUnavailable, "machine is offline")
 		case errors.Is(err, context.DeadlineExceeded):
 			writeJSONError(w, http.StatusGatewayTimeout, "control action timed out")
+		default:
+			writeJSONError(w, http.StatusServiceUnavailable, sanitizeErrorMessage(err, "control action failed"))
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, ack)
+}
+
+// handleMachineDNSControl sends check_dns / reapply_dns. Both take no admin
+// parameters, require an Unbound machine whose current connection negotiated
+// automatic selection and confirmed the target, and never bump the Desired
+// State version. The ack only means the Edge Node accepted the request.
+func (s *Server) handleMachineDNSControl(w http.ResponseWriter, r *http.Request, machineID, action string, params map[string]string) {
+	ctx := r.Context()
+	if len(params) != 0 {
+		writeJSONError(w, http.StatusBadRequest, "dns actions take no parameters")
+		return
+	}
+	machine, err := s.store.GetMachine(ctx, machineID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if machine.DNSMode != domain.DNSModeUnboundLocal {
+		writeJSONError(w, http.StatusConflict, "本机 DNS 模式不是本机安全递归解析")
+		return
+	}
+	if s.hub == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "cluster hub unavailable")
+		return
+	}
+	ctrlCtx, cancel := context.WithTimeout(ctx, controlActionTimeout)
+	defer cancel()
+	ack, err := s.hub.SendDNSControl(ctrlCtx, machineID, action, machine.DesiredVersion)
+	if err != nil {
+		switch {
+		case errors.Is(err, cluster.ErrMachineOffline):
+			writeJSONError(w, http.StatusServiceUnavailable, "machine is offline")
+		case errors.Is(err, context.DeadlineExceeded):
+			writeJSONError(w, http.StatusGatewayTimeout, "control action timed out")
+		case errors.Is(err, domain.ErrConflict), errors.Is(err, domain.ErrInvalidInput):
+			writeDomainError(w, err)
 		default:
 			writeJSONError(w, http.StatusServiceUnavailable, sanitizeErrorMessage(err, "control action failed"))
 		}

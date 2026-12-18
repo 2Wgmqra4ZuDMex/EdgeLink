@@ -180,7 +180,7 @@ func (c *Client) invalidateDNSChecks() {
 }
 
 // lockDNSForReload takes dnsOpMu for reload_dns on the read loop. A running
-// read-only check yields: it is cancelled (not reported) and waited for, at
+// read-only check yields: it is cancelled (never reported) and waited for, at
 // most dnsReloadYieldWait. Any other DNS work keeps it busy.
 func (c *Client) lockDNSForReload() bool {
 	deadline := time.NewTimer(c.dnsReloadYieldWait)
@@ -195,6 +195,11 @@ func (c *Client) lockDNSForReload() bool {
 		if kind != dnsKindCheck || cancel == nil || done == nil {
 			return false
 		}
+		// Whatever the cancelled check already measured is stale: a new
+		// epoch makes publishDNSReport drop it.
+		c.dnsMu.Lock()
+		c.dnsEpoch++
+		c.dnsMu.Unlock()
 		cancel()
 		select {
 		case <-done:

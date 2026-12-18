@@ -49,6 +49,9 @@ type autoDNSMock struct {
 	// checkIgnoresCtx makes CheckDNS finish with a normal result even after
 	// its context was cancelled (a result that races a reconnect).
 	checkIgnoresCtx bool
+	// checkPartialOnCancel: a cancelled CheckDNS returns what it had done so
+	// far (local samples finished, outside paths unchecked), not "canceled".
+	checkPartialOnCancel bool
 }
 
 func newAutoDNSMock(method string) *autoDNSMock {
@@ -90,7 +93,10 @@ func (m *autoDNSMock) ApplyAuto(ctx context.Context, desired *protocol.DesiredDN
 				m.canceledCalls++
 				rbErr := m.rollbackErr
 				m.amu.Unlock()
-				return dnsmgr.ApplyOutcome{RolledBack: rbErr == nil}, &dnsmgr.AutoError{Reason: dnsmgr.ReasonCanceled, Cause: ctx.Err(), RollbackErr: rbErr}
+				// Like the manager: the paths and the first candidate were tried.
+				partial := &dnsmgr.Check{Paths: dnsmgr.Paths{UDP: "ok", TCP: "ok"}, Standard: dnsmgr.ReasonCanceled, Reason: dnsmgr.ReasonCanceled,
+					Local: dnsmgr.SampleResult{Status: "unchecked", Total: 2}}
+				return dnsmgr.ApplyOutcome{RolledBack: rbErr == nil, Check: partial}, &dnsmgr.AutoError{Reason: dnsmgr.ReasonCanceled, Cause: ctx.Err(), RollbackErr: rbErr}
 			}
 		}
 	}
@@ -154,6 +160,7 @@ func (m *autoDNSMock) CheckDNS(ctx context.Context, sel dnsmgr.Selection) dnsmgr
 	block := m.checkBlock
 	res := m.checkResult
 	ignoreCtx := m.checkIgnoresCtx
+	partial := m.checkPartialOnCancel
 	m.amu.Unlock()
 	if block != nil && ignoreCtx {
 		<-block
@@ -163,6 +170,10 @@ func (m *autoDNSMock) CheckDNS(ctx context.Context, sel dnsmgr.Selection) dnsmgr
 		select {
 		case <-block:
 		case <-ctx.Done():
+			if partial {
+				return dnsmgr.Check{Paths: dnsmgr.Paths{UDP: "unchecked", TCP: "unchecked"},
+					Local: dnsmgr.SampleResult{Status: "ok", Passed: 2, Total: 2, ElapsedMS: 30}}
+			}
 			return dnsmgr.Check{Reason: dnsmgr.ReasonCanceled, Local: dnsmgr.SampleResult{Status: "unchecked", Total: 2}}
 		}
 	}
@@ -898,7 +909,7 @@ func TestClient_DNSCheckLifecycle(t *testing.T) {
 		// is still in use; the unrelated target (DNS skipped) carries it along.
 		r := cl.dnsCheckSnapshot()
 		if r == nil || r.Kind != "reapply" || r.Reason != dnsReasonReapplyPreempted || r.Method != dnsmgr.MethodStandard ||
-			r.Version != 2 || r.Standard != "" || r.TCPOnly != "" {
+			r.Version != 2 || r.Standard != "" || r.TCPOnly != "" || r.UDP != "" || r.TCP != "" {
 			t.Fatalf("a pre-empted reapply must be reported as cancelled with the kept method: %+v", r)
 		}
 	})
@@ -969,6 +980,29 @@ func TestClient_DNSCheckLifecycle(t *testing.T) {
 		waitCond(t, 2*time.Second, func() bool { _, _, _, c := mock.counts(); return c == 2 }, "check after reload")
 		if r := cl.dnsCheckSnapshot(); r.Seq != seq {
 			t.Fatalf("a cancelled check must not publish: %+v", r)
+		}
+	})
+
+	t.Run("check_cancelled_by_reload_never_publishes_partial_results", func(t *testing.T) {
+		cl, mock, _, _, _ := setup(t, dnsmgr.MethodStandard)
+		block := make(chan struct{})
+		defer close(block)
+		mock.amu.Lock()
+		mock.checkBlock = block
+		mock.checkPartialOnCancel = true
+		mock.amu.Unlock()
+		seq := cl.dnsCheckSnapshot().Seq
+		if ack := controlAck(t, cl, protocol.ControlActionPayload{RequestID: "c", Action: protocol.DNSCheckAction}); !ack.Success {
+			t.Fatalf("check ack = %+v", ack)
+		}
+		waitCond(t, 2*time.Second, func() bool { _, _, _, c := mock.counts(); return c == 1 }, "check started")
+		if ack := controlAck(t, cl, protocol.ControlActionPayload{RequestID: "rl", Action: "reload_dns"}); !ack.Success {
+			t.Fatalf("reload ack = %+v", ack)
+		}
+		// The follow-up check is blocked as well; only the cancelled one could have published.
+		waitCond(t, 2*time.Second, func() bool { _, _, _, c := mock.counts(); return c == 2 }, "check after reload")
+		if r := cl.dnsCheckSnapshot(); r.Seq != seq || r.UDP == "unchecked" {
+			t.Fatalf("a check cancelled by reload_dns must not publish what it had done: %+v", r)
 		}
 	})
 

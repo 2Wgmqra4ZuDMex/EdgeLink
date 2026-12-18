@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dnsActionAvailability, formatDNSCheck, formatDNSResult } from "../dns-check.ts";
+import {
+  dnsActionAvailability,
+  formatDNSCheck,
+  formatDNSResult,
+  showDNSCandidateTrials,
+  showDNSCheckDetails,
+} from "../dns-check.ts";
 import type { DNSCheckView, Machine } from "../../types/api.ts";
 
 const TCP_HINT = "部分域名第一次解析可能较慢或超时";
@@ -169,6 +175,37 @@ test("DNS check presentation: an edge without automatic selection shows no sampl
   assert.match(p.detail, /自动选择不可用/);
   assert.doesNotMatch(p.detail, /TCP|样本|5 秒/);
   assert.equal(p.method, "—");
+});
+
+test("DNS check details: system mode hides old Unbound results and explains a running process", () => {
+  const sys = machine(
+    { kind: "check", version: 1, udp: "network_error", tcp: "timeout", standard: "paths_failed", state: "unchecked", status_reason: "version_mismatch" },
+    { dns_mode: "system", applied_version: 2, desired_version: 2, telemetry_json: '{"dns_alive":true}' },
+  );
+  assert.equal(showDNSCheckDetails(sys), false);
+  const p = formatDNSCheck(sys);
+  assert.equal(p.label, "未检测");
+  assert.doesNotMatch(p.detail, /超时|网络错误|预检/);
+  assert.match(p.detail, /Unbound 进程仍在运行/);
+  const quiet = formatDNSCheck(machine(null, { dns_mode: "system", telemetry_json: "{}" }));
+  assert.doesNotMatch(quiet.detail, /进程/);
+  assert.equal(showDNSCheckDetails(machine({})), true);
+  assert.equal(showDNSCheckDetails(machine({ auto_supported: false, state: "unchecked", status_reason: "unsupported" })), false);
+});
+
+test("DNS check details: candidate trials stay visible after a later read-only check", () => {
+  const m = machine({ kind: "check", method: "tcp_only", choice_reason: "standard_failed", standard: "local_failed", tcp_only: "ok" });
+  assert.equal(showDNSCandidateTrials(m), true);
+  assert.match(formatDNSCheck(m).choice, /标准递归试解析失败/);
+  assert.equal(showDNSCandidateTrials(machine({ kind: "check" })), false);
+});
+
+test("DNS check presentation: a first enable that failed keeps the machine's original resolver", () => {
+  const p = formatDNSCheck(
+    machine({ kind: "apply", reason: "local_failed", local: "failed", passed: 0, state: "unavailable", method: "none" }),
+  );
+  assert.match(p.detail, /本次未启用，这台机器仍使用原来的解析方式/);
+  assert.doesNotMatch(p.detail, /保留原配置/);
 });
 
 test("DNS actions are disabled unless verifiable on this connection", () => {

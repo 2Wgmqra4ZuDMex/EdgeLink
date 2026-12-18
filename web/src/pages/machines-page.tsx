@@ -77,6 +77,8 @@ import {
   dnsCheckNotes,
   formatDNSCheck,
   formatDNSResult,
+  showDNSCandidateTrials,
+  showDNSCheckDetails,
 } from "@/lib/dns-check";
 import {
   formatBytes,
@@ -118,8 +120,8 @@ function MachineDNSCheckSection({
   const shown = formatDNSCheck(machine);
   const notes = dnsCheckNotes(machine);
   const actions = dnsActionAvailability(machine);
-  const applyKind = view?.kind === "apply" || view?.kind === "reapply";
-  const hasReport = Boolean(view?.auto_supported && view.kind);
+  const hasReport = showDNSCheckDetails(machine);
+  const showTrials = showDNSCandidateTrials(machine);
   return (
     <div className="flex flex-col gap-2">
       <h3 className="font-medium">本机 DNS 检测</h3>
@@ -138,7 +140,7 @@ function MachineDNSCheckSection({
             <span>{formatDNSResult(view?.udp)}</span>
             <span className="text-muted-foreground">对外 TCP 通路</span>
             <span>{formatDNSResult(view?.tcp)}</span>
-            {applyKind ? (
+            {showTrials ? (
               <>
                 <span className="text-muted-foreground">标准递归试查</span>
                 <span>{view?.standard ? formatDNSResult(view.standard) : "未试"}</span>

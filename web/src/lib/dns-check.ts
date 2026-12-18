@@ -106,9 +106,34 @@ function detailNotes(detail?: string): string[] {
   return notes;
 }
 
+function dnsProcessAlive(machine: Machine): boolean {
+  try {
+    const tel = JSON.parse(machine.telemetry_json || "{}") as { dns_alive?: boolean };
+    return tel.dns_alive === true;
+  } catch {
+    return false;
+  }
+}
+
+/** 是否显示本机递归的检测明细（通路、样本、时间、版本）。系统 DNS 模式下一律不显示。 */
+export function showDNSCheckDetails(machine: Machine): boolean {
+  const view = machine.dns_check;
+  return machine.dns_mode === "unbound_local" && Boolean(view?.auto_supported && view.kind);
+}
+
+/** 是否显示最近一次应用 / 重新应用的候选试查结果（只读复检会沿用它们）。 */
+export function showDNSCandidateTrials(machine: Machine): boolean {
+  const view = machine.dns_check;
+  return showDNSCheckDetails(machine) && Boolean(view?.standard || view?.tcp_only);
+}
+
 export function dnsCheckNotes(machine: Machine): string[] {
   if (machine.dns_mode !== "unbound_local") {
-    return ["使用系统 DNS，不安装、不检测本机递归"];
+    const notes = ["使用系统 DNS，不安装、不检测本机递归"];
+    if (dnsProcessAlive(machine)) {
+      notes.push("本机 Unbound 进程仍在运行，但未用于解析，不作为检测结果");
+    }
+    return notes;
   }
   const view = machine.dns_check;
   if (!view) return ["中心节点没有提供检测结果"];
@@ -129,8 +154,11 @@ export function dnsCheckNotes(machine: Machine): string[] {
     notes.push(`运行中检测未通过，仍使用${methodText}，不会自动更换方式`);
   } else if (reason) {
     if (reason === "apply_failed") notes.push("整机后续步骤失败，已恢复原 DNS");
-    const kept = method === "standard" || method === "tcp_only" ? methodText : "原配置";
-    notes.push(`本次未启用，保留${kept}`);
+    if (method === "standard" || method === "tcp_only") {
+      notes.push(`本次未启用，保留${methodText}`);
+    } else {
+      notes.push("本次未启用，这台机器仍使用原来的解析方式");
+    }
   }
 
   if (method === "tcp_only") {

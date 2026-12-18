@@ -207,106 +207,99 @@ func TestUpsertDNSRecord_Cloudflare_A_And_AAAA(t *testing.T) {
 	}
 
 	type cfRec struct {
-		ID      string `json:"id"`
-		Type    string `json:"type"`
-		Name    string `json:"name"`
-		Content string `json:"content"`
-		TTL     int    `json:"ttl"`
-		Proxied bool   `json:"proxied"`
+		Modified string `json:"modified_on"`
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Name     string `json:"name"`
+		Content  string `json:"content"`
+		TTL      int    `json:"ttl"`
+		Proxied  bool   `json:"proxied"`
 	}
 
 	var mu sync.Mutex
 	records := map[string]cfRec{}
 	var ops []string
 
-	origNewClient := newHTTPClient
-	newHTTPClient = func() *http.Client {
-		return &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				rec := httptest.NewRecorder()
-				if req.URL.Host != "api.cloudflare.com" {
-					rec.WriteHeader(http.StatusNotFound)
-					return rec.Result(), nil
-				}
-				if req.Header.Get("Authorization") != "Bearer cf-secret-token" {
-					rec.WriteHeader(http.StatusUnauthorized)
-					return rec.Result(), nil
-				}
-
-				mu.Lock()
-				defer mu.Unlock()
-
-				switch {
-				case req.Method == http.MethodGet && req.URL.Path == "/client/v4/zones":
-					name := req.URL.Query().Get("name")
-					if name == "example.com" {
-						_ = json.NewEncoder(rec).Encode(map[string]any{
-							"success": true,
-							"result":  []map[string]string{{"id": "zone-123"}},
-						})
-					} else {
-						_ = json.NewEncoder(rec).Encode(map[string]any{
-							"success": true,
-							"result":  []any{},
-						})
-					}
-
-				case req.Method == http.MethodGet && req.URL.Path == "/client/v4/zones/zone-123/dns_records":
-					qType := req.URL.Query().Get("type")
-					qName := req.URL.Query().Get("name")
-					ops = append(ops, "GET:"+qType+":"+qName)
-					var matched []cfRec
-					if existing, ok := records[qType+"|"+qName]; ok {
-						matched = append(matched, existing)
-					}
-					_ = json.NewEncoder(rec).Encode(map[string]any{
-						"success": true,
-						"result":  matched,
-					})
-
-				case req.Method == http.MethodPost && req.URL.Path == "/client/v4/zones/zone-123/dns_records":
-					var payload cfRec
-					raw, _ := io.ReadAll(req.Body)
-					if err := json.Unmarshal(raw, &payload); err != nil {
-						rec.WriteHeader(http.StatusBadRequest)
-						return rec.Result(), nil
-					}
-					if payload.TTL != 120 || payload.Proxied {
-						t.Errorf("unexpected create payload ttl=%d proxied=%v", payload.TTL, payload.Proxied)
-					}
-					payload.ID = "rec-" + payload.Type
-					records[payload.Type+"|"+payload.Name] = payload
-					ops = append(ops, "POST:"+payload.Type+":"+payload.Content)
-					_ = json.NewEncoder(rec).Encode(map[string]any{
-						"success": true,
-						"result":  map[string]string{"id": payload.ID},
-					})
-
-				case req.Method == http.MethodPut && strings.HasPrefix(req.URL.Path, "/client/v4/zones/zone-123/dns_records/"):
-					recID := strings.TrimPrefix(req.URL.Path, "/client/v4/zones/zone-123/dns_records/")
-					var payload cfRec
-					raw, _ := io.ReadAll(req.Body)
-					if err := json.Unmarshal(raw, &payload); err != nil {
-						rec.WriteHeader(http.StatusBadRequest)
-						return rec.Result(), nil
-					}
-					payload.ID = recID
-					records[payload.Type+"|"+payload.Name] = payload
-					ops = append(ops, "PUT:"+payload.Type+":"+payload.Content)
-					_ = json.NewEncoder(rec).Encode(map[string]any{
-						"success": true,
-						"result":  map[string]string{"id": payload.ID},
-					})
-
-				default:
-					rec.WriteHeader(http.StatusNotFound)
-				}
-				return rec.Result(), nil
-			}),
+	WithCloudflareTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		if req.URL.Host != "api.cloudflare.com" {
+			rec.WriteHeader(http.StatusNotFound)
+			return rec.Result(), nil
 		}
-	}
-	t.Cleanup(func() { newHTTPClient = origNewClient })
+		if req.Header.Get("Authorization") != "Bearer cf-secret-token" {
+			rec.WriteHeader(http.StatusUnauthorized)
+			return rec.Result(), nil
+		}
 
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/client/v4/zones":
+			return cfReply(200, `{"success":true,"result":[{"id":"other","name":"com.test"},{"id":"zone-123","name":"example.com"}],"result_info":{"page":1,"total_pages":1,"count":2}}`)
+		case req.URL.Path == "/client/v4/zones/zone-123":
+			return cfReply(200, `{"success":true,"result":{"name":"example.com","id":"zone-123"}}`)
+		case req.Method == "GET" && strings.Contains(req.URL.Path, "/dns_records/"):
+			for _, r := range records {
+				if strings.HasSuffix(req.URL.Path, "/"+r.ID) {
+					_ = json.NewEncoder(rec).Encode(map[string]any{"success": true, "result": r})
+				}
+			}
+
+		case req.Method == http.MethodGet && req.URL.Path == "/client/v4/zones/zone-123/dns_records":
+			qName := req.URL.Query().Get("name")
+			matched := []cfRec{}
+			for _, v := range records {
+				if v.Name == qName {
+					matched = append(matched, v)
+				}
+			}
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"success":     true,
+				"result":      matched,
+				"result_info": map[string]int{"page": 1, "total_pages": 1, "count": len(matched)},
+			})
+
+		case req.Method == http.MethodPost && req.URL.Path == "/client/v4/zones/zone-123/dns_records":
+			var payload cfRec
+			raw, _ := io.ReadAll(req.Body)
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				rec.WriteHeader(http.StatusBadRequest)
+				return rec.Result(), nil
+			}
+			if payload.TTL != 120 || payload.Proxied {
+				t.Errorf("unexpected create payload ttl=%d proxied=%v", payload.TTL, payload.Proxied)
+			}
+			payload.ID = "rec-" + payload.Type
+			payload.Modified = "created"
+			records[payload.Type+"|"+payload.Name] = payload
+			ops = append(ops, "POST:"+payload.Type+":"+payload.Content)
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"success": true,
+				"result":  map[string]string{"id": payload.ID},
+			})
+
+		case req.Method == http.MethodPut && strings.HasPrefix(req.URL.Path, "/client/v4/zones/zone-123/dns_records/"):
+			recID := strings.TrimPrefix(req.URL.Path, "/client/v4/zones/zone-123/dns_records/")
+			var payload cfRec
+			raw, _ := io.ReadAll(req.Body)
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				rec.WriteHeader(http.StatusBadRequest)
+				return rec.Result(), nil
+			}
+			payload.ID = recID
+			records[payload.Type+"|"+payload.Name] = payload
+			ops = append(ops, "PUT:"+payload.Type+":"+payload.Content)
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"success": true,
+				"result":  map[string]string{"id": payload.ID},
+			})
+
+		default:
+			rec.WriteHeader(http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	}))(svc)
 	// 1. A create (with whitespace/uppercase/trailing dot normalization)
 	if err := svc.UpsertDNSRecord(ctx, cred.ID, " Node.Example.COM. ", "a", " 203.0.113.10 "); err != nil {
 		t.Fatalf("Cloudflare A create: %v", err)
@@ -315,37 +308,56 @@ func TestUpsertDNSRecord_Cloudflare_A_And_AAAA(t *testing.T) {
 	if err := svc.UpsertDNSRecord(ctx, cred.ID, "node.example.com", "A", "203.0.113.10"); err != nil {
 		t.Fatalf("Cloudflare A idempotent: %v", err)
 	}
-	// 3. A update
-	if err := svc.UpsertDNSRecord(ctx, cred.ID, "node.example.com", "A", "203.0.113.11"); err != nil {
+	// 3. Never overwrite a different address.
+	if err := svc.UpsertDNSRecord(ctx, cred.ID, "node.example.com", "A", "203.0.113.11"); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("Cloudflare A update: %v", err)
 	}
 	// 4. AAAA create (canonicalized IPv6)
-	if err := svc.UpsertDNSRecord(ctx, cred.ID, "node.example.com", "aaaa", "2001:0db8:0000:0000:0000:0000:0000:0001"); err != nil {
+	if err := svc.UpsertDNSRecord(ctx, cred.ID, "v6.example.com", "aaaa", "2001:0db8:0000:0000:0000:0000:0000:0001"); err != nil {
 		t.Fatalf("Cloudflare AAAA create: %v", err)
 	}
 	// 5. AAAA idempotent no-op
-	if err := svc.UpsertDNSRecord(ctx, cred.ID, "node.example.com", "AAAA", "2001:db8::1"); err != nil {
+	if err := svc.UpsertDNSRecord(ctx, cred.ID, "v6.example.com", "AAAA", "2001:db8::1"); err != nil {
 		t.Fatalf("Cloudflare AAAA idempotent: %v", err)
 	}
 	// 6. AAAA update
-	if err := svc.UpsertDNSRecord(ctx, cred.ID, "node.example.com", "AAAA", "2001:db8::2"); err != nil {
+	if err := svc.UpsertDNSRecord(ctx, cred.ID, "v6.example.com", "AAAA", "2001:db8::2"); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("Cloudflare AAAA update: %v", err)
 	}
 
 	wantOps := []string{
-		"GET:A:node.example.com",
 		"POST:A:203.0.113.10",
-		"GET:A:node.example.com",
-		"GET:A:node.example.com",
-		"PUT:A:203.0.113.11",
-		"GET:AAAA:node.example.com",
 		"POST:AAAA:2001:db8::1",
-		"GET:AAAA:node.example.com",
-		"GET:AAAA:node.example.com",
-		"PUT:AAAA:2001:db8::2",
 	}
 	if strings.Join(ops, ",") != strings.Join(wantOps, ",") {
 		t.Fatalf("ops = %v, want %v", ops, wantOps)
+	}
+}
+
+func TestWizardCloudflareSafeReuse(t *testing.T) {
+	_, s, _ := newCertTestEnv(t)
+	a := cfCredential(t, s, "z1")
+	r := sampleCF("r1", "192.0.2.1")
+	orange := r
+	orange.Proxied = true
+	alias := r
+	alias.Type = "CNAME"
+	alias.Content = "other.example.test"
+	other := sampleCF("r2", "192.0.2.2")
+	for _, rows := range [][]CFRecord{{r}, {r, other}, {orange}, {alias}, {other}} {
+		f := &cfFake{records: rows}
+		WithCloudflareTransport(f)(s)
+		result, err := s.WizardDNSRecord(t.Context(), a, r.Name, r.Type, r.Content)
+		if len(rows) == 1 && rows[0] == r {
+			if result != "reused" || err != nil {
+				t.Fatal(result, err)
+			}
+		} else if !errors.Is(err, domain.ErrConflict) {
+			t.Fatal(err)
+		}
+		if len(f.writes) != 0 {
+			t.Fatal(f.writes)
+		}
 	}
 }
 

@@ -24,8 +24,70 @@ import (
 	"edgelink/internal/server/store/sqlite"
 )
 
+type cfRenewIssuer struct{ t *testing.T }
+
+func (i cfRenewIssuer) Obtain(_ context.Context, req ObtainRequest) (*IssuedCert, error) {
+	p, ok := req.DNSProvider.(*cloudflareProvider)
+	if !ok || p.zoneID != "original" {
+		i.t.Fatal("renewal did not use original credential")
+	}
+	return GenerateSelfSigned(req.Domains, 90)
+}
+func TestCloudflareRenewOnlyOriginalConsumers(t *testing.T) {
+	st, svc, _ := newCertTestEnv(t)
+	ctx := t.Context()
+	var seen []string
+	WithIssuer(cfRenewIssuer{t})(svc)
+	WithNotifier(func(_ context.Context, id string) error { seen = append(seen, id); return nil })(svc)
+	original, other := cfCredential(t, svc, "original"), cfCredential(t, svc, "other")
+	c, err := svc.CreateCertificate(ctx, CertificateInput{Domains: []string{"edge.example.test"}, ACMEProvider: "letsencrypt", AccessID: &original})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"used", "linked"} {
+		if err := st.CreateMachine(ctx, &domain.Machine{ID: id, Name: id, TokenHash: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.CreateInbound(ctx, &domain.Inbound{MachineID: "used", Tag: "hy", Protocol: domain.ProtocolHysteria2, ListenPort: 8443, CertificateID: &c.ID, TLSMode: domain.TLSModeACMECert, TransportJSON: "{}", SettingsJSON: "{}", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCloudflareLink(ctx, domain.CloudflareLink{ZoneID: "other", RecordID: "r1", Name: "edge.example.test", AccessID: other, OriginalID: "linked", MachineName: "linked"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.IssueOrRenew(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0] != "used" {
+		t.Fatal(seen)
+	}
+}
+
 type stubIssuer struct {
 	calls atomic.Int32
+}
+
+func TestCloudflareCredentialProtection(t *testing.T) {
+	st, s, _ := newCertTestEnv(t)
+	ctx := t.Context()
+	c, err := s.CreateCredential(ctx, "fixed", "cf", map[string]string{"zone_id": testFixedID, "api_token": "dummy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.UpdateCredential(ctx, c.ID, "", "cf", map[string]string{"zone_id": "", "api_token": "rotated"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := st.GetAccessCredential(ctx, c.ID)
+	sec, err := s.decryptSecretMap(raw.SecretEnc)
+	if err != nil || sec["zone_id"] != testFixedID || sec["api_token"] != "rotated" {
+		t.Fatal("rotation lost scope")
+	}
+	if _, err = s.UpdateCredential(ctx, c.ID, "", "", map[string]string{"zone_id": "z2", "api_token": "dummy"}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatal(err)
+	}
+	if _, err = s.UpdateCredential(ctx, c.ID, "", "webhook", map[string]string{"webhook_url": "https://invalid.example"}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatal(err)
+	}
 }
 
 func (i *stubIssuer) Obtain(_ context.Context, req ObtainRequest) (*IssuedCert, error) {

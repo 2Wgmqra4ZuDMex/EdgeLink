@@ -365,22 +365,23 @@ type AccessCredential struct {
 
 // Certificate is a managed TLS identity shared across machines and ingress services.
 type Certificate struct {
-	ID             string     `json:"id"`
-	Domains        []string   `json:"domains"`
-	SANsHash       string     `json:"sans_hash"`
-	ACMEProvider   string     `json:"acme_provider"`
-	ChallengeType  string     `json:"challenge_type"`
-	AccessID       *string    `json:"access_id,omitempty"`
-	CertPEM        string     `json:"cert_pem"`
-	PrivateKeyEnc  string     `json:"-"`
-	Issuer         string     `json:"issuer"`
-	NotBefore      *time.Time `json:"not_before,omitempty"`
-	NotAfter       *time.Time `json:"not_after,omitempty"`
-	AutoRenew      bool       `json:"auto_renew"`
-	LastRenewError string     `json:"last_renew_error"`
-	Status         string     `json:"status"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID               string     `json:"id"`
+	Domains          []string   `json:"domains"`
+	SANsHash         string     `json:"sans_hash"`
+	ACMEProvider     string     `json:"acme_provider"`
+	ChallengeType    string     `json:"challenge_type"`
+	CloudflareZoneID string     `json:"cloudflare_zone_id,omitempty"`
+	AccessID         *string    `json:"access_id,omitempty"`
+	CertPEM          string     `json:"cert_pem"`
+	PrivateKeyEnc    string     `json:"-"`
+	Issuer           string     `json:"issuer"`
+	NotBefore        *time.Time `json:"not_before,omitempty"`
+	NotAfter         *time.Time `json:"not_after,omitempty"`
+	AutoRenew        bool       `json:"auto_renew"`
+	LastRenewError   string     `json:"last_renew_error"`
+	Status           string     `json:"status"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // CertDeployment binds a certificate to a machine or external deployment provider.

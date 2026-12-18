@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { CloudflareDNSTab } from "@/components/certificates/cloudflare-dns-tab";
 import {
   CopyIcon,
   InfoIcon,
@@ -81,6 +83,12 @@ function CertStatusBadge({ status, days }: { status: string; days: number }) {
 }
 
 export function CertificatesPage() {
+  const [params,setParams]=useSearchParams();
+  const tab=params.get("tab")??"certs";
+  const [prefill,setPrefill]=useState<{domain:string;access:string;zone:string}>();
+  const [failedIssue,setFailedIssue]=useState<string>();
+  const loadGeneration=useRef(0);
+  const [credentialRevision,setCredentialRevision]=useState(0);
   const [certs, setCerts] = useState<CertificateView[]>([]);
   const [creds, setCreds] = useState<AccessCredentialView[]>([]);
   const [deployments, setDeployments] = useState<CertDeployment[]>([]);
@@ -109,6 +117,7 @@ export function CertificatesPage() {
   const [deleteDepPending, setDeleteDepPending] = useState(false);
 
   const loadAll = useCallback(async () => {
+    const generation=++loadGeneration.current;
     setLoading(true);
     try {
       const [certList, credList, depList, machList, providerList] = await Promise.all([
@@ -120,6 +129,7 @@ export function CertificatesPage() {
           .providers()
           .catch(() => BUILTIN_DEPLOY_PROVIDERS_FALLBACK),
       ]);
+      if(generation!==loadGeneration.current)return;
       setCerts(certList);
       setCreds(credList);
       setDeployments(depList);
@@ -128,9 +138,10 @@ export function CertificatesPage() {
         providerList.length > 0 ? providerList : BUILTIN_DEPLOY_PROVIDERS_FALLBACK,
       );
     } catch (err) {
+      if(generation!==loadGeneration.current)return;
       toast.error(err instanceof Error ? err.message : "加载证书数据失败");
     } finally {
-      setLoading(false);
+      if(generation===loadGeneration.current)setLoading(false);
     }
   }, []);
 
@@ -150,7 +161,8 @@ export function CertificatesPage() {
     setIssuingCertId(c.id);
     try {
       await api.certificates.renew(c.id);
-      toast.success(`证书 ${c.domains[0] ?? c.id} 已签发/续签并推送同步`);
+      toast.success(`证书 ${c.domains[0] ?? c.id} 已签发/续签，分发结果请另行核对`);
+      setFailedIssue(id=>id===c.id?undefined:id);
       await loadAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "签发/续签失败");
@@ -248,12 +260,28 @@ export function CertificatesPage() {
         </AlertDescription>
       </Alert>
 
-      <Tabs defaultValue="certs">
-        <TabsList>
+      {failedIssue && <Alert variant="destructive">
+        <AlertTitle>证书已建档，签发未完成</AlertTitle>
+        <AlertDescription className="[overflow-wrap:anywhere]">
+          {certMap.get(failedIssue)?.domains.join("、")} · ID {failedIssue}。请核对原凭证后重试，无需重复创建。
+          <Button size="sm" variant="outline" disabled={!!issuingCertId || loading || !certMap.has(failedIssue)} onClick={()=>{
+            const saved=certMap.get(failedIssue);if(saved)void handleIssueOrRenew(saved);
+          }}>重试原证书签发</Button>
+        </AlertDescription>
+      </Alert>}
+      <Tabs value={["certs","creds","deploys","cloudflare"].includes(tab)?tab:"certs"} onValueChange={v=>setParams(prev=>{prev.set("tab",String(v));return prev},{replace:true})}>
+        <TabsList className="max-w-full flex-wrap group-data-horizontal/tabs:h-auto [&>[role=tab]]:h-7">
           <TabsTrigger value="certs">SSL 证书 ({certs.length})</TabsTrigger>
           <TabsTrigger value="creds">访问与分发凭证 ({creds.length})</TabsTrigger>
           <TabsTrigger value="deploys">外部分发目标 ({deployments.length})</TabsTrigger>
+          <TabsTrigger value="cloudflare">Cloudflare DNS</TabsTrigger>
         </TabsList>
+        <TabsContent value="cloudflare" className="min-w-0">
+          {tab==="cloudflare"&&<CloudflareDNSTab key={`${credentialRevision}/${params.get("machine_id")}`} credentials={creds} certificates={certs} machineFilter={params.get("machine_id")??""}
+            onCredential={c=>{setEditingCred(c);setCredFormOpen(true)}}
+            onIssue={(domain,access,zone)=>{setEditingCert(null);setPrefill({domain,access,zone});setCertFormOpen(true)}}
+            onRenew={handleIssueOrRenew} renewing={!!issuingCertId}/>}
+        </TabsContent>
 
         <TabsContent value="certs">
           <Card>
@@ -664,17 +692,22 @@ export function CertificatesPage() {
 
       <CertificateFormDialog
         open={certFormOpen}
-        onOpenChange={setCertFormOpen}
+        onOpenChange={open=>{setCertFormOpen(open);if(!open)setPrefill(undefined)}}
+        prefill={prefill}
         certificate={editingCert}
         credentials={dnsCredentials}
-        onSaved={() => void loadAll()}
+        onSaved={failedId=>{
+          setFailedIssue(failedId);
+          if(failedId)setParams(prev=>{prev.set("tab","certs");return prev},{replace:true});
+          void loadAll();
+        }}
       />
 
       <CredentialFormDialog
         open={credFormOpen}
         onOpenChange={setCredFormOpen}
         credential={editingCred}
-        onSaved={() => void loadAll()}
+        onSaved={() => {setCreds([]);setCredentialRevision(n=>n+1);void loadAll()}}
       />
 
       <DeploymentDialog

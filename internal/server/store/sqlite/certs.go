@@ -112,11 +112,32 @@ func (s *Store) DeleteAccessCredential(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("%w: credential id is required", domain.ErrInvalidInput)
 	}
-	res, err := s.writeDB.ExecContext(ctx, `DELETE FROM access_credentials WHERE id = ?`, id)
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var used string
+	err = tx.QueryRowContext(ctx, `SELECT CASE
+	 WHEN lower(provider_type) NOT IN ('cloudflare','cf') THEN ''
+	 WHEN EXISTS(SELECT 1 FROM certificates WHERE access_id=a.id) THEN '证书'
+	 WHEN EXISTS(SELECT 1 FROM cert_deployments WHERE access_id=a.id) THEN '证书分发'
+	 WHEN EXISTS(SELECT 1 FROM cloudflare_record_links WHERE access_id=a.id) THEN 'DNS 关联'
+	 ELSE '' END FROM access_credentials a WHERE id=?`, id).Scan(&used)
 	if err != nil {
 		return translateErr(err, false)
 	}
-	return checkRowsAffected(res)
+	if used != "" {
+		return fmt.Errorf("%w: 该授权正被%s引用，请先解除引用", domain.ErrConflict, used)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM access_credentials WHERE id = ?`, id)
+	if err != nil {
+		return translateErr(err, false)
+	}
+	if err := checkRowsAffected(res); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // --- Certificates ---
@@ -124,7 +145,7 @@ func (s *Store) DeleteAccessCredential(ctx context.Context, id string) error {
 const certSelectCols = `
 	id, domains, sans_hash, acme_provider, challenge_type, access_id,
 	cert_pem, private_key_enc, issuer, not_before, not_after,
-	auto_renew, last_renew_error, status, created_at, updated_at`
+	auto_renew, last_renew_error, status, created_at, updated_at, cloudflare_zone_id`
 
 func scanCertificate(sc scanner) (*domain.Certificate, error) {
 	var (
@@ -154,6 +175,7 @@ func scanCertificate(sc scanner) (*domain.Certificate, error) {
 		&cert.Status,
 		&createdNs,
 		&updatedNs,
+		&cert.CloudflareZoneID,
 	)
 	if err != nil {
 		return nil, err
@@ -198,8 +220,8 @@ func (s *Store) CreateCertificate(ctx context.Context, cert *domain.Certificate)
 		INSERT INTO certificates (
 			id, domains, sans_hash, acme_provider, challenge_type, access_id,
 			cert_pem, private_key_enc, issuer, not_before, not_after,
-			auto_renew, last_renew_error, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			auto_renew, last_renew_error, status, created_at, updated_at, cloudflare_zone_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err = s.writeDB.ExecContext(
 		ctx, q,
 		cert.ID,
@@ -218,6 +240,7 @@ func (s *Store) CreateCertificate(ctx context.Context, cert *domain.Certificate)
 		cert.Status,
 		toUnixNano(cert.CreatedAt),
 		toUnixNano(cert.UpdatedAt),
+		cert.CloudflareZoneID,
 	)
 	return translateErr(err, false)
 }

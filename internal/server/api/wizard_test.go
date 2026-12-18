@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net/http"
 	"path/filepath"
@@ -25,6 +26,113 @@ import (
 	"edgelink/internal/server/store/sqlite"
 	"edgelink/web"
 )
+
+func TestWizardCloudflareOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		mode, outcome, stage string
+		code, writes         int
+	}{{"normal", "created", "", 201, 1}, {"duplicate", "", "", 409, 0}, {"malformed", "unknown", "写入 DNS", 502, 1}, {"local", "created", "创建订阅线路", 500, 1}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			s, st, _, token := newWizardTestEnv(t, func(store domain.Store) domain.Store {
+				if tc.mode == "local" {
+					return &failingWizardStore{Store: store, failCreateNodeAt: 1}
+				}
+				return store
+			}, &stubWizardIssuer{})
+			const zone = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			c, err := s.certSvc.CreateCredential(t.Context(), "cf", "cf", map[string]string{"api_token": "fake", "zone_id": zone})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writes := 0
+			cert.WithCloudflareTransport(cfTransport(func(r *http.Request) (*http.Response, error) {
+				const record = `{"id":"one","name":"edge.example.test","content":"192.0.2.2","type":"A","ttl":120,"proxied":false,"modified_on":"now"}`
+				body := `{"success":true,"result":{"id":"` + zone + `","name":"example.test"}}`
+				if strings.Contains(r.URL.Path, "dns_records") {
+					switch {
+					case r.Method == "POST":
+						writes++
+						body = `{"success":true,"result":{"id":"one"}}`
+						if tc.mode == "malformed" {
+							body = `{}`
+						}
+					case r.Method != "GET":
+						t.Fatal(r.Method)
+					case strings.HasSuffix(r.URL.Path, "/one"):
+						body = `{"success":true,"result":` + record + `}`
+					case tc.mode == "duplicate":
+						body = `{"success":true,"result":[` + strings.Replace(record, "192.0.2.2", "192.0.2.3", 1) + `],"result_info":{"count":1,"page":1,"total_pages":1}}`
+					default:
+						body = `{"success":true,"result":[],"result_info":{"count":0,"page":1,"total_pages":0}}`
+					}
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}))(s.certSvc)
+			payload := map[string]any{"template": "public_nginx_stream_sni", "machine": map[string]any{"name": "test", "public_ip": "192.0.2.2"}, "domain": "edge.example.test", "dns": map[string]any{"enabled": true, "access_id": c.ID, "record_type": "A", "value": "192.0.2.2"}, "cert": map[string]any{"acme_provider": "self_signed", "issue_now": true, "domains": []string{"edge.example.test"}}}
+			rec := doReq(t, s, "POST", "/el-wiz/api/wizard/provision", payload, map[string]string{"Authorization": "Bearer " + token})
+			var out struct {
+				Outcome string `json:"dns_outcome"`
+				Stage   string `json:"failed_step"`
+				Error   string `json:"error"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			if rec.Code != tc.code || out.Outcome != tc.outcome || out.Stage != tc.stage || writes != tc.writes || strings.Contains(out.Error, "simulated") {
+				t.Fatalf("status=%d outcome=%s step=%s writes=%d", rec.Code, out.Outcome, out.Stage, writes)
+			}
+			if tc.code != 201 {
+				machines, _ := st.ListMachines(t.Context())
+				if len(machines) != 0 {
+					t.Fatal("missing local rollback")
+				}
+			}
+		})
+	}
+}
+
+func TestWizardCloudflarePartialFailure(t *testing.T) {
+	for _, already := range []bool{false, true} {
+		s, st, _, token := newWizardTestEnv(t, nil, &stubWizardIssuer{err: errors.New("fake issue failed")})
+		auth := map[string]string{"Authorization": "Bearer " + token}
+		c, err := s.certSvc.CreateCredential(t.Context(), "test", "cf", map[string]string{"api_token": "mock", "zone_id": "0123456789abcdef0123456789abcdef"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls, writes := 0, 0
+		cert.WithCloudflareTransport(cfTransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			body := `{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef","name":"example.com"}}`
+			const r = `{"id":"r1","name":"de.example.com","content":"198.51.100.77","type":"A","ttl":120,"modified_on":"old","proxied":false}`
+			if strings.Contains(req.URL.Path, "/dns_records") {
+				switch {
+				case req.Method == "POST":
+					writes++
+					body = `{"success":true,"result":{"id":"r1"}}`
+				case req.Method != "GET":
+					t.Fatal(req.Method)
+				case strings.HasSuffix(req.URL.Path, "/r1"):
+					body = `{"success":true,"result":` + r + `}`
+				case already:
+					body = `{"success":true,"result":[` + r + `],"result_info":{"page":1,"count":1,"total_pages":1}}`
+				default:
+					body = `{"success":true,"result":[],"result_info":{"page":1,"count":0,"total_pages":0}}`
+				}
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}))(s.certSvc)
+		payload := map[string]any{"template": "public_nginx_stream_sni", "machine": map[string]string{"name": "edge", "public_ip": "198.51.100.77"}, "domain": "de.example.com", "dns": map[string]any{"enabled": true, "access_id": c.ID, "record_type": "A", "value": "198.51.100.77"}, "cert": map[string]any{"acme_provider": "letsencrypt", "access_id": c.ID, "domains": []string{"de.example.com"}, "issue_now": true}}
+		if rec := doReq(t, s, "POST", "/el-wiz/api/wizard/preview", payload, auth); rec.Code != 200 || calls != 0 {
+			t.Fatal(rec.Code, calls)
+		}
+		rec := doReq(t, s, "POST", "/el-wiz/api/wizard/provision", payload, auth)
+		machines, _ := st.ListMachines(t.Context())
+		if !strings.Contains(rec.Body.String(), `"failed_step":"签发证书"`) || !strings.Contains(rec.Body.String(), `"dns_outcome":`) {
+			t.Error("missing structured outcome")
+		}
+		if rec.Code != 502 || len(machines) != 0 || already && (writes != 0 || !strings.Contains(rec.Body.String(), "复用")) || !already && (writes != 1 || !strings.Contains(rec.Body.String(), "已写入 DNS，未自动撤销")) {
+			t.Fatal(rec.Code, writes, rec.Body.String())
+		}
+	}
+}
 
 func TestWizardQUICReservesForwardPortAndWarnsWithoutTrustedCertificate(t *testing.T) {
 	srv, _, _, token := newNATTestEnv(t, nil)

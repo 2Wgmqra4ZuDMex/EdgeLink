@@ -1,6 +1,8 @@
 import { buildApiUrl } from "@/lib/admin-path";
 import type {
   AccessCredentialView,
+  CFZone, CFPage, CFRecord, CFChange, CFPreview, CFLink, CFLease,
+  CFRecovery,
   AccessLogSummary,
   NginxBlacklistView,
   AlertChannelInput,
@@ -73,6 +75,10 @@ let unauthorizedHandler: (() => void) | null = null;
 
 export class ApiError extends Error {
   status: number;
+  certificateId?: string;
+  recovery?: CFRecovery;
+  dnsOutcome?: string;
+  failedStep?: string;
 
   constructor(status: number, message: string) {
     super(message);
@@ -166,7 +172,20 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
       typeof (parsed as { error: unknown }).error === "string"
         ? (parsed as { error: string }).error
         : `HTTP ${response.status}`;
-    throw new ApiError(response.status, errMsg);
+    const error = new ApiError(response.status, errMsg);
+    // Keep only the recovery fields, never attach arbitrary response bodies.
+    if (parsed && typeof parsed === "object") {
+      const detail = parsed as Record<string, unknown>;
+      if (typeof detail.certificate_id === "string") error.certificateId = detail.certificate_id;
+      if (typeof detail.dns_outcome === "string") error.dnsOutcome = detail.dns_outcome;
+      if (typeof detail.failed_step === "string") error.failedStep = detail.failed_step;
+      const { access_id, zone_id, record_id, local_action } = detail;
+      if (detail.cloudflare_result && typeof access_id === "string" && typeof zone_id === "string" &&
+          typeof record_id === "string" && (local_action === "link" || local_action === "unlink")) {
+        error.recovery = { access_id, zone_id, record_id, local_action };
+      }
+    }
+    throw error;
   }
 
   return parsed as T;
@@ -248,6 +267,7 @@ export interface CredentialPayload {
 }
 
 export interface CertificatePayload {
+  cloudflare_zone_id?: string;
   domains?: string[];
   acme_provider?: string;
   challenge_type?: string;
@@ -296,7 +316,25 @@ export interface NginxConfigPreviewPayload {
   enabled?: boolean;
 }
 
+const cfZones = (access: string) => `/cloudflare/${encodeURIComponent(access)}/zones`;
+const cfRecords = (access: string, zone: string) => `${cfZones(access)}/${encodeURIComponent(zone)}/records`;
+
 export const api = {
+  cloudflare: {
+    leases: (signal:AbortSignal) => request<{today:string;items:CFLease[]}>("/cloudflare/leases",{signal}),
+    saveLease: (id:string,date:string,expected:string) => request<{saved:boolean}>(`/cloudflare/leases/${encodeURIComponent(id)}`, {method:"PUT",body:JSON.stringify({lease_date:date||null,expected_date:expected})}),
+    zones: (access:string, page:number, signal:AbortSignal) => request<CFPage<CFZone>>(`${cfZones(access)}?page=${page}`, {signal}),
+    records: (access:string, zone:string, page:number, signal:AbortSignal) => request<CFPage<CFRecord>>(`${cfRecords(access,zone)}?page=${page}`, {signal}),
+    record: (access:string, zone:string, id:string, signal:AbortSignal) => request<CFRecord>(`${cfRecords(access,zone)}/${encodeURIComponent(id)}`,{signal}),
+    preview: (access:string, zone:string, change:CFChange) => request<CFPreview>(`${cfRecords(access,zone)}/preview`, {method:"POST",body:JSON.stringify(change)}),
+    apply: (access:string, zone:string, change:CFChange) => {
+      const method = {create:"POST",update:"PATCH",delete:"DELETE",link:"PUT"}[change.action];
+      const path = change.record_id ? `/${encodeURIComponent(change.record_id)}` : "";
+      return request<{record?:CFRecord;deleted?:boolean;linked?:boolean}>(`${cfRecords(access,zone)}${path}${change.action==="link"?"/link":""}`, {method,body:JSON.stringify(change)});
+    },
+    links: (signal:AbortSignal, machine?:string) => request<CFLink[]>(`/cloudflare/links${machine?`?machine_id=${encodeURIComponent(machine)}`:""}`,{signal}),
+    unlink: (link:CFLink) => request<{unlinked:boolean}>(`/cloudflare/links/${encodeURIComponent(link.zone_id)}/${encodeURIComponent(link.record_id)}`,{method:"DELETE",body:JSON.stringify({version:link.version})}),
+  },
   auth: {
     status: () => request<AuthStatusResponse>("/auth/status", { skipAuthRedirect: true }),
     setup: (payload: { username: string; password: string }) =>
@@ -318,7 +356,7 @@ export const api = {
       }),
   },
   machines: {
-    list: () => request<Machine[]>("/machines"),
+    list: (signal?: AbortSignal) => request<Machine[]>("/machines", { signal }),
     get: (id: string) => request<Machine>(`/machines/${encodeURIComponent(id)}`),
     create: (payload: MachinePayload) =>
       request<CreateMachineResponse>("/machines", {

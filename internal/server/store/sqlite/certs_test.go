@@ -144,7 +144,31 @@ func TestStoreAccessCredentialsCertsAndDeployments(t *testing.T) {
 		t.Fatalf("GetCertDeployment = (%+v, %v)", gotDep, err)
 	}
 
-	// Deleting credential sets cert.access_id = NULL without deleting cert.
+	if err := st.DeleteAccessCredential(ctx, cred.ID); !errors.Is(err, domain.ErrConflict) {
+		t.Fatal(err)
+	}
+	other := &domain.AccessCredential{Name: "Other", ProviderType: "alidns", SecretEnc: "stub"}
+	if err := st.CreateAccessCredential(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	cert.AccessID = &other.ID
+	if err := st.UpdateCertificate(ctx, cert); err != nil {
+		t.Fatal(err)
+	}
+	dep.AccessID = &cred.ID
+	if err := st.UpdateCertDeployment(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteAccessCredential(ctx, cred.ID); !errors.Is(err, domain.ErrConflict) {
+		t.Fatal(err)
+	}
+	dep.AccessID = nil
+	if err := st.UpdateCertDeployment(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteAccessCredential(ctx, other.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.DeleteAccessCredential(ctx, cred.ID); err != nil {
 		t.Fatalf("DeleteAccessCredential: %v", err)
 	}

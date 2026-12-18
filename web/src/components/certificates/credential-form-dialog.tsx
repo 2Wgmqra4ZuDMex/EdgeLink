@@ -78,11 +78,13 @@ export function CredentialFormDialog({
 
   useEffect(() => {
     if (!open) {
+      setCfToken("");
+      setCfZoneId("");
       return;
     }
     if (credential) {
       setName(credential.name);
-      setProviderType((credential.provider_type as DNSProviderType) || "cloudflare");
+      setProviderType(credential.provider_type === "cf" ? "cloudflare" : (credential.provider_type as DNSProviderType) || "cloudflare");
       setSshPort("");
     } else {
       setName("");
@@ -183,7 +185,7 @@ export function CredentialFormDialog({
               <InfoIcon />
               <AlertDescription className="flex flex-col gap-2">
                 <span>
-                  密钥已脱敏保存。全部留空保存将保留原密钥不变；若修改任意密钥字段，请完整填写该类型的必填密钥字段。
+                    {providerType === "cloudflare" ? "留空的字段保留原值。轮换 Token 只需填写新 Token；若要替换或取消固定 Zone，请新建授权。" : "密钥已脱敏保存。全部留空保存将保留原密钥不变；若修改任意密钥字段，请完整填写该类型的必填密钥字段。"}
                 </span>
                 {credential.secret_keys.length > 0 ? (
                   <div className="flex flex-wrap items-center gap-1">
@@ -215,6 +217,7 @@ export function CredentialFormDialog({
               <FieldLabel htmlFor="cred-provider">服务商类型</FieldLabel>
               <Select
                 items={PROVIDER_ITEMS}
+                disabled={isEdit && providerType === "cloudflare"}
                 value={providerType}
                 onValueChange={(v) => {
                   const next = (v as DNSProviderType) || "cloudflare";
@@ -230,7 +233,7 @@ export function CredentialFormDialog({
                 <SelectContent alignItemWithTrigger={false}>
                   <SelectGroup>
                     {PROVIDER_ITEMS.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
+                      <SelectItem key={item.value} value={item.value} disabled={isEdit && providerType !== "cloudflare" && item.value === "cloudflare"}>
                         {item.label}
                       </SelectItem>
                     ))}
@@ -250,8 +253,10 @@ export function CredentialFormDialog({
                     type="password"
                     value={cfToken}
                     onChange={(e) => setCfToken(e.target.value)}
-                    placeholder="需要 Zone:DNS:Edit 或 SSL 权限"
+                    autoComplete="new-password"
+                    placeholder={isEdit ? "留空保留原 Token" : "Cloudflare API Token"}
                   />
+                  <FieldDescription>域名需要 Zone Read；查看解析需要 DNS Read 或 Write；修改解析和 DNS-01 签发需要 DNS Write。能查看不代表能写入。</FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="cf-zone">Zone ID (可选)</FieldLabel>
@@ -259,8 +264,9 @@ export function CredentialFormDialog({
                     id="cf-zone"
                     value={cfZoneId}
                     onChange={(e) => setCfZoneId(e.target.value)}
-                    placeholder="留空则按域名自动反查 Zone ID"
+                    placeholder={isEdit ? "留空保留原范围" : "留空列出令牌可访问的域名"}
                   />
+                  <FieldDescription>填写后，DNS 管理和向导仅访问指定 Zone。建议在 Cloudflare 同时限制令牌的域名范围。</FieldDescription>
                 </Field>
               </>
             ) : null}

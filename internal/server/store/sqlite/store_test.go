@@ -69,7 +69,7 @@ func TestOpenPRAGMAsAndIdempotentMigrations(t *testing.T) {
 		}
 	}
 
-	// Verify all 24 domain tables + schema_migrations exist.
+	// Verify domain tables + schema_migrations exist.
 	expectedTables := []string{
 		"schema_migrations", "admin_config", "machines", "access_credentials",
 		"certificates", "cert_deployments", "nginx_configs", "inbounds",
@@ -77,6 +77,7 @@ func TestOpenPRAGMAsAndIdempotentMigrations(t *testing.T) {
 		"users", "group_nodes", "subscription_tokens", "traffic_logs",
 		"traffic_reports", "plans", "payment_gateways", "orders", "entitlement_grants",
 		"ops_audit_logs", "portal_settings", "traffic_reset_logs",
+		"cloudflare_record_links", "machine_lease_dates",
 	}
 	for _, tbl := range expectedTables {
 		var found string
@@ -106,8 +107,8 @@ func TestOpenPRAGMAsAndIdempotentMigrations(t *testing.T) {
 	if err := st2.readDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations failed: %v", err)
 	}
-	if migCount != 13 {
-		t.Fatalf("expected 13 applied migrations, got %d", migCount)
+	if migCount != 14 {
+		t.Fatalf("expected 14 applied migrations, got %d", migCount)
 	}
 }
 
@@ -1710,18 +1711,18 @@ func TestMigrationV7TunnelsAndNetTune(t *testing.T) {
 	}
 	certID := cert.ID
 	tunNew := &domain.ReverseTunnel{
-		Name:                  "quic-tun",
-		EntryMachineID:        legacyM.ID,
-		TargetMachineID:       "m-v6-target",
-		Transport:             domain.TunnelTransportQUICMux,
-		EntryListenEndpoint:   "quic://quic.example.com:29443",
-		EntryBindAddr:         "0.0.0.0:29443",
-		EntryLocalPort:        20002,
-		TargetInboundID:       "inb-v6",
-		CertificateID:         &certID,
-		Protocols:             domain.TunnelProtocolTCPUDP,
-		TLSFingerprint:        "chrome",
-		Enabled:               true,
+		Name:                "quic-tun",
+		EntryMachineID:      legacyM.ID,
+		TargetMachineID:     "m-v6-target",
+		Transport:           domain.TunnelTransportQUICMux,
+		EntryListenEndpoint: "quic://quic.example.com:29443",
+		EntryBindAddr:       "0.0.0.0:29443",
+		EntryLocalPort:      20002,
+		TargetInboundID:     "inb-v6",
+		CertificateID:       &certID,
+		Protocols:           domain.TunnelProtocolTCPUDP,
+		TLSFingerprint:      "chrome",
+		Enabled:             true,
 	}
 	if err := st.CreateReverseTunnel(ctx, tunNew); err != nil {
 		t.Fatalf("CreateReverseTunnel(quic_mux): %v", err)

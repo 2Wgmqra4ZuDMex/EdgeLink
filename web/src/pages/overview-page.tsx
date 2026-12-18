@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import {LeaseAlerts,useMachineLeases} from "@/components/certificates/machine-leases";
 import {
   ActivityIcon,
   AlertTriangleIcon,
@@ -67,6 +68,7 @@ interface OverviewData {
 }
 
 export function OverviewPage() {
+  const leases=useMachineLeases();
   const [data, setData] = useState<OverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -171,7 +173,7 @@ export function OverviewPage() {
             variant="outline"
             size="sm"
             disabled={refreshing}
-            onClick={() => void loadOverview(true)}
+            onClick={() => {void leases.refresh();void loadOverview(true)}}
           >
             {refreshing ? (
               <Spinner data-icon="inline-start" />
@@ -191,6 +193,7 @@ export function OverviewPage() {
         </Alert>
       ) : null}
 
+      <LeaseAlerts leases={leases}/>
       {driftMachines.length > 0 ? (
         <Alert>
           <AlertTriangleIcon />

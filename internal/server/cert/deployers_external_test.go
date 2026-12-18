@@ -280,8 +280,9 @@ func TestExternalDeployers_CloudSigningSSHHostKeyAndWebhookHMAC(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/zones":
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"success": true,
-					"result":  []map[string]any{{"id": "zone-auto-1"}},
+					"success":     true,
+					"result":      []map[string]any{{"id": "zone-auto-1", "name": r.URL.Query().Get("name")}},
+					"result_info": map[string]int{"page": 1, "count": 1, "total_pages": 1, "total_count": 1},
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/zones/zone-auto-1/custom_certificates":
 				_ = json.NewEncoder(w).Encode(map[string]any{

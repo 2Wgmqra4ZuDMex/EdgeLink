@@ -279,6 +279,77 @@ export interface DeployProviderInfo {
   fields: DeployProviderField[];
 }
 
+export interface CFLease {
+  machine_id: string;
+  name: string;
+  lease_date: string;
+  days: number;
+  status: "" | "active" | "soon" | "today" | "overdue";
+  links: number;
+}
+
+export interface CFZone {
+  id: string;
+  name: string;
+  status: string;
+  account: { id: string; name: string };
+}
+export interface CFPage<T> { items: T[]; page: number; total_pages: number }
+export interface CFValues {
+  type: string;
+  name: string;
+  content: string;
+  proxied: boolean;
+  ttl: number;
+}
+export interface CFRecord extends CFValues {
+  id: string;
+  proxiable: boolean;
+  modified_on: string;
+  snapshot: string;
+  read_only?: string;
+}
+export interface CFLink extends CFValues {
+  current_ip: string | null;
+  current_name: string | null;
+  access_id: string;
+  zone_id: string;
+  zone_name: string;
+  record_id: string;
+  machine_id: string | null;
+  original_id: string;
+  machine_ip: string;
+  machine_name: string;
+  version: string;
+  modified_on: string;
+}
+export interface CFChange {
+  action: "create" | "update" | "delete" | "link";
+  record_id?: string;
+  snapshot?: string;
+  draft?: CFValues;
+  expected?: string;
+  link_version?: string;
+  machine_id?: string;
+  machine_ip?: string;
+  unlink?: boolean;
+}
+export interface CFPreview {
+  zone: CFZone;
+  before?: CFRecord;
+  after?: CFValues;
+  related: CFRecord[];
+  link?: CFLink;
+  machine_name?: string;
+  expected: string;
+}
+export interface CFRecovery {
+  access_id: string;
+  zone_id: string;
+  record_id: string;
+  local_action: "link" | "unlink";
+}
+
 export interface AccessCredentialView {
   id: string;
   name: string;
@@ -819,6 +890,7 @@ export interface WizardProvisionResponse {
   machine_token?: string;
   install_command?: string;
   dns_updated: boolean;
+  dns_outcome?: "created" | "reused" | "unknown";
   dns_record?: WizardDNSPlan | null;
   certificate?: CertificateView | null;
   inbounds: Inbound[];

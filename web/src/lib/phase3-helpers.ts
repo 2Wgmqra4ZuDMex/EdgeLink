@@ -1946,7 +1946,10 @@ export function validateCredentialDraft(input: ValidateCredentialDraftInput): {
 
   switch (providerType) {
     case "cloudflare":
-      if (!secret.api_token) {
+      if (secret.zone_id && !/^[0-9a-f]{32}$/i.test(secret.zone_id)) {
+        return { error: "固定 Zone ID 必须是 32 位十六进制字符" };
+      }
+      if (!input.isEdit && !secret.api_token) {
         return { error: `请填写 Cloudflare API Token${editHint}` };
       }
       break;

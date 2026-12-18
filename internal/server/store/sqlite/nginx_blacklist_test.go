@@ -58,7 +58,7 @@ func TestNginxBlacklistMigrationPreservesV8NginxBytes(t *testing.T) {
 		}
 		defer st.Close()
 		var version int
-		if err := st.readDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 13 {
+		if err := st.readDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 14 {
 			t.Fatalf("schema version=%d, err=%v", version, err)
 		}
 		stored, err := st.GetNginxConfig(ctx, site.ID)

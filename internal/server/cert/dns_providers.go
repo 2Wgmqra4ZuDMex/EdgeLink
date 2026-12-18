@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -194,10 +195,11 @@ type cfRecordRef struct {
 }
 
 type cloudflareProvider struct {
-	token   string
-	zoneID  string
-	baseURL string
-	client  *http.Client
+	token          string
+	zoneID         string
+	expectedZoneID string // selected by the DNS tab; never substitute another account on renewal
+	baseURL        string
+	client         *http.Client
 
 	mu   sync.Mutex
 	recs map[string]cfRecordRef
@@ -211,10 +213,13 @@ func (p *cloudflareProvider) apiBase() string {
 }
 
 func (p *cloudflareProvider) Present(domainName, token, keyAuth string) error {
-	info := dns01.GetChallengeInfo(domainName, keyAuth)
+	return p.presentChallenge(dns01.GetChallengeInfo(domainName, keyAuth))
+}
+
+func (p *cloudflareProvider) presentChallenge(info dns01.ChallengeInfo) error {
 	fqdn := strings.TrimSuffix(info.EffectiveFQDN, ".")
 
-	zoneID, err := p.resolveZoneID(context.Background(), fqdn)
+	zoneID, err := p.challengeZone(context.Background(), info)
 	if err != nil {
 		return err
 	}
@@ -230,15 +235,12 @@ func (p *cloudflareProvider) Present(domainName, token, keyAuth string) error {
 		Result  struct {
 			ID string `json:"id"`
 		} `json:"result"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
 	}
 	if err := p.doJSON(context.Background(), http.MethodPost, fmt.Sprintf("%s/zones/%s/dns_records", p.apiBase(), url.PathEscape(zoneID)), body, &resp); err != nil {
 		return err
 	}
-	if !resp.Success || resp.Result.ID == "" {
-		return fmt.Errorf("cloudflare dns create failed: %+v", resp.Errors)
+	if !resp.Success || !cfID.MatchString(resp.Result.ID) {
+		return cfUnknown
 	}
 
 	p.mu.Lock()
@@ -265,25 +267,93 @@ func (p *cloudflareProvider) CleanUp(domainName, token, keyAuth string) error {
 	return p.doJSON(context.Background(), http.MethodDelete, fmt.Sprintf("%s/zones/%s/dns_records/%s", p.apiBase(), url.PathEscape(ref.zoneID), url.PathEscape(ref.recordID)), nil, &resp)
 }
 
+// ErrCloudflareZoneUnverified identifies a provider lookup failure without exposing its response.
+var ErrCloudflareZoneUnverified = errors.New("Cloudflare 无法确认唯一的验证域名，请核对授权并使用固定 Zone ID")
+
+// A CNAME changes the challenge owner, not the administrator's source scope.
+// Re-check the bound Zone with the current token even for a delegated challenge.
+func (p *cloudflareProvider) challengeZone(ctx context.Context, info dns01.ChallengeInfo) (string, error) {
+	if p.expectedZoneID == "" {
+		return p.resolveZoneID(ctx, info.EffectiveFQDN)
+	}
+	client := cfSession{token: p.token, fixed: p.zoneID, client: *p.client}
+	client.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	original, err := client.zone(ctx, p.expectedZoneID)
+	source, target := cfName(info.FQDN), cfName(info.EffectiveFQDN)
+	if err != nil || !inZone(source, original.Name) {
+		return "", ErrCloudflareZoneUnverified
+	}
+	if p.zoneID != "" {
+		if !inZone(target, original.Name) {
+			return "", ErrCloudflareZoneUnverified
+		}
+		return original.ID, nil
+	}
+	resolved, err := p.lookupZone(ctx, target)
+	if err != nil {
+		return "", err
+	}
+	if resolved.ID == original.ID {
+		if resolved.Name != original.Name {
+			return "", ErrCloudflareZoneUnverified
+		}
+		return original.ID, nil
+	}
+	// Different IDs for the same Zone name are different accounts, not delegation.
+	// A parent Zone must not absorb a target under the bound Zone either.
+	if source == target || (inZone(original.Name, resolved.Name) && inZone(target, original.Name)) {
+		return "", ErrCloudflareZoneUnverified
+	}
+	return resolved.ID, nil
+}
+
 func (p *cloudflareProvider) resolveZoneID(ctx context.Context, fqdn string) (string, error) {
 	if p.zoneID != "" {
+		if !cfID.MatchString(p.zoneID) {
+			return "", ErrCloudflareZoneUnverified
+		}
 		return p.zoneID, nil
 	}
-	labels := strings.Split(fqdn, ".")
+	z, err := p.lookupZone(ctx, fqdn)
+	return z.ID, err
+}
+
+func (p *cloudflareProvider) lookupZone(ctx context.Context, fqdn string) (CFZone, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	labels := strings.Split(cfName(fqdn), ".")
 	for i := 0; i < len(labels)-1; i++ {
 		cand := strings.Join(labels[i:], ".")
-		var resp struct {
-			Success bool `json:"success"`
-			Result  []struct {
-				ID string `json:"id"`
-			} `json:"result"`
+		// Query only the candidate suffix. A failed or incomplete lookup is not
+		// evidence that the parent Zone is the correct place to write TXT.
+		if strings.Contains(cand, "_") {
+			continue
 		}
-		endpoint := fmt.Sprintf("%s/zones?name=%s", p.apiBase(), url.QueryEscape(cand))
-		if err := p.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err == nil && resp.Success && len(resp.Result) > 0 {
-			return resp.Result[0].ID, nil
+		zones, err := cfAll(func(page int) (CFPage[CFZone], error) {
+			var resp cfEnvelope
+			endpoint := fmt.Sprintf("%s/zones?name=%s&page=%d&per_page=50", p.apiBase(), url.QueryEscape(cand), page)
+			if err := p.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+				return CFPage[CFZone]{}, err
+			}
+			var rows []CFZone
+			if json.Unmarshal(resp.Result, &rows) != nil || rows == nil {
+				return CFPage[CFZone]{}, ErrCloudflareZoneUnverified
+			}
+			for i := range rows {
+				if checkZone(&rows[i]) != nil || rows[i].Name != cand {
+					return CFPage[CFZone]{}, ErrCloudflareZoneUnverified
+				}
+			}
+			return checkedCFPage(resp, rows, page)
+		}, func(z CFZone) string { return z.ID })
+		if err != nil || len(zones) > 1 {
+			return CFZone{}, ErrCloudflareZoneUnverified
+		}
+		if len(zones) == 1 {
+			return zones[0], nil
 		}
 	}
-	return "", fmt.Errorf("cloudflare: unable to locate zone_id for %q", fqdn)
+	return CFZone{}, ErrCloudflareZoneUnverified
 }
 
 func (p *cloudflareProvider) doJSON(ctx context.Context, method, endpoint string, body []byte, out any) error {
@@ -293,22 +363,34 @@ func (p *cloudflareProvider) doJSON(ctx context.Context, method, endpoint string
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
-		return err
+		return errors.New("Cloudflare 请求地址无效")
 	}
 	req.Header.Set("Authorization", "Bearer "+p.token)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.client.Do(req)
+	client := *p.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errors.New("Cloudflare 请求超时，请核对记录")
+		}
+		return errors.New("Cloudflare 连接失败，请核对授权和网络")
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("cloudflare HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	var env cfEnvelope
+	valid := readErr == nil && len(raw) <= 1<<20 && json.Unmarshal(raw, &env) == nil
+	switch {
+	case resp.StatusCode == 401 || resp.StatusCode == 403:
+		return errors.New("Cloudflare 授权不足，请核对权限")
+	case resp.StatusCode == 429:
+		return errors.New("Cloudflare 限流，请稍后核对")
+	case resp.StatusCode < 200 || resp.StatusCode >= 300 || !valid || env.Success == nil || !*env.Success || len(env.Errors) != 0:
+		return errors.New("Cloudflare 请求失败，请核对授权及记录")
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return err
+			return cfInvalidResponse
 		}
 	}
 	return nil

@@ -89,7 +89,7 @@ func (s *Server) routeCredentials(w http.ResponseWriter, r *http.Request, rest [
 			}
 			writeJSON(w, http.StatusOK, view)
 		case http.MethodDelete:
-			if err := s.store.DeleteAccessCredential(r.Context(), id); err != nil {
+			if err := s.certSvc.DeleteCredential(r.Context(), id); err != nil {
 				writeDomainError(w, err)
 				return
 			}
@@ -158,6 +158,14 @@ func (s *Server) routeCertificates(w http.ResponseWriter, r *http.Request, rest 
 			}
 			created, err := s.certSvc.CreateCertificate(r.Context(), req)
 			if err != nil {
+				if created != nil {
+					status := http.StatusBadGateway
+					if errors.Is(err, domain.ErrInvalidInput) {
+						status = http.StatusBadRequest
+					}
+					writeJSON(w, status, map[string]any{"certificate_id": created.ID, "error": "证书已建档，签发失败。请使用原证书重试。" + sanitizeErrorMessage(err, "签发失败")})
+					return
+				}
 				writeCertOpError(w, err)
 				return
 			}
@@ -183,7 +191,11 @@ func (s *Server) routeCertificates(w http.ResponseWriter, r *http.Request, rest 
 			}
 			updated, err := s.certSvc.UpdateCertificate(r.Context(), id, req)
 			if err != nil {
-				writeDomainError(w, err)
+				if errors.Is(err, cert.ErrCloudflareZoneUnverified) {
+					writeCertOpError(w, err)
+				} else {
+					writeDomainError(w, err)
+				}
 				return
 			}
 			writeJSON(w, http.StatusOK, s.buildCertificateView(r, *updated))

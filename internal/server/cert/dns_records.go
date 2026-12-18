@@ -2,71 +2,68 @@ package cert
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
-	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"edgelink/internal/domain"
 )
 
 var dnsLabelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// UpsertDNSRecord idempotently creates or updates an A or AAAA DNS record for fqdn
-// using the stored AccessCredential identified by accessID.
+// UpsertDNSRecord retains the legacy interface. Cloudflare never overwrites.
 func (s *Service) UpsertDNSRecord(ctx context.Context, accessID, fqdn, recordType, value string) error {
+	_, err := s.WizardDNSRecord(ctx, accessID, fqdn, recordType, value)
+	return err
+}
+
+func (s *Service) WizardDNSRecord(ctx context.Context, accessID, fqdn, recordType, value string) (string, error) {
 	normAccessID := strings.TrimSpace(accessID)
 	if normAccessID == "" {
-		return fmt.Errorf("%w: access_id is required", domain.ErrInvalidInput)
+		return "", fmt.Errorf("%w: access_id is required", domain.ErrInvalidInput)
 	}
 
 	normType := strings.ToUpper(strings.TrimSpace(recordType))
 	if normType != "A" && normType != "AAAA" {
-		return fmt.Errorf("%w: record_type must be A or AAAA", domain.ErrInvalidInput)
+		return "", fmt.Errorf("%w: record_type must be A or AAAA", domain.ErrInvalidInput)
 	}
 
 	normValue, targetIP, err := normalizeRecordIP(normType, value)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	normFQDN, err := normalizeRecordFQDN(fqdn)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	cred, err := s.store.GetAccessCredential(ctx, normAccessID)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	normProvider := NormalizeProviderType(cred.ProviderType)
-	if normProvider != "cloudflare" && normProvider != "alidns" && normProvider != "dnspod" {
-		return fmt.Errorf("%w: DNS A/AAAA upsert unsupported for provider %q", domain.ErrInvalidInput, cred.ProviderType)
+	if normProvider == "cloudflare" {
+		return s.wizardCloudflare(ctx, normAccessID, CFValues{Type: normType, Name: normFQDN, Content: normValue, TTL: 120})
+	}
+	if normProvider != "alidns" && normProvider != "dnspod" {
+		return "", fmt.Errorf("%w: DNS A/AAAA upsert unsupported for provider %q", domain.ErrInvalidInput, cred.ProviderType)
 	}
 
 	secretMap, err := s.decryptSecretMap(cred.SecretEnc)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := ValidateCredentialSecret(normProvider, secretMap); err != nil {
-		return err
+		return "", err
 	}
 
 	client := newHTTPClient()
 	switch normProvider {
-	case "cloudflare":
-		p := &cloudflareProvider{
-			token:  strings.TrimSpace(secretMap["api_token"]),
-			zoneID: strings.TrimSpace(secretMap["zone_id"]),
-			client: client,
-			recs:   make(map[string]cfRecordRef),
-		}
-		return p.upsertRecord(ctx, normFQDN, normType, normValue, targetIP)
-
 	case "alidns":
 		p := &alidnsProvider{
 			accessKeyID:     strings.TrimSpace(secretMap["access_key_id"]),
@@ -74,7 +71,7 @@ func (s *Service) UpsertDNSRecord(ctx context.Context, accessID, fqdn, recordTyp
 			client:          client,
 			endpoint:        "https://alidns.aliyuncs.com/",
 		}
-		return p.upsertRecord(ctx, normFQDN, normType, normValue, targetIP)
+		return "", p.upsertRecord(ctx, normFQDN, normType, normValue, targetIP)
 
 	case "dnspod":
 		p := &dnspodProvider{
@@ -85,10 +82,10 @@ func (s *Service) UpsertDNSRecord(ctx context.Context, accessID, fqdn, recordTyp
 			host:      "dnspod.tencentcloudapi.com",
 			recs:      make(map[string]dnspodRecordRef),
 		}
-		return p.upsertRecord(ctx, normFQDN, normType, normValue, targetIP)
+		return "", p.upsertRecord(ctx, normFQDN, normType, normValue, targetIP)
 
 	default:
-		return fmt.Errorf("%w: DNS A/AAAA upsert unsupported for provider %q", domain.ErrInvalidInput, cred.ProviderType)
+		return "", fmt.Errorf("%w: DNS A/AAAA upsert unsupported for provider %q", domain.ErrInvalidInput, cred.ProviderType)
 	}
 }
 
@@ -148,87 +145,76 @@ func ipRecordMatches(existingValue, canonicalValue string, targetIP net.IP) bool
 	return false
 }
 
-func (p *cloudflareProvider) upsertRecord(ctx context.Context, fqdn, recordType, value string, targetIP net.IP) error {
-	zoneID, err := p.resolveZoneID(ctx, fqdn)
+func (s *Service) wizardCloudflare(ctx context.Context, access string, v CFValues) (string, error) {
+	s.credentialMu.RLock()
+	defer s.credentialMu.RUnlock()
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
+	defer cancel()
+	c, err := s.cf(ctx, access)
 	if err != nil {
-		return err
+		return "", err
 	}
-
-	listEndpoint := fmt.Sprintf(
-		"%s/zones/%s/dns_records?type=%s&name=%s",
-		p.apiBase(),
-		url.PathEscape(zoneID),
-		url.QueryEscape(recordType),
-		url.QueryEscape(fqdn),
-	)
-	var listResp struct {
-		Success bool `json:"success"`
-		Result  []struct {
-			ID      string `json:"id"`
-			Type    string `json:"type"`
-			Name    string `json:"name"`
-			Content string `json:"content"`
-		} `json:"result"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	if err := p.doJSON(ctx, http.MethodGet, listEndpoint, nil, &listResp); err != nil {
-		return err
-	}
-	if !listResp.Success {
-		return fmt.Errorf("cloudflare dns list failed: %+v", listResp.Errors)
-	}
-
-	var matchedID, matchedContent string
-	for _, rec := range listResp.Result {
-		if strings.EqualFold(strings.TrimSuffix(rec.Name, "."), fqdn) && strings.EqualFold(rec.Type, recordType) {
-			matchedID = rec.ID
-			matchedContent = rec.Content
-			break
+	conflict := fmt.Errorf("%w: 未找到唯一可用域名或同名解析冲突，请到 Cloudflare DNS 核对", domain.ErrConflict)
+	best := CFZone{ID: c.fixed}
+	if c.fixed == "" {
+		zones, err := cfAll(func(i int) (CFPage[CFZone], error) { return c.zones(ctx, i) }, func(z CFZone) string { return z.ID })
+		if err != nil {
+			return "", err
+		}
+		ambiguous := false
+		for _, z := range zones {
+			if !inZone(v.Name, z.Name) {
+				continue
+			}
+			if len(z.Name) > len(best.Name) {
+				best = z
+				ambiguous = false
+			} else if z.Name == best.Name {
+				ambiguous = true
+			}
+		}
+		if best.ID == "" || ambiguous {
+			return "", conflict
 		}
 	}
-
-	if matchedID != "" && ipRecordMatches(matchedContent, value, targetIP) {
-		return nil
+	g := s.cfGate(best.ID)
+	g.Lock()
+	defer g.Unlock()
+	z, err := c.zone(ctx, best.ID)
+	if err != nil {
+		return "", err
 	}
-
-	payload, _ := json.Marshal(map[string]any{
-		"type":    recordType,
-		"name":    fqdn,
-		"content": value,
-		"ttl":     120,
-		"proxied": false,
-	})
-	var mutResp struct {
-		Success bool `json:"success"`
-		Result  struct {
-			ID string `json:"id"`
-		} `json:"result"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
+	if !inZone(v.Name, z.Name) || c.fixed == "" && (best.Name != z.Name || best.Account.ID != z.Account.ID) {
+		return "", conflict
 	}
-
-	if matchedID != "" {
-		updEndpoint := fmt.Sprintf("%s/zones/%s/dns_records/%s", p.apiBase(), url.PathEscape(zoneID), url.PathEscape(matchedID))
-		if err := p.doJSON(ctx, http.MethodPut, updEndpoint, payload, &mutResp); err != nil {
-			return err
+	rows, err := c.related(ctx, z, v.Name)
+	if err != nil {
+		return "", err
+	}
+	reuse := false
+	for _, r := range rows {
+		if r.Proxied || r.Type == "NS" || r.Type == "CNAME" {
+			return "", conflict
 		}
-		if !mutResp.Success {
-			return fmt.Errorf("cloudflare dns update failed: %+v", mutResp.Errors)
+		if r.Type != "A" && r.Type != "AAAA" {
+			continue
 		}
-		return nil
+		if reuse || r.ReadOnly != "" || r.Type != v.Type || r.Content != v.Content {
+			return "", conflict
+		}
+		reuse = true
 	}
-
-	createEndpoint := fmt.Sprintf("%s/zones/%s/dns_records", p.apiBase(), url.PathEscape(zoneID))
-	if err := p.doJSON(ctx, http.MethodPost, createEndpoint, payload, &mutResp); err != nil {
-		return err
+	if reuse {
+		return "reused", nil
 	}
-	if !mutResp.Success || mutResp.Result.ID == "" {
-		return fmt.Errorf("cloudflare dns create failed: %+v", mutResp.Errors)
+	_, err = c.write(ctx, g, CFPreview{Zone: z, After: &v, Related: rows})
+	if errors.Is(err, cfUnknown) {
+		return "unknown", err
 	}
-	return nil
+	if err != nil {
+		return "", err
+	}
+	return "created", nil
 }
 
 func (p *alidnsProvider) upsertRecord(ctx context.Context, fqdn, recordType, value string, targetIP net.IP) error {

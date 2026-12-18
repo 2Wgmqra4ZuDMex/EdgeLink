@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import {CheckDNS, LeaseAlerts, LeaseEditor, useMachineLeases} from "@/components/certificates/machine-leases";
 import {
   ActivityIcon,
   ArrowUpCircleIcon,
@@ -127,6 +128,7 @@ function formatTunnelStateText(
 }
 
 export function MachinesPage() {
+  const leases=useMachineLeases();
   const [machines, setMachines] = useState<Machine[]>([]);
   const [reverseTunnels, setReverseTunnels] = useState<ReverseTunnel[]>([]);
   const [loading, setLoading] = useState(true);
@@ -211,6 +213,7 @@ export function MachinesPage() {
       await api.machines.delete(deleting.id);
       toast.success(`边缘服务器 ${deleting.name} 已删除`);
       setDeleting(null);
+      void leases.refresh();
       await loadMachines();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "删除边缘服务器失败");
@@ -305,7 +308,7 @@ export function MachinesPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => void loadMachines()}>
+          <Button variant="outline" size="sm" onClick={() => {void leases.refresh();void loadMachines()}}>
             <RefreshCwIcon data-icon="inline-start" />
             刷新
           </Button>
@@ -331,6 +334,7 @@ export function MachinesPage() {
         </div>
       </div>
 
+      <LeaseAlerts leases={leases}/>
       <Card>
         <CardHeader>
           <CardTitle>边缘服务器</CardTitle>
@@ -389,6 +393,7 @@ export function MachinesPage() {
               </TableHeader>
               <TableBody>
                 {machines.map((m) => {
+                  const lease=leases.items.find(l=>l.machine_id===m.id);
                   const offline = m.status !== "online";
                   const opsUnavailable = offline ? "离线" : !m.ops_ssh_enabled ? "未开启远程运维" : "";
                   const syncing = syncingId === m.id;
@@ -414,6 +419,7 @@ export function MachinesPage() {
                           <span className="font-mono text-xs text-muted-foreground">
                             {m.id}
                           </span>
+                          {lease&&<LeaseEditor key={lease.lease_date} lease={lease} refresh={leases.refresh}/>}
                         </div>
                       </TableCell>
                       <TableCell>
@@ -583,7 +589,7 @@ export function MachinesPage() {
                                 {opsUnavailable && <span className="ml-auto text-xs text-muted-foreground">{opsUnavailable}</span>}
                               </DropdownMenuItem>
                               <DropdownMenuSeparator />
-                              <DropdownMenuItem variant="destructive" onClick={() => setDeleting(m)}>
+                              <DropdownMenuItem variant="destructive" onClick={() => {setDeleting(m);void leases.refresh()}}>
                                 <Trash2Icon />
                                 删除边缘服务器
                               </DropdownMenuItem>
@@ -606,9 +612,11 @@ export function MachinesPage() {
         machine={editing}
         onCreated={(created) => {
           setCreatedMachine(created);
+          void leases.refresh();
           void loadMachines();
         }}
         onUpdated={() => {
+          void leases.refresh();
           void loadMachines();
         }}
       />
@@ -984,7 +992,11 @@ export function MachinesPage() {
           }
         }}
         title="删除边缘服务器"
-        description={`确认删除边缘服务器「${deleting?.name ?? ""}」吗？该边缘服务器关联的入站、订阅线路与 WebSocket 会话将被断开或级联清理。`}
+        description={<>
+          确认删除边缘服务器「{deleting?.name}」吗？该边缘服务器关联的入站、订阅线路与 WebSocket 会话将被断开或级联清理。
+          Cloudflare 关联：{leases.loading ? "查询中…" : leases.failed ? "数量未知" : `${leases.items.find(l=>l.machine_id===deleting?.id)?.links??"待确认"} 条`}，删机不会删除解析。
+          {deleting && <CheckDNS id={deleting.id}/>}
+        </>}
         confirmLabel="确认删除"
         pending={deletePending}
         onConfirm={handleDelete}

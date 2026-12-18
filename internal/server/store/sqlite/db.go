@@ -311,6 +311,7 @@ func migrateThrough(ctx context.Context, db *sql.DB, lastVersion int) error {
 				return err
 			},
 		},
+		{version: 14, name: "cloudflare_links_and_leases", apply: applyCloudflareMigration},
 	}
 
 	for _, m := range migrations {

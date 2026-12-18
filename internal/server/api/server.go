@@ -84,6 +84,7 @@ type Server struct {
 	adminPath string
 
 	setupMu sync.Mutex
+	leaseMu sync.Mutex
 
 	revokedMu   sync.Mutex
 	revokedJTIs map[string]int64
@@ -607,6 +608,8 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, subPath 
 		s.routePlans(w, r, segs[1:])
 	case "portal":
 		s.routePortalAdmin(w, r, segs[1:])
+	case "cloudflare":
+		s.routeCloudflare(w, r, segs[1:])
 	case "credentials":
 		s.routeCredentials(w, r, segs[1:])
 	case "certificates":

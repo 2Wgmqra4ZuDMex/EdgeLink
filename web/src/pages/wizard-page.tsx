@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertTriangleIcon,
@@ -66,7 +66,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CopyButton } from "@/components/shared/copy-button";
 import { buildInstallAgentCommand } from "@/lib/admin-path";
-import { api } from "@/lib/api-client";
+import { api, ApiError } from "@/lib/api-client";
 import {
   buildReverseTunnelDefaults,
   buildWizardRequestPayload,
@@ -227,6 +227,8 @@ export function WizardPage() {
 
   const [provisioning, setProvisioning] = useState(false);
   const [provisionError, setProvisionError] = useState<string | null>(null);
+  const [needsDNSCheck,setNeedsDNSCheck]=useState(false);
+  const provisionGuard=useRef(false);
   const [provisionResult, setProvisionResult] =
     useState<WizardProvisionResponse | null>(null);
 
@@ -436,6 +438,7 @@ export function WizardPage() {
   );
 
   const goToStep = (nextStep: WizardStepNumber) => {
+    if (needsDNSCheck || provisionGuard.current) return;
     if (nextStep > step) {
       for (let s = step; s < nextStep; s += 1) {
         const errs = validateWizardStep(
@@ -458,11 +461,13 @@ export function WizardPage() {
   };
 
   const handleProvision = async () => {
+    if (needsDNSCheck || provisionGuard.current || !previewData) return;
     const validationErrors = validateWizardStep(4, draft, certs, machines);
     if (validationErrors.length > 0) {
       toast.error(validationErrors[0]);
       return;
     }
+    provisionGuard.current=true;
     setProvisioning(true);
     setProvisionError(null);
     try {
@@ -477,10 +482,14 @@ export function WizardPage() {
       }
       void loadBootstrap();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "一键下发失败";
+      const cf = draft.dns_enabled && credentials.some(c => c.id === draft.dns_access_id && ["cf","cloudflare"].includes(c.provider_type));
+      const unknown = err instanceof ApiError ? err.dnsOutcome === "unknown" || (cf && err.status>=500 && err.message===`HTTP ${err.status}`) : cf;
+      setNeedsDNSCheck(unknown);
+      const msg = unknown && !(err instanceof ApiError && err.dnsOutcome === "unknown") ? "DNS 写入结果未确认，请先到 Cloudflare DNS 核对。" : err instanceof Error ? err.message : "一键下发失败";
       setProvisionError(msg);
       toast.error(msg);
     } finally {
+      provisionGuard.current=false;
       setProvisioning(false);
     }
   };
@@ -617,7 +626,7 @@ export function WizardPage() {
             <button
               key={meta.step}
               type="button"
-              disabled={provisionResult !== null && meta.step < 4}
+              disabled={needsDNSCheck || provisioning || (provisionResult !== null && meta.step < 4)}
               onClick={() => goToStep(meta.step)}
               className={`flex flex-col gap-2 rounded-xl border p-3.5 text-left transition-colors ${
                 isCurrent
@@ -1297,10 +1306,10 @@ export function WizardPage() {
                 <Field orientation="horizontal" className="self-start pt-6">
                   <FieldContent>
                     <FieldLabel htmlFor="wizard-dns-upsert">
-                      自动创建/更新 DNS A / AAAA 记录
+                      自动配置 DNS A / AAAA 记录
                     </FieldLabel>
                     <FieldDescription>
-                      复用已有 Cloudflare / AliDNS / DNSPod 凭据自动写入解析记录。
+                      Cloudflare 仅创建灰云或安全复用唯一且相同的灰云记录；重名冲突请到 Cloudflare DNS 核对。AliDNS / DNSPod 使用原创建或更新流程。
                     </FieldDescription>
                   </FieldContent>
                   <Switch
@@ -2441,7 +2450,7 @@ export function WizardPage() {
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={previewLoading || provisioning}
+                    disabled={previewLoading || provisioning || needsDNSCheck}
                     onClick={() => void runPreview(draft)}
                   >
                     {previewLoading ? (
@@ -2474,8 +2483,10 @@ export function WizardPage() {
               {provisionError ? (
                 <Alert variant="destructive">
                   <AlertTriangleIcon />
-                  <AlertTitle>一键下发失败（已自动执行回滚补偿）</AlertTitle>
-                  <AlertDescription>{provisionError}</AlertDescription>
+                  <AlertTitle>一键上线失败，请核对以下结果</AlertTitle>
+                  <AlertDescription>{provisionError}
+                    {needsDNSCheck && <Link className="underline" to="/certificates?tab=cloudflare">核对 Cloudflare DNS</Link>}
+                  </AlertDescription>
                 </Alert>
               ) : null}
 
@@ -2620,9 +2631,9 @@ export function WizardPage() {
                       边缘服务器:{" "}
                       {provisionResult.machine_is_new ? "已创建" : "已复用"}
                     </Badge>
-                    {provisionResult.dns_updated ? (
+                    {provisionResult.dns_updated || provisionResult.dns_outcome === "reused" ? (
                       <Badge variant="secondary">
-                        DNS 记录已更新 ({provisionResult.dns_record?.fqdn})
+                        DNS 记录{provisionResult.dns_outcome === "reused" ? "已复用" : provisionResult.dns_outcome === "created" ? "已创建" : "已更新"} ({provisionResult.dns_record?.fqdn})
                       </Badge>
                     ) : null}
                     {provisionResult.certificate ? (
@@ -2767,7 +2778,7 @@ export function WizardPage() {
                   <Button
                     type="button"
                     variant="outline"
-                    disabled={provisioning}
+                    disabled={provisioning || needsDNSCheck}
                     onClick={() => setStep(3)}
                   >
                     <ArrowLeftIcon data-icon="inline-start" />
@@ -2776,7 +2787,7 @@ export function WizardPage() {
                   <Button
                     type="button"
                     disabled={
-                      provisioning || previewLoading || previewData === null
+                      provisioning || previewLoading || previewData === null || needsDNSCheck
                     }
                     onClick={() => void handleProvision()}
                   >

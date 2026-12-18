@@ -255,6 +255,7 @@ type wizardProvisionResponse struct {
 	MachineToken   string                `json:"machine_token,omitempty"`
 	InstallCommand string                `json:"install_command,omitempty"`
 	DNSUpdated     bool                  `json:"dns_updated"`
+	DNSOutcome     string                `json:"dns_outcome,omitempty"`
 	DNSRecord      *wizardDNSPlan        `json:"dns_record,omitempty"`
 	Certificate    *certificateView      `json:"certificate,omitempty"`
 	Inbounds       []domain.Inbound      `json:"inbounds"`
@@ -339,6 +340,30 @@ func (s *Server) handleWizardProvision(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.executeWizardPlan(ctx, r, req, plan)
 	if err != nil {
+		if plan.dnsOutcome != "" {
+			hint := map[string]string{"created": "已写入 DNS，未自动撤销，请到 Cloudflare DNS 核对", "reused": "已复用原 DNS 记录，未修改解析", "unknown": "DNS 写入结果未确认，请到 Cloudflare DNS 刷新核对"}[plan.dnsOutcome]
+			status := http.StatusInternalServerError
+			var upstream *wizardUpstreamError
+			switch {
+			case errors.Is(err, domain.ErrConflict), errors.Is(err, domain.ErrAlreadyInitialized):
+				status = 409
+			case errors.Is(err, domain.ErrInvalidInput):
+				status = 400
+			case errors.Is(err, domain.ErrNotFound):
+				status = 404
+			case errors.Is(err, domain.ErrForbidden):
+				status = 403
+			case errors.Is(err, domain.ErrUnauthorized):
+				status = 401
+			case errors.As(err, &upstream):
+				status = 502
+				if errors.Is(err, domain.ErrMachineOffline) {
+					status = 503
+				}
+			}
+			writeJSON(w, status, map[string]string{"error": plan.failedStep + "失败。" + hint, "dns_outcome": plan.dnsOutcome, "failed_step": plan.failedStep})
+			return
+		}
 		var upstreamErr *wizardUpstreamError
 		if errors.As(err, &upstreamErr) {
 			writeCertOpError(w, upstreamErr.err)
@@ -370,7 +395,9 @@ type wizardPlan struct {
 	targetMachineIsNew bool
 	entryMachine       *domain.Machine
 
-	dnsPlan *wizardDNSPlan
+	dnsPlan    *wizardDNSPlan
+	dnsOutcome string
+	failedStep string // fixed safe label, never the underlying DB, CA or provider payload
 
 	existingCert  *domain.Certificate
 	plannedCertID string
@@ -2344,16 +2371,21 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 	}
 
 	// Step 2: Upsert DNS A/AAAA record if requested.
+	plan.failedStep = "写入 DNS"
 	if plan.dnsPlan != nil {
-		if err := s.certSvc.UpsertDNSRecord(ctx, plan.dnsPlan.AccessID, plan.dnsPlan.FQDN, plan.dnsPlan.RecordType, plan.dnsPlan.Value); err != nil {
+		outcome, err := s.certSvc.WizardDNSRecord(ctx, plan.dnsPlan.AccessID, plan.dnsPlan.FQDN, plan.dnsPlan.RecordType, plan.dnsPlan.Value)
+		plan.dnsOutcome = outcome
+		if err != nil {
 			runRollbacks()
 			return nil, &wizardUpstreamError{err: err}
 		}
-		resp.DNSUpdated = true
+		resp.DNSUpdated = outcome != "reused"
+		resp.DNSOutcome = outcome
 		resp.DNSRecord = plan.dnsPlan
 	}
 
 	// Step 3: Create / issue Certificate if creating a new one.
+	plan.failedStep = "创建证书"
 	actualCertID := plan.plannedCertID
 	if plan.certInput != nil {
 		createInput := *plan.certInput
@@ -2375,6 +2407,7 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 		})
 
 		if wantIssueNow && createdCert.ACMEProvider != "manual" && createdCert.ACMEProvider != "self_signed" {
+			plan.failedStep = "签发证书"
 			issuedCert, err := s.certSvc.IssueOrRenew(ctx, createdCert.ID)
 			if err != nil {
 				runRollbacks()
@@ -2391,6 +2424,7 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 	}
 
 	// Step 4: Create Inbounds (remapping plannedCertID -> actualCertID if a new cert was created).
+	plan.failedStep = "创建入站"
 	createdInbounds := make([]domain.Inbound, 0, len(plan.targetInbounds))
 	for _, item := range plan.targetInbounds {
 		inb := item
@@ -2412,6 +2446,7 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 	resp.Inbounds = createdInbounds
 
 	// Step 5: Create or update NginxConfigs.
+	plan.failedStep = "保存 Nginx 配置"
 	createdNginx := make([]domain.NginxConfig, 0, len(plan.nginxActions))
 	for _, act := range plan.nginxActions {
 		nc := act.cfg
@@ -2447,6 +2482,7 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 	resp.NginxConfigs = createdNginx
 
 	// Step 6: Create ReverseTunnel + Entry Outbounds/RouteRules (for nat_reverse_landing).
+	plan.failedStep = "创建反向隧道和路由"
 	if plan.reverseTunnel != nil {
 		tun := *plan.reverseTunnel
 		if err := s.store.CreateReverseTunnel(ctx, &tun); err != nil {
@@ -2497,6 +2533,7 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 	resp.RouteRules = createdRules
 
 	// Step 7: Create Logical Nodes.
+	plan.failedStep = "创建订阅线路"
 	createdNodes := make([]domain.Node, 0, len(plan.nodes))
 	for _, item := range plan.nodes {
 		node := item
@@ -2515,6 +2552,7 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 	resp.Nodes = createdNodes
 
 	// Step 8: Additive group_nodes merge.
+	plan.failedStep = "绑定用户组"
 	appliedBindings := make([]wizardGroupBinding, 0, len(plan.groupBindings))
 	for _, gb := range plan.groupBindings {
 		oldNodes, err := s.store.ListNodesForGroup(ctx, gb.GroupID)

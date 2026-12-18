@@ -127,6 +127,11 @@ type Store interface {
 	ListAccessCredentials(ctx context.Context) ([]AccessCredential, error)
 	UpdateAccessCredential(ctx context.Context, cred *AccessCredential) error
 	DeleteAccessCredential(ctx context.Context, id string) error
+	ListCloudflareLinks(ctx context.Context, machineID string) ([]CloudflareLink, error)
+	SaveCloudflareLink(ctx context.Context, link CloudflareLink) error
+	DeleteCloudflareLink(ctx context.Context, zoneID, recordID, version string) error
+	ListMachineLeaseDates(ctx context.Context) (map[string]string, error)
+	SetMachineLeaseDate(ctx context.Context, machineID, date string) error
 
 	CreateCertificate(ctx context.Context, cert *Certificate) error
 	GetCertificate(ctx context.Context, id string) (*Certificate, error)

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,7 +30,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { api } from "@/lib/api-client";
+import { api, ApiError } from "@/lib/api-client";
 import type { AccessCredentialView, ACMEProviderType, CertificateView } from "@/types/api";
 
 interface CertificateFormDialogProps {
@@ -38,7 +38,8 @@ interface CertificateFormDialogProps {
   onOpenChange: (open: boolean) => void;
   certificate: CertificateView | null;
   credentials: AccessCredentialView[];
-  onSaved: () => void;
+  prefill?: {domain:string; access:string; zone:string};
+  onSaved: (failedId?:string) => void;
 }
 
 const ACME_CA_ITEMS = [
@@ -52,6 +53,7 @@ export function CertificateFormDialog({
   onOpenChange,
   certificate,
   credentials,
+  prefill,
   onSaved,
 }: CertificateFormDialogProps) {
   const isEdit = certificate !== null;
@@ -64,6 +66,7 @@ export function CertificateFormDialog({
   const [certPem, setCertPem] = useState("");
   const [keyPem, setKeyPem] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef=useRef(false);
 
   const credentialItems = useMemo(
     () => [
@@ -98,18 +101,19 @@ export function CertificateFormDialog({
       setKeyPem("");
     } else {
       setMode("acme");
-      setDomainsRaw("");
+      setDomainsRaw(prefill?.domain ?? "");
       setAcmeProvider("letsencrypt");
-      setAccessId(credentials[0]?.id ?? "");
+      setAccessId(prefill?.access ?? credentials[0]?.id ?? "");
       setAutoRenew(true);
       setIssueNow(true);
       setCertPem("");
       setKeyPem("");
     }
-  }, [open, certificate, credentials]);
+  }, [open, certificate, credentials, prefill]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if(submittingRef.current)return;
     const domains = domainsRaw
       .split(/[\s,\n]+/)
       .map((s) => s.trim())
@@ -131,12 +135,14 @@ export function CertificateFormDialog({
     const effectiveProvider: ACMEProviderType =
       mode === "manual" ? "manual" : mode === "self_signed" ? "self_signed" : acmeProvider;
 
+    submittingRef.current=true;
     setSubmitting(true);
     try {
       const payload = {
         domains: domains.length > 0 ? domains : undefined,
         acme_provider: effectiveProvider,
-        access_id: mode === "acme" ? accessId || null : null,
+        access_id: mode === "acme" ? (prefill?.access ?? accessId) || null : null,
+        cloudflare_zone_id: mode === "acme" ? prefill?.zone : undefined,
         auto_renew: mode === "manual" ? false : autoRenew,
         cert_pem: certPem.trim() || undefined,
         key_pem: keyPem.trim() || undefined,
@@ -157,13 +163,18 @@ export function CertificateFormDialog({
       onSaved();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "保存证书失败");
+      if(!certificate && err instanceof ApiError && err.certificateId){
+        onOpenChange(false);
+        onSaved(err.certificateId);
+      }
     } finally {
+      submittingRef.current=false;
       setSubmitting(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={v=>{if(!submittingRef.current)onOpenChange(v)}}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑 SSL 证书" : "申请 / 导入 SSL 证书"}</DialogTitle>
@@ -178,6 +189,7 @@ export function CertificateFormDialog({
               <FieldTitle id="cert-mode-label">签发 / 来源方式</FieldTitle>
               <ToggleGroup
                 aria-labelledby="cert-mode-label"
+                className="max-w-full flex-wrap"
                 variant="outline"
                 spacing={2}
                 value={[mode]}
@@ -235,6 +247,7 @@ export function CertificateFormDialog({
                   <FieldLabel htmlFor="cert-cred">DNS-01 凭证</FieldLabel>
                   <Select
                     items={credentialItems}
+                    disabled={!!prefill}
                     value={accessId}
                     onValueChange={(v) => setAccessId(v ?? "")}
                   >
@@ -251,6 +264,7 @@ export function CertificateFormDialog({
                       </SelectGroup>
                     </SelectContent>
                   </Select>
+                  {prefill && <FieldDescription className="[overflow-wrap:anywhere]">已锁定所选授权与 Zone {prefill.zone}。跨账号同名或无法确认时，请使用固定 Zone 授权。</FieldDescription>}
                 </Field>
               </div>
             ) : null}
@@ -283,9 +297,9 @@ export function CertificateFormDialog({
             ) : (
               <Field orientation="horizontal">
                 <FieldContent>
-                  <FieldLabel htmlFor="cert-auto-renew">到期自动续签并同步全网</FieldLabel>
+                  <FieldLabel htmlFor="cert-auto-renew">自动续签并分发给已绑定使用方</FieldLabel>
                   <FieldDescription>
-                    中心节点每 12 小时巡检，剩余不足 30 天时自动续签并重载所有关联边缘服务器。
+                    中心节点每 12 小时检查一次；未签发或有效期剩余不超过 30 天时尝试签发或续签。
                   </FieldDescription>
                 </FieldContent>
                 <Switch

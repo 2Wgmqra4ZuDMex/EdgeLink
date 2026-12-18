@@ -14,7 +14,7 @@ interface ConfirmDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
-  description: string;
+  description: import("react").ReactNode;
   confirmLabel?: string;
   destructive?: boolean;
   pending?: boolean;

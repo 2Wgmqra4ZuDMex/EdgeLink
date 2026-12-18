@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"path"
 	"sort"
 	"strings"
@@ -39,11 +40,14 @@ func DefaultCertPaths(certID string) (certPath, keyPath string) {
 // Service manages DNS credentials, ACME/self-signed/manual TLS certificates,
 // automatic renewal, and least-privilege edge + external distribution.
 type Service struct {
-	store     domain.Store
-	masterKey []byte
-	issuer    Issuer
-	registry  *Registry
-	logger    *log.Logger
+	store        domain.Store
+	masterKey    []byte
+	issuer       Issuer
+	registry     *Registry
+	logger       *log.Logger
+	credentialMu sync.RWMutex // serialize rotation/deletion against Cloudflare operations
+	cfZones      [64]cfGate
+	cfTransport  http.RoundTripper
 
 	notifyMu      sync.RWMutex
 	notifyMachine func(ctx context.Context, machineID string) error
@@ -180,6 +184,9 @@ type CredentialView struct {
 
 func (s *Service) CreateCredential(ctx context.Context, name, providerType string, secret map[string]string) (*CredentialView, error) {
 	normType := NormalizeProviderType(providerType)
+	if z := strings.TrimSpace(secret["zone_id"]); normType == "cloudflare" && z != "" && !cfFixedID.MatchString(z) {
+		return nil, cfInvalid("固定 Zone ID 必须是 32 位十六进制字符")
+	}
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("%w: credential name is required", domain.ErrInvalidInput)
 	}
@@ -212,7 +219,15 @@ func (s *Service) CreateCredential(ctx context.Context, name, providerType strin
 	}, nil
 }
 
+func (s *Service) DeleteCredential(ctx context.Context, id string) error {
+	s.credentialMu.Lock()
+	defer s.credentialMu.Unlock()
+	return s.store.DeleteAccessCredential(ctx, id)
+}
+
 func (s *Service) UpdateCredential(ctx context.Context, id, name, providerType string, secret map[string]string) (*CredentialView, error) {
+	s.credentialMu.Lock()
+	defer s.credentialMu.Unlock()
 	existing, err := s.store.GetAccessCredential(ctx, id)
 	if err != nil {
 		return nil, err
@@ -220,11 +235,32 @@ func (s *Service) UpdateCredential(ctx context.Context, id, name, providerType s
 	if strings.TrimSpace(name) != "" {
 		existing.Name = strings.TrimSpace(name)
 	}
+	wasCF := NormalizeProviderType(existing.ProviderType) == "cloudflare"
 	if strings.TrimSpace(providerType) != "" {
 		existing.ProviderType = NormalizeProviderType(providerType)
 	}
-
-	curSecret, _ := s.decryptSecretMap(existing.SecretEnc)
+	if wasCF != (NormalizeProviderType(existing.ProviderType) == "cloudflare") {
+		return nil, fmt.Errorf("%w: 请新建授权，不能切换 Cloudflare 类型", domain.ErrConflict)
+	}
+	curSecret, decryptErr := s.decryptSecretMap(existing.SecretEnc)
+	if wasCF {
+		if decryptErr != nil {
+			return nil, fmt.Errorf("%w: 无法读取原授权", domain.ErrConflict)
+		}
+		if old, next := strings.TrimSpace(curSecret["zone_id"]), strings.TrimSpace(secret["zone_id"]); old == "" && next != "" && !cfFixedID.MatchString(next) {
+			return nil, cfInvalid("固定 Zone ID 必须是 32 位十六进制字符")
+		} else if old != "" && next != "" && old != next {
+			return nil, fmt.Errorf("%w: 固定 Zone 不可替换，请新建授权", domain.ErrConflict)
+		}
+		for k, v := range secret {
+			if v = strings.TrimSpace(v); v != "" {
+				curSecret[k] = v
+			}
+		}
+		if len(secret) > 0 {
+			secret = curSecret
+		}
+	}
 	if len(secret) > 0 {
 		if err := ValidateCredentialSecret(existing.ProviderType, secret); err != nil {
 			return nil, err
@@ -276,14 +312,15 @@ func (s *Service) ListCredentialViews(ctx context.Context) ([]CredentialView, er
 
 // CertificateInput defines create parameters for ACME, self-signed, or manual certificates.
 type CertificateInput struct {
-	Domains       []string `json:"domains"`
-	ACMEProvider  string   `json:"acme_provider"`
-	ChallengeType string   `json:"challenge_type"`
-	AccessID      *string  `json:"access_id"`
-	AutoRenew     *bool    `json:"auto_renew"`
-	CertPEM       string   `json:"cert_pem"`
-	KeyPEM        string   `json:"key_pem"`
-	IssueNow      bool     `json:"issue_now"`
+	CloudflareZoneID string   `json:"cloudflare_zone_id,omitempty"`
+	Domains          []string `json:"domains"`
+	ACMEProvider     string   `json:"acme_provider"`
+	ChallengeType    string   `json:"challenge_type"`
+	AccessID         *string  `json:"access_id"`
+	AutoRenew        *bool    `json:"auto_renew"`
+	CertPEM          string   `json:"cert_pem"`
+	KeyPEM           string   `json:"key_pem"`
+	IssueNow         bool     `json:"issue_now"`
 }
 
 func (s *Service) CreateCertificate(ctx context.Context, req CertificateInput) (*domain.Certificate, error) {
@@ -329,6 +366,12 @@ func (s *Service) CreateCertificate(ctx context.Context, req CertificateInput) (
 		AutoRenew:     autoRenew,
 		Status:        "pending",
 	}
+	if req.CloudflareZoneID != "" {
+		cert.CloudflareZoneID = req.CloudflareZoneID
+		if err := s.checkCertificateZone(ctx, cert); err != nil {
+			return nil, err
+		}
+	}
 
 	switch provider {
 	case "manual":
@@ -372,11 +415,31 @@ func (s *Service) CreateCertificate(ctx context.Context, req CertificateInput) (
 	if req.IssueNow && provider != "manual" && provider != "self_signed" {
 		updated, err := s.IssueOrRenew(ctx, cert.ID)
 		if err != nil {
-			return nil, err
+			// The row already exists. Let callers retry issuance by ID.
+			return cert, err
 		}
 		return updated, nil
 	}
 	return cert, nil
+}
+
+func (s *Service) checkCertificateZone(ctx context.Context, c *domain.Certificate) error {
+	if c.AccessID == nil || c.ACMEProvider == "manual" || c.ACMEProvider == "self_signed" || c.ChallengeType != "dns-01" {
+		return cfInvalid("已绑定 Cloudflare Zone 的证书须使用对应的 DNS-01 授权")
+	}
+	_, zone, err := s.cfZone(ctx, *c.AccessID, c.CloudflareZoneID)
+	if err != nil {
+		if errors.Is(err, domain.ErrInvalidInput) || errors.Is(err, domain.ErrForbidden) {
+			return cfInvalid("所选授权与证书绑定的 Cloudflare Zone 不符，请使用原区域授权")
+		}
+		return ErrCloudflareZoneUnverified
+	}
+	for _, name := range c.Domains {
+		if !inZone(strings.TrimPrefix(cfName(name), "*."), zone.Name) {
+			return cfInvalid("证书域名超出所选 Cloudflare Zone，请为其他区域新建证书")
+		}
+	}
+	return nil
 }
 
 func (s *Service) UpdateCertificate(ctx context.Context, id string, req CertificateInput) (*domain.Certificate, error) {
@@ -384,6 +447,10 @@ func (s *Service) UpdateCertificate(ctx context.Context, id string, req Certific
 	if err != nil {
 		return nil, err
 	}
+	if req.CloudflareZoneID != "" && req.CloudflareZoneID != cert.CloudflareZoneID {
+		return nil, cfInvalid("不能更换证书绑定的 Cloudflare Zone，请新建证书")
+	}
+	oldHash, oldAccess := cert.SANsHash, cert.AccessID
 	if len(req.Domains) > 0 {
 		cert.Domains = normalizeDomains(req.Domains)
 		cert.SANsHash = hashDomains(cert.Domains)
@@ -407,6 +474,17 @@ func (s *Service) UpdateCertificate(ctx context.Context, id string, req Certific
 	}
 	if req.AutoRenew != nil {
 		cert.AutoRenew = *req.AutoRenew
+	}
+	if cert.CloudflareZoneID != "" {
+		if cert.AccessID == nil || cert.ACMEProvider == "manual" || cert.ACMEProvider == "self_signed" || cert.ChallengeType != "dns-01" || req.CertPEM != "" || req.KeyPEM != "" {
+			return nil, cfInvalid("已绑定 Cloudflare Zone 的证书须使用对应的 DNS-01 授权，其他方式请新建证书")
+		}
+		// Renewal-only changes must remain available when the provider is offline.
+		if oldHash != cert.SANsHash || oldAccess == nil || *oldAccess != *cert.AccessID {
+			if err := s.checkCertificateZone(ctx, cert); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	pemUpdated := false
@@ -470,6 +548,15 @@ func (s *Service) IssueOrRenew(ctx context.Context, certID string) (*domain.Cert
 		if err != nil {
 			return nil, s.recordRenewFailure(ctx, cert, err)
 		}
+		cf, isCF := dnsProv.(*cloudflareProvider)
+		if isCF {
+			cf.expectedZoneID = cert.CloudflareZoneID
+			if s.cfTransport != nil {
+				client := *cf.client
+				client.Transport = s.cfTransport
+				cf.client = &client
+			}
+		}
 		issued, err := s.issuer.Obtain(ctx, ObtainRequest{
 			Domains:      cert.Domains,
 			ACMEProvider: cert.ACMEProvider,
@@ -479,6 +566,20 @@ func (s *Service) IssueOrRenew(ctx context.Context, certID string) (*domain.Cert
 			DNSProvider:  dnsProv,
 		})
 		if err != nil {
+			// lego can aggregate arbitrary CA and DNS errors, including response bodies.
+			// Only persist a bounded, non-secret classification for Cloudflare.
+			if isCF {
+				switch {
+				case errors.Is(err, ErrCloudflareZoneUnverified) || strings.Contains(err.Error(), ErrCloudflareZoneUnverified.Error()):
+					err = ErrCloudflareZoneUnverified
+				case strings.Contains(err.Error(), "NXDOMAIN looking up TXT"):
+					err = errors.New("ACME: NXDOMAIN looking up TXT，请核对权威 DNS 和验证记录")
+				case errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Cloudflare 请求超时"):
+					err = errors.New("Cloudflare DNS-01 验证超时，请核对解析")
+				default:
+					err = errors.New("Cloudflare DNS-01 签发失败，请核对授权、固定 Zone 和域名验证")
+				}
+			}
 			return nil, s.recordRenewFailure(ctx, cert, err)
 		}
 		if err := s.applyIssuedToCert(cert, issued); err != nil {

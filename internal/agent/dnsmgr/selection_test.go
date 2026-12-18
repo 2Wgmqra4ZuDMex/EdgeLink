@@ -1269,6 +1269,24 @@ func TestFirstTakeoverRestarts(t *testing.T) {
 		}
 	})
 
+	t.Run("failed_takeover_that_started_unbound_retries_with_reload", func(t *testing.T) {
+		// Unbound was stopped: the first takeover starts it from the managed
+		// config. After that attempt fails, retries reload that process.
+		f := newFakeUnbound(t)
+		fail := func(string, uint16) string { return ResultServfail }
+		f.localStd, f.localTCP = fail, fail
+		m := f.manager()
+		for i := 0; i < 2; i++ {
+			if _, err := m.ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err == nil {
+				t.Fatal("expected failure")
+			}
+		}
+		got := strings.Join(verbs(f), ",")
+		if !strings.HasPrefix(got, "start,") || strings.Contains(got, "restart") {
+			t.Fatalf("a process this Edge Node started for the takeover must not be restarted on retry: %q", got)
+		}
+	})
+
 	t.Run("auto_not_running_starts", func(t *testing.T) {
 		f := newFakeUnbound(t)
 		if _, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err != nil {

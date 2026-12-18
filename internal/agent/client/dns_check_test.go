@@ -46,6 +46,9 @@ type autoDNSMock struct {
 	started         chan struct{}
 	successOnCancel bool
 	canceledCalls   int
+	// checkIgnoresCtx makes CheckDNS finish with a normal result even after
+	// its context was cancelled (a result that races a reconnect).
+	checkIgnoresCtx bool
 }
 
 func newAutoDNSMock(method string) *autoDNSMock {
@@ -149,7 +152,12 @@ func (m *autoDNSMock) CheckDNS(ctx context.Context, sel dnsmgr.Selection) dnsmgr
 	m.checkCalls++
 	block := m.checkBlock
 	res := m.checkResult
+	ignoreCtx := m.checkIgnoresCtx
 	m.amu.Unlock()
+	if block != nil && ignoreCtx {
+		<-block
+		return res
+	}
 	if block != nil {
 		select {
 		case <-block:
@@ -675,6 +683,7 @@ func TestClient_DNSCheckLifecycle(t *testing.T) {
 		block := make(chan struct{})
 		mock.amu.Lock()
 		mock.checkBlock = block
+		mock.checkIgnoresCtx = true
 		mock.amu.Unlock()
 		if ack := controlAck(t, cl, protocol.ControlActionPayload{RequestID: "c", Action: protocol.DNSCheckAction}); !ack.Success {
 			t.Fatal(ack)

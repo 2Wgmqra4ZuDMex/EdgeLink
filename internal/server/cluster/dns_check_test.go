@@ -219,6 +219,26 @@ func TestHub_DNSCheckEvidence(t *testing.T) {
 		})
 	}
 
+	t.Run("same_measurement_follows_unrelated_bump", func(t *testing.T) {
+		ac := newDNSConn(true)
+		ac.observeHeartbeatDNS(2, goodDNSReport(2, 7))
+		first := *ac.dnsCheckView(2).CheckedAt
+		*now = now.Add(time.Minute)
+		// The Center Node bumped to 3 for a non-DNS change; the edge skipped DNS
+		// and re-labelled the same result.
+		ac.observeHeartbeatDNS(3, goodDNSReport(3, 7))
+		v := ac.dnsCheckView(3)
+		if v.State != DNSStateAvailable || v.Seq != 7 || !v.CheckedAt.Equal(first) {
+			t.Fatalf("same result must stay available after an unrelated bump without a new check time: %+v", v)
+		}
+		// A new connection never inherits it.
+		fresh := newDNSConn(true)
+		fresh.observeHeartbeatDNS(3, goodDNSReport(3, 7))
+		if fv := fresh.dnsCheckView(3); fv.State != DNSStateAvailable || fv.CheckedAt.Equal(first) {
+			t.Fatalf("fresh connection view = %+v", fv)
+		}
+	})
+
 	t.Run("malformed_reports_are_dropped", func(t *testing.T) {
 		bad := []func(r *protocol.DNSCheckReport){
 			func(r *protocol.DNSCheckReport) { r.Passed = 3 },
@@ -276,6 +296,17 @@ func TestHub_DNSCheckEvidence(t *testing.T) {
 		if v := ac.dnsCheckView(2); v.Passed != 2 {
 			t.Fatal("same sequence with different values must be dropped")
 		}
+		bumpedButChanged := goodDNSReport(3, 5)
+		bumpedButChanged.ElapsedMS = 999
+		ac.observeHeartbeatDNS(3, bumpedButChanged)
+		if v := ac.dnsCheckView(3); v.Version != 2 {
+			t.Fatalf("same sequence with a new version and different values must be dropped: %+v", v)
+		}
+		lowerVersion := goodDNSReport(1, 5)
+		ac.observeHeartbeatDNS(1, lowerVersion)
+		if v := ac.dnsCheckView(2); v.Version != 2 {
+			t.Fatalf("a lower version must not be re-associated: %+v", v)
+		}
 		// A heartbeat without a report clears the display but keeps the watermark.
 		ac.observeHeartbeatDNS(2, nil)
 		if v := ac.dnsCheckView(2); v.StatusReason != "pending" {
@@ -313,5 +344,28 @@ func TestHub_DNSControlGating(t *testing.T) {
 	}
 	if _, err := hub.SendControlAction(cctx, m.ID, protocol.DNSReapplyAction, map[string]string{"expected_version": "1"}); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("generic control path must not bypass capability: %v", err)
+	}
+	_ = ws.Close()
+	waitFor(t, 2*time.Second, func() bool { return !hub.IsMachineConnected(m.ID) })
+
+	// A new edge with a managed method, but the target is not applied yet.
+	ws2 := srv.dial(t, http.Header{"X-Machine-Token": []string{tok}})
+	defer ws2.Close()
+	sendEnvelope(t, ws2, protocol.TypeAuthHello, "", protocol.AuthHelloPayload{MachineToken: tok, AgentVersion: "edgelink-agent/v0.6.11", DNSAutoV1: true})
+	if env, err := readEnvelopeTimeout(t, ws2, 2*time.Second); err != nil || env.Type != protocol.TypeAuthWelcome {
+		t.Fatalf("welcome: %v %v", env, err)
+	}
+	sendEnvelope(t, ws2, protocol.TypeHeartbeatTelemetry, m.ID, protocol.HeartbeatTelemetryPayload{AppliedVersion: 4, DNSCheck: goodDNSReport(4, 1)})
+	waitFor(t, 2*time.Second, func() bool { return hub.MachineDNSCheck(m.ID, 4).State == DNSStateAvailable })
+	for _, target := range []int64{0, 5} {
+		cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		_, err := hub.SendDNSControl(cctx, m.ID, protocol.DNSCheckAction, target)
+		cancel()
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("target %d not applied on this connection must be refused before sending, got %v", target, err)
+		}
+	}
+	if env, err := readEnvelopeTimeout(t, ws2, 200*time.Millisecond); err == nil && env.Type == protocol.TypeControlAction {
+		t.Fatalf("no control action may be sent for an unapplied target: %+v", env)
 	}
 }

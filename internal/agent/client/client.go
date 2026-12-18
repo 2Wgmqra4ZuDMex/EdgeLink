@@ -163,7 +163,7 @@ type Client struct {
 	dnsFail         *dnsFailure
 	dnsJobCh        chan dnsJob
 	dnsJobKind      string
-	dnsCheckCancel  context.CancelFunc
+	dnsJobCancel    context.CancelFunc
 	dnsCompatLogged bool
 	dnsInterval     time.Duration
 	dnsInitialDelay time.Duration
@@ -1225,7 +1225,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		c.state.Tunnels = append([]protocol.DesiredTunnel(nil), payload.Tunnels...)
 		persistErr := c.persistStateLocked()
 		c.stateMu.Unlock()
-		c.finishDNSAuto(dnsStep, payload.DesiredVersion, persistErr)
+		c.finishDNSAuto(dnsStep, curApplied, payload.DesiredVersion, persistErr)
 
 		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 			DesiredVersion: payload.DesiredVersion,
@@ -1299,7 +1299,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		c.state.Tunnels = append([]protocol.DesiredTunnel(nil), payload.Tunnels...)
 		persistErr := c.persistStateLocked()
 		c.stateMu.Unlock()
-		c.finishDNSAuto(dnsStep, payload.DesiredVersion, persistErr)
+		c.finishDNSAuto(dnsStep, curApplied, payload.DesiredVersion, persistErr)
 
 		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 			DesiredVersion: payload.DesiredVersion,
@@ -1355,7 +1355,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	c.state.SingboxConfig = append(json.RawMessage(nil), payload.Singbox.ConfigJSON...)
 	persistErr := c.persistStateLocked()
 	c.stateMu.Unlock()
-	c.finishDNSAuto(dnsStep, payload.DesiredVersion, persistErr)
+	c.finishDNSAuto(dnsStep, curApplied, payload.DesiredVersion, persistErr)
 
 	if persistErr != nil {
 		steps["singbox"] = protocol.ApplyStepResult{
@@ -1408,8 +1408,11 @@ func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlAc
 		if c.dnsMgr == nil {
 			ack.Success = false
 			ack.Message = "dns manager not configured"
+		} else if !c.dnsOpMu.TryLock() {
+			// Never queue behind a running DNS job on the read loop.
+			ack.Success = false
+			ack.Message = "dns busy"
 		} else {
-			c.dnsOpMu.Lock()
 			err := c.dnsMgr.Reload(ctx)
 			c.dnsOpMu.Unlock()
 			if err != nil {

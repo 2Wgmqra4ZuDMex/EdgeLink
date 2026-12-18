@@ -134,8 +134,15 @@ func (c *agentConn) observeHeartbeatDNS(applied int64, rep *protocol.DNSCheckRep
 	case rep.Seq < c.dnsSeqMark:
 		return
 	case rep.Seq == c.dnsSeqMark:
-		if c.dnsReport != nil && !sameDNSMeasurement(c.dnsReport, rep) {
-			return
+		// The same result may follow a later, DNS-unrelated target on this
+		// connection: identical measurements, higher version. The receipt time
+		// is kept, so a repeated sequence never extends freshness.
+		if cur := c.dnsReport; cur != nil && rep.Version > cur.Version {
+			relabelled := cloneDNSReport(rep)
+			relabelled.Version = cur.Version
+			if sameDNSMeasurement(cur, relabelled) {
+				cur.Version = rep.Version
+			}
 		}
 		return
 	}

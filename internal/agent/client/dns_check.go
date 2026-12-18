@@ -151,21 +151,22 @@ func (c *Client) endDNSSession() {
 	c.dnsEpoch++
 	c.dnsReport = nil
 	c.dnsJobKind = ""
-	if c.dnsCheckCancel != nil {
-		c.dnsCheckCancel()
-		c.dnsCheckCancel = nil
+	if c.dnsJobCancel != nil {
+		c.dnsJobCancel()
+		c.dnsJobCancel = nil
 	}
 }
 
-// invalidateDNSChecks cancels a running read-only check and makes any
-// in-flight result stale. Whole-machine applies take priority over checks.
+// invalidateDNSChecks cancels the running DNS job (a read-only check or a
+// reapply, which then restores what it started from) and makes any in-flight
+// result stale. Whole-machine applies take priority over both.
 func (c *Client) invalidateDNSChecks() {
 	c.dnsMu.Lock()
 	defer c.dnsMu.Unlock()
 	c.dnsEpoch++
-	if c.dnsCheckCancel != nil {
-		c.dnsCheckCancel()
-		c.dnsCheckCancel = nil
+	if c.dnsJobCancel != nil {
+		c.dnsJobCancel()
+		c.dnsJobCancel = nil
 	}
 }
 
@@ -381,8 +382,14 @@ func (c *Client) compensateDNS(ctx context.Context, st *dnsAutoStep, steps map[s
 
 // finishDNSAuto publishes the selection only after the whole Desired State
 // succeeded. A selection that could not be persisted is never shown as green.
-func (c *Client) finishDNSAuto(st *dnsAutoStep, version int64, persistErr error) {
-	if st == nil || !st.changed {
+func (c *Client) finishDNSAuto(st *dnsAutoStep, prevApplied, version int64, persistErr error) {
+	if st == nil {
+		return
+	}
+	if !st.changed {
+		if persistErr == nil {
+			c.reassociateDNSReport(prevApplied, version)
+		}
 		return
 	}
 	st.restore = nil
@@ -395,6 +402,24 @@ func (c *Client) finishDNSAuto(st *dnsAutoStep, version int64, persistErr error)
 		rep.Reason = dnsmgr.ReasonStateWriteFailed
 	}
 	c.publishDNSReport(0, 0, rep)
+}
+
+// reassociateDNSReport keeps the current connection's successful result
+// attached when a later target changed nothing in DNS (the DNS step was skipped
+// and the selection is unchanged). Sequence and measurements stay as they were,
+// so the Center Node keeps the original check time; no query or reload runs.
+func (c *Client) reassociateDNSReport(from, to int64) {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	r := c.dnsReport
+	if !c.dnsPeerAuto || r == nil || r.Reason != "" || from == to || r.Version != from {
+		return
+	}
+	cp := *r
+	cp.AppliedOptions = append([]string(nil), r.AppliedOptions...)
+	cp.OmittedOptions = append([]string(nil), r.OmittedOptions...)
+	cp.Version = to
+	c.dnsReport = &cp
 }
 
 func (c *Client) markDNSUnknown() {
@@ -525,29 +550,33 @@ func (c *Client) runDNSJob(ctx context.Context, job dnsJob) {
 	if ctx.Err() != nil || c.dnsAuto == nil {
 		return
 	}
+	// Every job is cancellable: a whole-machine apply or a new connection
+	// cancels it (invalidateDNSChecks / endDNSSession) and takes priority.
+	jobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.dnsMu.Lock()
+	c.dnsJobCancel = cancel
+	c.dnsMu.Unlock()
+	defer func() {
+		c.dnsMu.Lock()
+		c.dnsJobCancel = nil
+		c.dnsMu.Unlock()
+	}()
 	switch job.kind {
 	case dnsKindCheck:
-		c.runDNSCheck(ctx)
+		c.runDNSCheck(jobCtx)
 	case dnsKindReapply:
-		c.runDNSReapply(ctx, job)
+		c.runDNSReapply(jobCtx, job)
 	}
 }
 
 func (c *Client) runDNSCheck(ctx context.Context) {
-	jobCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	c.dnsOpMu.Lock()
 	defer c.dnsOpMu.Unlock()
 	c.dnsMu.Lock()
 	epoch := c.dnsEpoch
-	c.dnsCheckCancel = cancel
 	c.dnsMu.Unlock()
-	defer func() {
-		c.dnsMu.Lock()
-		c.dnsCheckCancel = nil
-		c.dnsMu.Unlock()
-	}()
-	if jobCtx.Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -559,19 +588,27 @@ func (c *Client) runDNSCheck(ctx context.Context) {
 	if !sel.Managed() {
 		return
 	}
-	check := c.dnsAuto.CheckDNS(jobCtx, sel)
-	if jobCtx.Err() != nil {
+	check := c.dnsAuto.CheckDNS(ctx, sel)
+	if check.Reason == dnsmgr.ReasonCanceled {
 		return
 	}
+	// A result that started before a whole-machine apply or a reconnect is
+	// stale: the epoch moved on, so publishDNSReport drops it.
 	c.publishDNSReport(0, epoch, buildDNSReport(dnsKindCheck, version, rec, reportMethod(rec), &check, ""))
 }
 
+// runDNSReapply re-selects the method for the applied template. A whole-machine
+// apply cancels it; the manager then restores the file and running config it
+// started from, and a success that races the cancellation is undone here.
 func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 	c.dnsOpMu.Lock()
 	defer c.dnsOpMu.Unlock()
 	c.dnsMu.Lock()
 	session := c.dnsSession
 	c.dnsMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 
 	c.stateMu.Lock()
 	prev := c.dnsRecordLocked()
@@ -587,14 +624,29 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 		return
 	}
 	out, err := c.dnsAuto.ApplyAuto(ctx, base, dnsmgr.Selection{})
+	restoreCtx := context.WithoutCancel(ctx)
 	if err != nil {
 		reason, rollbackFailed := autoErrReason(err)
 		method := reportMethod(prev)
 		if rollbackFailed {
 			method = dnsmgr.MethodUnknown
 			c.markDNSUnknown()
+		} else if reason == dnsmgr.ReasonCanceled {
+			// Pre-empted: the original config is back, nothing to report.
+			return
 		}
 		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, method, out.Check, reason))
+		return
+	}
+	if ctx.Err() != nil {
+		// Finished just as it was cancelled: undo it so the whole-machine apply
+		// starts from the config this reapply found.
+		if out.Restore != nil {
+			if rerr := out.Restore(restoreCtx); rerr != nil {
+				c.markDNSUnknown()
+				c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, dnsmgr.MethodUnknown, nil, dnsmgr.ReasonRollbackFailed))
+			}
+		}
 		return
 	}
 	next := prev.clone()
@@ -605,7 +657,7 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 	if c.state.AppliedVersion != version {
 		c.stateMu.Unlock()
 		if out.Restore != nil {
-			_ = out.Restore(ctx)
+			_ = out.Restore(restoreCtx)
 		}
 		return
 	}
@@ -619,7 +671,7 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 		c.logf("client: persist reapplied dns selection: %v", persistErr)
 		method := reportMethod(prev)
 		if out.Restore != nil {
-			if rerr := out.Restore(ctx); rerr != nil {
+			if rerr := out.Restore(restoreCtx); rerr != nil {
 				method = dnsmgr.MethodUnknown
 				c.markDNSUnknown()
 			}

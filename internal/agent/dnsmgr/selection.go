@@ -327,8 +327,10 @@ func (m *UnboundHostManager) ApplyAuto(ctx context.Context, desired *protocol.De
 			return ApplyOutcome{Skipped: true, SHA256: prev.EffectiveSHA, Selected: &sel}, nil
 		}
 		// Missing or drifted file with a trusted template: rebuild the method
-		// already chosen and verify it, without re-running selection.
-		repair = true
+		// already chosen and verify it, without re-running selection. A record
+		// migrated from a release without selection is trusted only while the
+		// file still matches it.
+		repair = prev.ChoiceReason != ChoiceLegacy
 	}
 
 	check := &Check{Paths: Paths{UDP: ResultUnchecked, TCP: ResultUnchecked}, Local: SampleResult{Status: SampleUnchecked, Total: 2}}

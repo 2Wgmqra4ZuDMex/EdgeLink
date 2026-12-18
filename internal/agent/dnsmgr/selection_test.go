@@ -643,6 +643,26 @@ func TestAutoSelection(t *testing.T) {
 		}
 	})
 
+	t.Run("legacy_record_migrates_only_when_file_matches", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		desired := desiredTemplate(fakeTemplate)
+		legacy := Selection{BaseSHA: desired.SHA256, EffectiveSHA: desired.SHA256, Method: MethodStandard, ChoiceReason: ChoiceLegacy}
+		f.writeManaged(fakeTemplate)
+		f.alive = true
+		out, err := f.manager().ApplyAuto(ctx, desired, legacy)
+		if err != nil || !out.Skipped {
+			t.Fatalf("matching legacy file must be reused as standard: %+v %v", out, err)
+		}
+		f2 := newFakeUnbound(t)
+		f2.udpPath = false
+		f2.writeManaged("# drifted\nserver:\n  interface: 127.0.0.1\n")
+		f2.alive = true
+		out, err = f2.manager().ApplyAuto(ctx, desired, legacy)
+		if err != nil || out.Selected.Method != MethodTCPOnly || out.Selected.ChoiceReason != ChoiceUDPFailed {
+			t.Fatalf("drifted legacy record must run a full selection: %+v %v", out.Selected, err)
+		}
+	})
+
 	t.Run("rollback_hides_failed_candidate_options", func(t *testing.T) {
 		f := newFakeUnbound(t)
 		f.writeManaged(fakeTemplate)

@@ -1,0 +1,631 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"edgelink/internal/agent/dnsmgr"
+	"edgelink/internal/pkg/protocol"
+)
+
+const (
+	defaultDNSCheckInterval     = 5 * time.Minute
+	defaultDNSCheckInitialDelay = 10 * time.Second
+	dnsFailureReuseWindow       = 30 * time.Second
+
+	dnsKindApply   = "apply"
+	dnsKindReapply = "reapply"
+	dnsKindCheck   = "check"
+
+	// dnsReasonApplyFailed: DNS passed, a later Desired State step failed and
+	// the original DNS config was restored.
+	dnsReasonApplyFailed = "apply_failed"
+)
+
+// dnsRecord is the persisted selection actually in effect.
+type dnsRecord struct {
+	sha     string
+	base    string
+	method  string
+	reason  string
+	applied []string
+	omitted []string
+}
+
+func (r dnsRecord) clone() dnsRecord {
+	r.applied = append([]string(nil), r.applied...)
+	r.omitted = append([]string(nil), r.omitted...)
+	return r
+}
+
+func recordFromSelection(sel dnsmgr.Selection) dnsRecord {
+	if sel.Method == dnsmgr.MethodSystem || sel.Method == "" {
+		return dnsRecord{}
+	}
+	return dnsRecord{
+		sha:     sel.EffectiveSHA,
+		base:    sel.BaseSHA,
+		method:  sel.Method,
+		reason:  sel.ChoiceReason,
+		applied: append([]string(nil), sel.AppliedOptions...),
+		omitted: append([]string(nil), sel.OmittedOptions...),
+	}
+}
+
+func (c *Client) dnsRecordLocked() dnsRecord {
+	return dnsRecord{
+		sha:     c.state.DNSSHA256,
+		base:    c.state.DNSBaseSHA256,
+		method:  c.state.DNSMethod,
+		reason:  c.state.DNSChoiceReason,
+		applied: append([]string(nil), c.state.DNSAppliedOptions...),
+		omitted: append([]string(nil), c.state.DNSOmittedOptions...),
+	}
+}
+
+func (c *Client) setDNSRecordLocked(r dnsRecord) {
+	c.state.DNSSHA256 = r.sha
+	c.state.DNSBaseSHA256 = r.base
+	c.state.DNSMethod = r.method
+	c.state.DNSChoiceReason = r.reason
+	c.state.DNSAppliedOptions = append([]string(nil), r.applied...)
+	c.state.DNSOmittedOptions = append([]string(nil), r.omitted...)
+}
+
+// dnsSelection returns the persisted selection. A record written by a release
+// without automatic selection migrates as standard (reason legacy); the
+// manager only trusts it when the managed file still matches its digest.
+func (c *Client) dnsSelection() dnsmgr.Selection {
+	c.stateMu.Lock()
+	r := c.dnsRecordLocked()
+	c.stateMu.Unlock()
+	return selectionFromRecord(r)
+}
+
+func selectionFromRecord(r dnsRecord) dnsmgr.Selection {
+	if r.sha == "" {
+		return dnsmgr.Selection{}
+	}
+	sel := dnsmgr.Selection{
+		BaseSHA:        r.base,
+		EffectiveSHA:   r.sha,
+		Method:         r.method,
+		ChoiceReason:   r.reason,
+		AppliedOptions: append([]string(nil), r.applied...),
+		OmittedOptions: append([]string(nil), r.omitted...),
+	}
+	if sel.Method == "" {
+		sel.Method = dnsmgr.MethodStandard
+		sel.ChoiceReason = dnsmgr.ChoiceLegacy
+		sel.BaseSHA = r.sha
+	}
+	return sel
+}
+
+func reportMethod(r dnsRecord) string {
+	switch {
+	case r.method != "":
+		return r.method
+	case r.sha != "":
+		return dnsmgr.MethodStandard
+	default:
+		return dnsmgr.MethodNone
+	}
+}
+
+// dnsAutoActive reports whether this connection negotiated dns_auto_v1.
+func (c *Client) dnsAutoActive() bool {
+	if c.dnsAuto == nil {
+		return false
+	}
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	return c.dnsPeerAuto
+}
+
+// beginDNSSession records the negotiated capability for a new connection and
+// invalidates results that belong to the previous one.
+func (c *Client) beginDNSSession(negotiated bool) {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	c.dnsPeerAuto = negotiated && c.dnsAuto != nil
+	c.dnsSession++
+	c.dnsEpoch++
+	c.dnsReport = nil
+	c.dnsJobKind = ""
+	c.dnsJobCh = make(chan dnsJob, 1)
+	if c.dnsAuto != nil && !negotiated && !c.dnsCompatLogged {
+		c.dnsCompatLogged = true
+		c.logf("client: center did not confirm dns_auto_v1; applying delivered DNS config as standard recursion (compatibility mode)")
+	}
+}
+
+func (c *Client) endDNSSession() {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	c.dnsPeerAuto = false
+	c.dnsSession++
+	c.dnsEpoch++
+	c.dnsReport = nil
+	c.dnsJobKind = ""
+	if c.dnsCheckCancel != nil {
+		c.dnsCheckCancel()
+		c.dnsCheckCancel = nil
+	}
+}
+
+// invalidateDNSChecks cancels a running read-only check and makes any
+// in-flight result stale. Whole-machine applies take priority over checks.
+func (c *Client) invalidateDNSChecks() {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	c.dnsEpoch++
+	if c.dnsCheckCancel != nil {
+		c.dnsCheckCancel()
+		c.dnsCheckCancel = nil
+	}
+}
+
+// publishDNSReport stores rep as the latest result if it still belongs to the
+// current connection and state. A read-only check never hides the failure of
+// a target that is not applied yet.
+func (c *Client) publishDNSReport(session, epoch uint64, rep *protocol.DNSCheckReport) bool {
+	applied := c.getAppliedVersion()
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	if !c.dnsPeerAuto || (session != 0 && session != c.dnsSession) || (epoch != 0 && epoch != c.dnsEpoch) {
+		return false
+	}
+	if rep.Kind == dnsKindCheck {
+		if cur := c.dnsReport; cur != nil && cur.Kind != dnsKindCheck && cur.Reason != "" && cur.Version > applied {
+			return false
+		}
+	}
+	c.dnsSeq++
+	rep.Seq = c.dnsSeq
+	c.dnsReport = rep
+	return true
+}
+
+// dnsCheckSnapshot returns a copy of the latest report for heartbeats.
+func (c *Client) dnsCheckSnapshot() *protocol.DNSCheckReport {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	if !c.dnsPeerAuto || c.dnsReport == nil {
+		return nil
+	}
+	cp := *c.dnsReport
+	cp.AppliedOptions = append([]string(nil), c.dnsReport.AppliedOptions...)
+	cp.OmittedOptions = append([]string(nil), c.dnsReport.OmittedOptions...)
+	return &cp
+}
+
+func (c *Client) telemetryWithDNS(ctx context.Context) protocol.HeartbeatTelemetryPayload {
+	p := c.telemetryFunc(ctx)
+	p.DNSCheck = c.dnsCheckSnapshot()
+	return p
+}
+
+func buildDNSReport(kind string, version int64, rec dnsRecord, method string, check *dnsmgr.Check, reason string) *protocol.DNSCheckReport {
+	rep := &protocol.DNSCheckReport{
+		Version:        version,
+		Kind:           kind,
+		Method:         method,
+		ChoiceReason:   rec.reason,
+		AppliedOptions: append([]string(nil), rec.applied...),
+		OmittedOptions: append([]string(nil), rec.omitted...),
+		Reason:         reason,
+	}
+	if method == dnsmgr.MethodUnknown || method == dnsmgr.MethodNone {
+		rep.ChoiceReason = ""
+		rep.AppliedOptions = nil
+		rep.OmittedOptions = nil
+	}
+	if check != nil {
+		rep.UDP = check.Paths.UDP
+		rep.TCP = check.Paths.TCP
+		rep.Standard = check.Standard
+		rep.TCPOnly = check.TCPOnly
+		rep.Local = check.Local.Status
+		rep.Detail = check.Local.Detail
+		rep.Passed = check.Local.Passed
+		rep.Total = check.Local.Total
+		rep.ElapsedMS = check.Local.ElapsedMS
+		if rep.Reason == "" {
+			rep.Reason = check.Reason
+		}
+	}
+	return rep
+}
+
+func autoErrReason(err error) (string, bool) {
+	var ae *dnsmgr.AutoError
+	if errors.As(err, &ae) {
+		return ae.Reason, ae.RollbackErr != nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return dnsmgr.ReasonCanceled, false
+	}
+	return dnsmgr.ReasonConfigConflict, false
+}
+
+type dnsFailure struct {
+	machineID string
+	baseSHA   string
+	version   int64
+	at        time.Time
+	step      protocol.ApplyStepResult
+	message   string
+}
+
+type dnsAutoStep struct {
+	next    dnsRecord
+	restore func(context.Context) error
+	report  *protocol.DNSCheckReport
+	changed bool
+}
+
+// applyDNSAuto runs the DNS step of a Desired State on a dns_auto_v1
+// connection. It returns false after enqueueing a failed apply.result.
+func (c *Client) applyDNSAuto(ctx context.Context, payload protocol.SyncDesiredStatePayload, steps map[string]protocol.ApplyStepResult) (dnsAutoStep, bool) {
+	baseSHA := hashDesiredDNS(payload.DNS)
+	machineID := c.getMachineID()
+	c.stateMu.Lock()
+	prevRec := c.dnsRecordLocked()
+	c.stateMu.Unlock()
+
+	c.dnsMu.Lock()
+	cached := c.dnsFail
+	c.dnsMu.Unlock()
+	if cached != nil && cached.machineID == machineID && cached.baseSHA == baseSHA && cached.version == payload.DesiredVersion &&
+		c.now().Sub(cached.at) < dnsFailureReuseWindow {
+		steps["dns"] = cached.step
+		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+			DesiredVersion: payload.DesiredVersion,
+			AppliedVersion: c.getAppliedVersion(),
+			Status:         "rolled_back",
+			Steps:          steps,
+			ErrorMessage:   cached.message,
+		})
+		return dnsAutoStep{}, false
+	}
+
+	start := time.Now()
+	out, err := c.dnsAuto.ApplyAuto(ctx, payload.DNS, selectionFromRecord(prevRec))
+	dur := time.Since(start).Milliseconds()
+	if err != nil {
+		reason, rollbackFailed := autoErrReason(err)
+		status := "failed"
+		if out.RolledBack && !rollbackFailed {
+			status = "rolled_back"
+		}
+		step := protocol.ApplyStepResult{Status: status, DurationMS: dur, Error: err.Error()}
+		steps["dns"] = step
+		method := reportMethod(prevRec)
+		if rollbackFailed {
+			method = dnsmgr.MethodUnknown
+			c.markDNSUnknown()
+		}
+		c.publishDNSReport(0, 0, buildDNSReport(dnsKindApply, payload.DesiredVersion, prevRec, method, out.Check, reason))
+		if reason != dnsmgr.ReasonCanceled {
+			c.dnsMu.Lock()
+			c.dnsFail = &dnsFailure{machineID: machineID, baseSHA: baseSHA, version: payload.DesiredVersion, at: c.now(), step: step, message: err.Error()}
+			c.dnsMu.Unlock()
+		}
+		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
+			DesiredVersion: payload.DesiredVersion,
+			AppliedVersion: c.getAppliedVersion(),
+			Status:         "rolled_back",
+			Steps:          steps,
+			ErrorMessage:   err.Error(),
+		})
+		return dnsAutoStep{}, false
+	}
+
+	c.dnsMu.Lock()
+	c.dnsFail = nil
+	c.dnsMu.Unlock()
+	res := dnsAutoStep{next: prevRec.clone(), restore: out.Restore}
+	if out.Selected != nil {
+		res.next = recordFromSelection(*out.Selected)
+	}
+	stepStatus := "ok"
+	if out.Skipped {
+		stepStatus = "skipped"
+	} else if !out.Changed && out.Reloaded {
+		stepStatus = "reloaded"
+	}
+	steps["dns"] = protocol.ApplyStepResult{Status: stepStatus, DurationMS: dur}
+	if !out.Skipped && out.Check != nil {
+		res.changed = true
+		res.report = buildDNSReport(dnsKindApply, payload.DesiredVersion, res.next, reportMethod(res.next), out.Check, "")
+	} else if !out.Skipped {
+		res.changed = true
+	}
+	return res, true
+}
+
+// compensateDNS restores the DNS change of this apply after a later step
+// failed, before the failed apply.result is sent.
+func (c *Client) compensateDNS(ctx context.Context, st *dnsAutoStep, steps map[string]protocol.ApplyStepResult, version int64) {
+	if st == nil || st.restore == nil {
+		return
+	}
+	c.stateMu.Lock()
+	kept := c.dnsRecordLocked()
+	c.stateMu.Unlock()
+	step := steps["dns"]
+	start := time.Now()
+	var rep *protocol.DNSCheckReport
+	if err := st.restore(ctx); err != nil {
+		step.Status = "failed"
+		step.Error = "dns rollback failed"
+		c.markDNSUnknown()
+		rep = buildDNSReport(dnsKindApply, version, kept, dnsmgr.MethodUnknown, nil, dnsmgr.ReasonRollbackFailed)
+	} else {
+		step.Status = "rolled_back"
+		rep = buildDNSReport(dnsKindApply, version, kept, reportMethod(kept), nil, dnsReasonApplyFailed)
+	}
+	if st.report != nil {
+		rep.UDP, rep.TCP, rep.Standard, rep.TCPOnly = st.report.UDP, st.report.TCP, st.report.Standard, st.report.TCPOnly
+		rep.Local, rep.Detail, rep.Passed, rep.Total, rep.ElapsedMS = st.report.Local, st.report.Detail, st.report.Passed, st.report.Total, st.report.ElapsedMS
+	}
+	step.DurationMS += time.Since(start).Milliseconds()
+	steps["dns"] = step
+	st.restore = nil
+	c.publishDNSReport(0, 0, rep)
+}
+
+// finishDNSAuto publishes the selection only after the whole Desired State
+// succeeded. A selection that could not be persisted is never shown as green.
+func (c *Client) finishDNSAuto(st *dnsAutoStep, version int64, persistErr error) {
+	if st == nil || !st.changed {
+		return
+	}
+	st.restore = nil
+	rep := st.report
+	if rep == nil {
+		rep = buildDNSReport(dnsKindApply, version, st.next, reportMethod(st.next), nil, "")
+	}
+	if persistErr != nil {
+		c.logf("client: persist dns selection: %v", persistErr)
+		rep.Reason = dnsmgr.ReasonStateWriteFailed
+	}
+	c.publishDNSReport(0, 0, rep)
+}
+
+func (c *Client) markDNSUnknown() {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	c.state.DNSMethod = dnsmgr.MethodUnknown
+	c.state.DNSAppliedOptions = nil
+	c.state.DNSOmittedOptions = nil
+	if err := c.persistStateLocked(); err != nil {
+		c.logf("client: persist unknown dns method: %v", err)
+	}
+}
+
+type dnsJob struct {
+	kind            string
+	expectedVersion int64
+}
+
+// submitDNSJob validates a check_dns / reapply_dns request and hands it to
+// the session worker. The ack only means the request was accepted.
+func (c *Client) submitDNSJob(act protocol.ControlActionPayload) protocol.ControlAckPayload {
+	ack := protocol.ControlAckPayload{RequestID: act.RequestID, Action: act.Action}
+	fail := func(msg string) protocol.ControlAckPayload {
+		ack.Success = false
+		ack.Message = msg
+		return ack
+	}
+	if !c.dnsAutoActive() {
+		return fail("dns auto selection unavailable")
+	}
+	job := dnsJob{kind: dnsKindCheck}
+	if act.Action == protocol.DNSReapplyAction {
+		job.kind = dnsKindReapply
+		if len(act.Params) != 1 {
+			return fail("expected_version required")
+		}
+		raw, ok := act.Params["expected_version"]
+		v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if !ok || err != nil || v <= 0 {
+			return fail("expected_version required")
+		}
+		if v != c.getAppliedVersion() {
+			return fail("applied version changed")
+		}
+		job.expectedVersion = v
+	} else if len(act.Params) != 0 {
+		return fail("check_dns takes no parameters")
+	}
+	if !c.dnsSelection().Managed() {
+		return fail("local dns not managed")
+	}
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	if c.dnsJobKind != "" {
+		if c.dnsJobKind == dnsKindCheck && job.kind == dnsKindCheck {
+			ack.Success = true
+			ack.Message = "accepted"
+			return ack
+		}
+		return fail("dns busy")
+	}
+	select {
+	case c.dnsJobCh <- job:
+		c.dnsJobKind = job.kind
+		ack.Success = true
+		ack.Message = "accepted"
+	default:
+		return fail("dns busy")
+	}
+	return ack
+}
+
+// requestDNSCheck queues a read-only check if the worker is idle.
+func (c *Client) requestDNSCheck() {
+	if !c.dnsAutoActive() || !c.dnsSelection().Managed() {
+		return
+	}
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	if c.dnsJobKind != "" {
+		return
+	}
+	select {
+	case c.dnsJobCh <- dnsJob{kind: dnsKindCheck}:
+		c.dnsJobKind = dnsKindCheck
+	default:
+	}
+}
+
+// dnsCheckLoop is the per-connection worker: a read-only check shortly after
+// connecting and every interval, plus queued manual checks and reapplies.
+func (c *Client) dnsCheckLoop(ctx context.Context) {
+	c.dnsMu.Lock()
+	ch := c.dnsJobCh
+	c.dnsMu.Unlock()
+	if ch == nil {
+		return
+	}
+	timer := time.NewTimer(c.dnsInitialDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			c.dnsMu.Lock()
+			idle := c.dnsJobKind == ""
+			if idle {
+				c.dnsJobKind = dnsKindCheck
+			}
+			c.dnsMu.Unlock()
+			if idle {
+				c.runDNSJob(ctx, dnsJob{kind: dnsKindCheck})
+			}
+			timer.Reset(c.dnsInterval)
+		case job := <-ch:
+			c.runDNSJob(ctx, job)
+		}
+	}
+}
+
+func (c *Client) runDNSJob(ctx context.Context, job dnsJob) {
+	defer func() {
+		c.dnsMu.Lock()
+		c.dnsJobKind = ""
+		c.dnsMu.Unlock()
+	}()
+	if ctx.Err() != nil || c.dnsAuto == nil {
+		return
+	}
+	switch job.kind {
+	case dnsKindCheck:
+		c.runDNSCheck(ctx)
+	case dnsKindReapply:
+		c.runDNSReapply(ctx, job)
+	}
+}
+
+func (c *Client) runDNSCheck(ctx context.Context) {
+	jobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.dnsOpMu.Lock()
+	defer c.dnsOpMu.Unlock()
+	c.dnsMu.Lock()
+	epoch := c.dnsEpoch
+	c.dnsCheckCancel = cancel
+	c.dnsMu.Unlock()
+	defer func() {
+		c.dnsMu.Lock()
+		c.dnsCheckCancel = nil
+		c.dnsMu.Unlock()
+	}()
+	if jobCtx.Err() != nil {
+		return
+	}
+
+	c.stateMu.Lock()
+	rec := c.dnsRecordLocked()
+	version := c.state.AppliedVersion
+	c.stateMu.Unlock()
+	sel := selectionFromRecord(rec)
+	if !sel.Managed() {
+		return
+	}
+	check := c.dnsAuto.CheckDNS(jobCtx, sel)
+	if jobCtx.Err() != nil {
+		return
+	}
+	c.publishDNSReport(0, epoch, buildDNSReport(dnsKindCheck, version, rec, reportMethod(rec), &check, ""))
+}
+
+func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
+	c.dnsOpMu.Lock()
+	defer c.dnsOpMu.Unlock()
+	c.dnsMu.Lock()
+	session := c.dnsSession
+	c.dnsMu.Unlock()
+
+	c.stateMu.Lock()
+	prev := c.dnsRecordLocked()
+	version := c.state.AppliedVersion
+	c.stateMu.Unlock()
+	sel := selectionFromRecord(prev)
+	if version != job.expectedVersion || !sel.Managed() {
+		return
+	}
+	base, err := c.dnsAuto.ReadBase(sel)
+	if err != nil {
+		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, reportMethod(prev), nil, dnsmgr.ReasonConfigConflict))
+		return
+	}
+	out, err := c.dnsAuto.ApplyAuto(ctx, base, dnsmgr.Selection{})
+	if err != nil {
+		reason, rollbackFailed := autoErrReason(err)
+		method := reportMethod(prev)
+		if rollbackFailed {
+			method = dnsmgr.MethodUnknown
+			c.markDNSUnknown()
+		}
+		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, method, out.Check, reason))
+		return
+	}
+	next := prev.clone()
+	if out.Selected != nil {
+		next = recordFromSelection(*out.Selected)
+	}
+	c.stateMu.Lock()
+	if c.state.AppliedVersion != version {
+		c.stateMu.Unlock()
+		if out.Restore != nil {
+			_ = out.Restore(ctx)
+		}
+		return
+	}
+	c.setDNSRecordLocked(next)
+	persistErr := c.persistStateLocked()
+	if persistErr != nil {
+		c.setDNSRecordLocked(prev)
+	}
+	c.stateMu.Unlock()
+	if persistErr != nil {
+		c.logf("client: persist reapplied dns selection: %v", persistErr)
+		method := reportMethod(prev)
+		if out.Restore != nil {
+			if rerr := out.Restore(ctx); rerr != nil {
+				method = dnsmgr.MethodUnknown
+				c.markDNSUnknown()
+			}
+		}
+		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, method, out.Check, dnsmgr.ReasonStateWriteFailed))
+		return
+	}
+	c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, next, reportMethod(next), out.Check, ""))
+}

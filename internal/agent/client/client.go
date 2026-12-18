@@ -64,6 +64,14 @@ type LocalState struct {
 	// Certificate batch from an Nginx reload ahead of the applied version.
 	NginxCertsSHA256 string                                   `json:"nginx_certs_sha256,omitempty"`
 	NginxAutoLogs    map[string]nginx.AutoBlacklistLogBinding `json:"nginx_auto_logs,omitempty"`
+
+	// Local DNS method actually in effect. DNSSHA256 is the effective file
+	// digest; DNSBaseSHA256 is the Center Node template digest.
+	DNSBaseSHA256     string   `json:"dns_base_sha256,omitempty"`
+	DNSMethod         string   `json:"dns_method,omitempty"`
+	DNSChoiceReason   string   `json:"dns_choice_reason,omitempty"`
+	DNSAppliedOptions []string `json:"dns_applied_options,omitempty"`
+	DNSOmittedOptions []string `json:"dns_omitted_options,omitempty"`
 }
 
 // OpsExecutor handles ephemeral Web PTY and reverse SSH operations sessions.
@@ -141,6 +149,25 @@ type Client struct {
 	runCancel   context.CancelFunc
 	runDone     chan struct{}
 	closed      bool
+
+	// Automatic local DNS selection (dns_auto_v1). dnsOpMu serializes every
+	// DNS manager operation; dnsMu guards the fields below it.
+	dnsAuto         dnsmgr.AutoResolver
+	dnsOpMu         sync.Mutex
+	dnsMu           sync.Mutex
+	dnsPeerAuto     bool
+	dnsSession      uint64
+	dnsEpoch        uint64
+	dnsSeq          uint64
+	dnsReport       *protocol.DNSCheckReport
+	dnsFail         *dnsFailure
+	dnsJobCh        chan dnsJob
+	dnsJobKind      string
+	dnsCheckCancel  context.CancelFunc
+	dnsCompatLogged bool
+	dnsInterval     time.Duration
+	dnsInitialDelay time.Duration
+	now             func() time.Time
 }
 
 // ResolveStatePaths normalizes StatePath and StateDir into concrete (dir, file) paths.
@@ -274,31 +301,37 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 	}
 
 	c := &Client{
-		cfg:        cfg,
-		wsURL:      wsURL,
-		stateDir:   stateDir,
-		statePath:  statePath,
-		driver:     driver,
+		cfg:          cfg,
+		wsURL:        wsURL,
+		stateDir:     stateDir,
+		statePath:    statePath,
+		driver:       driver,
 		firewall:     cfg.Firewall,
 		nginx:        cfg.Nginx,
 		nginxLogDirs: append([]string(nil), cfg.NginxLogDirs...),
 		certDir:      strings.TrimSpace(cfg.CertDir),
 		dnsMgr:       cfg.DNS,
 		netTuneMgr:   cfg.NetTune,
-		tunnelMgr:  cfg.Tunnel,
-		ops:        cfg.Ops,
-		updater:    cfg.Updater,
-		logger:     logger,
-		startedAt:  time.Now(),
-		explicitHB: explicitHB,
-		dialer:     dialer,
-		inFlight:   make(map[string]struct{}),
+		tunnelMgr:    cfg.Tunnel,
+		ops:          cfg.Ops,
+		updater:      cfg.Updater,
+		logger:       logger,
+		startedAt:    time.Now(),
+		explicitHB:   explicitHB,
+		dialer:       dialer,
+		inFlight:     make(map[string]struct{}),
 	}
 	if cfg.TelemetryCollector != nil {
 		c.telemetryFunc = cfg.TelemetryCollector
 	} else {
 		c.telemetryFunc = c.defaultTelemetry
 	}
+	if auto, ok := cfg.DNS.(dnsmgr.AutoResolver); ok && cfg.DNS != nil {
+		c.dnsAuto = auto
+	}
+	c.dnsInterval = defaultDNSCheckInterval
+	c.dnsInitialDelay = defaultDNSCheckInitialDelay
+	c.now = time.Now
 	return c, nil
 }
 
@@ -483,6 +516,7 @@ func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
 		SingboxVersion:     sbVer,
 		UnboundVersion:     ubVer,
 		AppliedVersion:     c.getAppliedVersion(),
+		DNSAutoV1:          c.dnsAuto != nil,
 	}
 	helloEnv, err := protocol.NewEnvelope(protocol.TypeAuthHello, c.getMachineID(), hello)
 	if err != nil {
@@ -533,6 +567,9 @@ func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
 
 	sendCh := make(chan []byte, 128)
 	c.setActiveConn(conn, sendCh)
+	dnsNegotiated := hello.DNSAutoV1 && welcome.DNSAutoV1
+	c.beginDNSSession(dnsNegotiated)
+	defer c.endDNSSession()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -540,6 +577,14 @@ func (c *Client) runSession(ctx context.Context) (authed bool, err error) {
 		defer wg.Done()
 		c.writerLoop(sessCtx, conn, sendCh, sessCancel)
 	}()
+
+	if dnsNegotiated {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.dnsCheckLoop(sessCtx)
+		}()
+	}
 
 	wg.Add(1)
 	go func() {
@@ -694,7 +739,7 @@ func (c *Client) readerLoop(ctx context.Context, conn *websocket.Conn) error {
 }
 
 func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration) {
-	c.enqueueEnvelope(protocol.TypeHeartbeatTelemetry, c.telemetryFunc(ctx))
+	c.enqueueEnvelope(protocol.TypeHeartbeatTelemetry, c.telemetryWithDNS(ctx))
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -704,7 +749,7 @@ func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.enqueueEnvelope(protocol.TypeHeartbeatTelemetry, c.telemetryFunc(ctx))
+			c.enqueueEnvelope(protocol.TypeHeartbeatTelemetry, c.telemetryWithDNS(ctx))
 		}
 	}
 }
@@ -982,13 +1027,26 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 	}
 
-	var nextDNSSHA string
-	if c.dnsMgr != nil {
+	var nextDNS dnsRecord
+	var dnsStep *dnsAutoStep
+	if c.dnsMgr != nil && c.dnsAutoActive() {
+		// Checks yield to whole-machine applies; manager work is serialized.
+		c.invalidateDNSChecks()
+		c.dnsOpMu.Lock()
+		defer c.dnsOpMu.Unlock()
+		st, ok := c.applyDNSAuto(ctx, payload, steps)
+		if !ok {
+			return
+		}
+		dnsStep = &st
+		nextDNS = st.next
+	} else if c.dnsMgr != nil {
 		desiredDNSSHA := hashDesiredDNS(payload.DNS)
 		c.stateMu.Lock()
-		curDNSSHA := c.state.DNSSHA256
+		curRec := c.dnsRecordLocked()
 		c.stateMu.Unlock()
-		nextDNSSHA = curDNSSHA
+		curDNSSHA := curRec.sha
+		nextDNS = curRec
 
 		dnsUnchanged := desiredDNSSHA == curDNSSHA && (desiredDNSSHA == "" || c.dnsMgr.IsAlive(ctx))
 		if dnsUnchanged {
@@ -1019,9 +1077,14 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 				})
 				return
 			}
-			nextDNSSHA = outcome.SHA256
+			nextDNSSHA := outcome.SHA256
 			if nextDNSSHA == "" && outcome.Skipped && desiredDNSSHA != "" {
 				nextDNSSHA = desiredDNSSHA
+			}
+			// Without dns_auto_v1 the delivered template is applied as standard recursion.
+			nextDNS = dnsRecord{}
+			if nextDNSSHA != "" {
+				nextDNS = dnsRecord{sha: nextDNSSHA, base: nextDNSSHA, method: dnsmgr.MethodStandard, reason: dnsmgr.ChoiceLegacy}
 			}
 			stepStatus := "ok"
 			if outcome.Skipped {
@@ -1050,6 +1113,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 				DurationMS: time.Since(tunStart).Milliseconds(),
 				Error:      err.Error(),
 			}
+			c.compensateDNS(ctx, dnsStep, steps, payload.DesiredVersion)
 			c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 				DesiredVersion: payload.DesiredVersion,
 				AppliedVersion: c.getAppliedVersion(),
@@ -1147,7 +1211,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			c.state.NginxCertsSHA256 = ""
 		}
 		if c.dnsMgr != nil {
-			c.state.DNSSHA256 = nextDNSSHA
+			c.setDNSRecordLocked(nextDNS)
 		}
 		if c.netTuneMgr != nil {
 			c.state.NetTuneSHA256 = nextNetTuneSHA
@@ -1159,8 +1223,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 		c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
 		c.state.Tunnels = append([]protocol.DesiredTunnel(nil), payload.Tunnels...)
-		_ = c.persistStateLocked()
+		persistErr := c.persistStateLocked()
 		c.stateMu.Unlock()
+		c.finishDNSAuto(dnsStep, payload.DesiredVersion, persistErr)
 
 		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 			DesiredVersion: payload.DesiredVersion,
@@ -1192,6 +1257,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 					DurationMS: time.Since(reloadStart).Milliseconds(),
 					Error:      err.Error(),
 				}
+				c.compensateDNS(ctx, dnsStep, steps, payload.DesiredVersion)
 				c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 					DesiredVersion: payload.DesiredVersion,
 					AppliedVersion: c.getAppliedVersion(),
@@ -1219,7 +1285,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			c.state.NginxCertsSHA256 = ""
 		}
 		if c.dnsMgr != nil {
-			c.state.DNSSHA256 = nextDNSSHA
+			c.setDNSRecordLocked(nextDNS)
 		}
 		if c.netTuneMgr != nil {
 			c.state.NetTuneSHA256 = nextNetTuneSHA
@@ -1231,8 +1297,9 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		}
 		c.state.PortHops = append([]protocol.DesiredPortHop(nil), payload.PortHops...)
 		c.state.Tunnels = append([]protocol.DesiredTunnel(nil), payload.Tunnels...)
-		_ = c.persistStateLocked()
+		persistErr := c.persistStateLocked()
 		c.stateMu.Unlock()
+		c.finishDNSAuto(dnsStep, payload.DesiredVersion, persistErr)
 
 		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 			DesiredVersion: payload.DesiredVersion,
@@ -1254,6 +1321,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 			DurationMS: dur,
 			Error:      err.Error(),
 		}
+		c.compensateDNS(ctx, dnsStep, steps, payload.DesiredVersion)
 		c.enqueueEnvelope(protocol.TypeApplyResult, protocol.ApplyResultPayload{
 			DesiredVersion: payload.DesiredVersion,
 			AppliedVersion: c.getAppliedVersion(),
@@ -1272,7 +1340,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 		c.state.NginxCertsSHA256 = ""
 	}
 	if c.dnsMgr != nil {
-		c.state.DNSSHA256 = nextDNSSHA
+		c.setDNSRecordLocked(nextDNS)
 	}
 	if c.netTuneMgr != nil {
 		c.state.NetTuneSHA256 = nextNetTuneSHA
@@ -1287,6 +1355,7 @@ func (c *Client) handleDesiredState(ctx context.Context, payload protocol.SyncDe
 	c.state.SingboxConfig = append(json.RawMessage(nil), payload.Singbox.ConfigJSON...)
 	persistErr := c.persistStateLocked()
 	c.stateMu.Unlock()
+	c.finishDNSAuto(dnsStep, payload.DesiredVersion, persistErr)
 
 	if persistErr != nil {
 		steps["singbox"] = protocol.ApplyStepResult{
@@ -1339,13 +1408,22 @@ func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlAc
 		if c.dnsMgr == nil {
 			ack.Success = false
 			ack.Message = "dns manager not configured"
-		} else if err := c.dnsMgr.Reload(ctx); err != nil {
-			ack.Success = false
-			ack.Message = err.Error()
 		} else {
-			ack.Success = true
-			ack.Message = "reloaded"
+			c.dnsOpMu.Lock()
+			err := c.dnsMgr.Reload(ctx)
+			c.dnsOpMu.Unlock()
+			if err != nil {
+				ack.Success = false
+				ack.Message = err.Error()
+			} else {
+				ack.Success = true
+				ack.Message = "reloaded"
+				// A reload is not proof of resolution: re-check read-only.
+				c.requestDNSCheck()
+			}
 		}
+	case protocol.DNSCheckAction, protocol.DNSReapplyAction:
+		ack = c.submitDNSJob(act)
 	case "check_status":
 		st, err := c.driver.Status(ctx)
 		if err != nil {
@@ -1578,6 +1656,12 @@ type localStateEnvelope struct {
 
 	NginxCertsSHA256 string                                   `json:"nginx_certs_sha256,omitempty"`
 	NginxAutoLogs    map[string]nginx.AutoBlacklistLogBinding `json:"nginx_auto_logs,omitempty"`
+
+	DNSBaseSHA256     string   `json:"dns_base_sha256,omitempty"`
+	DNSMethod         string   `json:"dns_method,omitempty"`
+	DNSChoiceReason   string   `json:"dns_choice_reason,omitempty"`
+	DNSAppliedOptions []string `json:"dns_applied_options,omitempty"`
+	DNSOmittedOptions []string `json:"dns_omitted_options,omitempty"`
 }
 
 func (c *Client) persistStateLocked() error {
@@ -1595,6 +1679,12 @@ func (c *Client) persistStateLocked() error {
 
 		NginxCertsSHA256: c.state.NginxCertsSHA256,
 		NginxAutoLogs:    c.state.NginxAutoLogs,
+
+		DNSBaseSHA256:     c.state.DNSBaseSHA256,
+		DNSMethod:         c.state.DNSMethod,
+		DNSChoiceReason:   c.state.DNSChoiceReason,
+		DNSAppliedOptions: c.state.DNSAppliedOptions,
+		DNSOmittedOptions: c.state.DNSOmittedOptions,
 	}
 	data, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {

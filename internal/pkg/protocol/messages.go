@@ -68,6 +68,9 @@ type AuthHelloPayload struct {
 	UnboundVersion     string `json:"unbound_version,omitempty"`
 	AppliedVersion     int64  `json:"applied_version"`
 	NginxAutoBlacklist bool   `json:"nginx_auto_blacklist,omitempty"`
+	// DNSAutoV1 announces that this Edge Node can pick the local recursion
+	// method itself and report DNS checks.
+	DNSAutoV1 bool `json:"dns_auto_v1,omitempty"`
 }
 
 // AuthWelcomePayload is returned by the center node after authenticating AuthHello.
@@ -76,6 +79,39 @@ type AuthWelcomePayload struct {
 	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
 	NeedFullSync         bool   `json:"need_full_sync"`
 	DesiredVersion       int64  `json:"desired_version,omitempty"`
+	// DNSAutoV1 echoes hello.dns_auto_v1 only when the Center Node supports it.
+	// Without it the Edge Node applies the delivered config as standard recursion.
+	DNSAutoV1 bool `json:"dns_auto_v1,omitempty"`
+}
+
+// Control actions for automatic local DNS selection (negotiated by dns_auto_v1).
+const (
+	DNSCheckAction   = "check_dns"
+	DNSReapplyAction = "reapply_dns"
+)
+
+// DNSCheckReport is the Edge Node's latest DNS selection or check result.
+// Method and the option lists describe what is actually in effect, not what
+// was attempted. Version is the Desired State version the result belongs to;
+// Seq increases with every new result.
+type DNSCheckReport struct {
+	Version        int64    `json:"version"`
+	Seq            uint64   `json:"seq"`
+	Kind           string   `json:"kind,omitempty"`
+	Method         string   `json:"method,omitempty"`
+	ChoiceReason   string   `json:"choice_reason,omitempty"`
+	UDP            string   `json:"udp,omitempty"`
+	TCP            string   `json:"tcp,omitempty"`
+	Standard       string   `json:"standard,omitempty"`
+	TCPOnly        string   `json:"tcp_only,omitempty"`
+	Local          string   `json:"local,omitempty"`
+	Detail         string   `json:"detail,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	Passed         int      `json:"passed"`
+	Total          int      `json:"total"`
+	ElapsedMS      int64    `json:"elapsed_ms"`
+	AppliedOptions []string `json:"applied_options,omitempty"`
+	OmittedOptions []string `json:"omitted_options,omitempty"`
 }
 
 // TunnelTelemetry reports runtime connectivity and latency for a configured reverse tunnel.
@@ -103,6 +139,8 @@ type HeartbeatTelemetryPayload struct {
 	NetTuneQdisc   string            `json:"net_tune_qdisc,omitempty"`
 	NetTuneRmemMax int64             `json:"net_tune_rmem_max,omitempty"`
 	NetTuneNote    string            `json:"net_tune_note,omitempty"`
+	// DNSCheck is sent only on connections that negotiated dns_auto_v1.
+	DNSCheck *DNSCheckReport `json:"dns_check,omitempty"`
 }
 
 // DesiredCert describes a TLS certificate bundle synced to an edge node.

@@ -15,6 +15,9 @@ export const TCP_ONLY_HINT = "部分域名第一次解析可能较慢或超时";
 export const DISCARD_TIMEOUT_MISSING_HINT =
   "此机 Unbound 不支持延长迟到回复的保留时间，迟到的回复可能被丢弃，首次查询可能超时";
 const SAMPLE_NOTE = "只代表本次样本，可能命中缓存";
+/** 仅 TCP 是因为标准递归试解析没通过，而最近一次结果里对外 UDP 是通的。 */
+const STANDARD_RETRY_HINT =
+  "选择方式时标准递归试解析没有通过，所以现在使用仅 TCP 递归；如果那时只是网络临时故障，可以点「重新应用 DNS」重新选择一次";
 /** 整机下发里 DNS 这一步失败时的后果（DNS 之前的证书、Nginx 步骤不在此列）。 */
 const DNS_ABORT_NOTE = "DNS 这一步失败会中止这次整机下发，之后的隧道、端口跳跃、网络调优和 sing-box 配置都没有切换，已应用版本不变";
 
@@ -202,6 +205,11 @@ export function dnsCheckNotes(machine: Machine): string[] {
     }
   }
 
+  if (method === "tcp_only" && view.choice_reason === "standard_failed" && view.udp === "ok") {
+    // 选择时标准递归没通过，但现在对外 UDP 是通的：可能当时只是临时故障。
+    // 运行中不会自动换方式，只提示可以手动重选；不保证一定换回标准递归。
+    notes.push(STANDARD_RETRY_HINT);
+  }
   if (method === "tcp_only") {
     notes.push(TCP_ONLY_HINT);
     if (view.omitted_options?.includes("discard-timeout")) {

@@ -295,6 +295,29 @@ test("DNS actions stay disabled after acceptance until a new result or the last 
   assert.equal(dnsActionPending(machine({ seq: 5 }), undefined, 500), false);
 });
 
+test("DNS check presentation: TCP-only after a failed standard trial suggests reapplying when UDP now works", () => {
+  const HINT = /选择方式时标准递归试解析没有通过，所以现在使用仅 TCP 递归；如果那时只是网络临时故障，可以点「重新应用 DNS」重新选择一次/;
+  const base = { method: "tcp_only" as const, choice_reason: "standard_failed", udp: "ok", tcp: "ok", standard: "local_failed", tcp_only: "ok" };
+  const shown = formatDNSCheck(machine(base));
+  assert.match(shown.detail, HINT);
+  assert.doesNotMatch(shown.detail, /故障导致|错误|一定/);
+  assert.equal(shown.label, "样本通过（2/2）");
+  // Not shown otherwise.
+  for (const [name, m] of [
+    ["udp failed", machine({ ...base, udp: "timeout" })],
+    ["udp unchecked", machine({ ...base, udp: "unchecked" })],
+    ["udp missing", machine({ ...base, udp: undefined })],
+    ["udp_failed reason", machine({ ...base, choice_reason: "udp_failed", standard: undefined })],
+    ["standard in use", machine({ ...base, method: "standard", choice_reason: "udp_ok" })],
+    ["unknown method", machine({ ...base, method: "unknown", reason: "rollback_failed", state: "unavailable" })],
+    ["not enabled", machine({ ...base, method: "none", reason: "local_failed", state: "unavailable" })],
+    ["system mode", machine(base, { dns_mode: "system" })],
+    ["no automatic selection", machine({ ...base, auto_supported: false, state: "unchecked", status_reason: "unsupported" })],
+  ] as const) {
+    assert.doesNotMatch(formatDNSCheck(m).detail, HINT, name);
+  }
+});
+
 test("DNS control refusals are shown in Chinese", () => {
   assert.equal(formatDNSControlFailure("reload_dns", "dns busy", "x"), "边缘节点正在重新应用 DNS，请稍后再试");
   assert.equal(formatDNSControlFailure("check_dns", "dns busy", "x"), "边缘节点正在检测或重新应用 DNS，请稍后再试");

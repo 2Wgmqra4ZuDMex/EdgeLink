@@ -41,7 +41,7 @@ var (
 	dnsChoiceReasons = setOf("", "udp_ok", "udp_failed", "standard_failed", "legacy")
 	dnsPathResults   = setOf("", "ok", "timeout", "network_error", "servfail", "refused", "nxdomain", "no_answer", "invalid_reply", "truncated", "nodata", "unchecked")
 	dnsFailReasons   = setOf("paths_failed", "install_failed", "config_write_failed", "config_conflict", "checkconf_failed",
-		"reload_failed", "local_failed", "rollback_failed", "state_write_failed", "canceled", "apply_failed")
+		"reload_failed", "local_failed", "rollback_failed", "state_write_failed", "canceled", "apply_failed", "reapply_preempted")
 	dnsLocalStatuses = setOf("", "ok", "failed", "unchecked")
 	dnsDetailTokens  = setOf("ok", "timeout", "network_error", "servfail", "refused", "nxdomain", "no_answer", "invalid_reply",
 		"truncated", "nodata", "unchecked", "aaaa_timeout", "slow", "canceled")

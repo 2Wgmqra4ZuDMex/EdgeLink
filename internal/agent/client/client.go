@@ -164,12 +164,15 @@ type Client struct {
 	dnsJobCh        chan dnsJob
 	dnsJobKind      string
 	dnsJobCancel    context.CancelFunc
+	dnsJobDone      chan struct{}
 	dnsLastTrial    dnsTrial
 	dnsLastApplyAt  time.Time
 	dnsCompatLogged bool
 	dnsInterval     time.Duration
 	dnsInitialDelay time.Duration
-	now             func() time.Time
+	// dnsReloadYieldWait bounds reload_dns waiting for a cancelled check.
+	dnsReloadYieldWait time.Duration
+	now                func() time.Time
 }
 
 // ResolveStatePaths normalizes StatePath and StateDir into concrete (dir, file) paths.
@@ -333,6 +336,7 @@ func NewClient(cfg Config, driver domain.CoreDriver) (*Client, error) {
 	}
 	c.dnsInterval = defaultDNSCheckInterval
 	c.dnsInitialDelay = defaultDNSCheckInitialDelay
+	c.dnsReloadYieldWait = defaultDNSReloadYieldWait
 	c.now = time.Now
 	return c, nil
 }
@@ -1410,8 +1414,9 @@ func (c *Client) handleControlAction(ctx context.Context, act protocol.ControlAc
 		if c.dnsMgr == nil {
 			ack.Success = false
 			ack.Message = "dns manager not configured"
-		} else if !c.dnsOpMu.TryLock() {
-			// Never queue behind a running DNS job on the read loop.
+		} else if !c.lockDNSForReload() {
+			// Never queue behind a reapply on the read loop; a read-only
+			// check gives way instead.
 			ack.Success = false
 			ack.Message = "dns busy"
 		} else {

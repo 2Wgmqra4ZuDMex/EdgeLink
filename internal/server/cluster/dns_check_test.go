@@ -202,6 +202,11 @@ func TestHub_DNSCheckEvidence(t *testing.T) {
 		{"apply_requires_candidate_ok", 2, func(r *protocol.DNSCheckReport) { r.Kind = "apply"; r.Standard = "" }, DNSStateUnchecked},
 		{"apply_with_candidate_ok", 2, func(r *protocol.DNSCheckReport) { r.Kind = "apply"; r.Standard = "ok" }, DNSStateAvailable},
 		{"unknown_method", 2, func(r *protocol.DNSCheckReport) { r.Method = "unknown"; r.Reason = "rollback_failed" }, DNSStateUnavailable},
+		{"reapply_preempted_keeps_method", 2, func(r *protocol.DNSCheckReport) {
+			r.Kind = "reapply"
+			r.Reason = "reapply_preempted"
+			r.UDP, r.TCP, r.Local, r.Passed, r.Total, r.ElapsedMS = "", "", "", 0, 0, 0
+		}, DNSStateUnavailable},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,6 +235,17 @@ func TestHub_DNSCheckEvidence(t *testing.T) {
 		v := ac.dnsCheckView(3)
 		if v.State != DNSStateAvailable || v.Seq != 7 || !v.CheckedAt.Equal(first) {
 			t.Fatalf("same result must stay available after an unrelated bump without a new check time: %+v", v)
+		}
+		// A failed read-only check of the method in use follows the same way
+		// and stays a failure.
+		failed := goodDNSReport(3, 8)
+		failed.Local, failed.Passed, failed.Reason, failed.Detail = "failed", 0, "local_failed", "timeout"
+		ac.observeHeartbeatDNS(3, failed)
+		relabelled := *failed
+		relabelled.Version = 4
+		ac.observeHeartbeatDNS(4, &relabelled)
+		if v := ac.dnsCheckView(4); v.State != DNSStateUnavailable || v.Seq != 8 || v.Reason != "local_failed" {
+			t.Fatalf("a running failure must stay visible after an unrelated bump: %+v", v)
 		}
 		// A new connection never inherits it.
 		fresh := newDNSConn(true)

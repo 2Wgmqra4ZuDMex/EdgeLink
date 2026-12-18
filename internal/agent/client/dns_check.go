@@ -23,6 +23,13 @@ const (
 	// dnsReasonApplyFailed: DNS passed, a later Desired State step failed and
 	// the original DNS config was restored.
 	dnsReasonApplyFailed = "apply_failed"
+	// dnsReasonReapplyPreempted: a whole-machine apply cancelled a reapply;
+	// the method it started from was restored and is still in use.
+	dnsReasonReapplyPreempted = "reapply_preempted"
+
+	// defaultDNSReloadYieldWait bounds how long reload_dns waits for a
+	// cancelled read-only check to stop.
+	defaultDNSReloadYieldWait = 2 * time.Second
 )
 
 // dnsRecord is the persisted selection actually in effect.
@@ -172,6 +179,31 @@ func (c *Client) invalidateDNSChecks() {
 	}
 }
 
+// lockDNSForReload takes dnsOpMu for reload_dns on the read loop. A running
+// read-only check yields: it is cancelled (not reported) and waited for, at
+// most dnsReloadYieldWait. Any other DNS work keeps it busy.
+func (c *Client) lockDNSForReload() bool {
+	deadline := time.NewTimer(c.dnsReloadYieldWait)
+	defer deadline.Stop()
+	for {
+		if c.dnsOpMu.TryLock() {
+			return true
+		}
+		c.dnsMu.Lock()
+		kind, cancel, done := c.dnsJobKind, c.dnsJobCancel, c.dnsJobDone
+		c.dnsMu.Unlock()
+		if kind != dnsKindCheck || cancel == nil || done == nil {
+			return false
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-deadline.C:
+			return false
+		}
+	}
+}
+
 // publishDNSReport stores rep as the latest result if it still belongs to the
 // current connection and state. A read-only check never hides the failure of
 // a target that is not applied yet.
@@ -194,7 +226,11 @@ func (c *Client) publishDNSReport(session, epoch uint64, rep *protocol.DNSCheckR
 			rep.Standard, rep.TCPOnly = c.dnsLastTrial.standard, c.dnsLastTrial.tcpOnly
 		}
 	} else {
-		c.dnsLastTrial = dnsTrial{method: rep.Method, standard: rep.Standard, tcpOnly: rep.TCPOnly}
+		// Only a successful apply/reapply produced the method in use; a failed
+		// or cancelled one keeps the trials of the one before it.
+		if rep.Reason == "" {
+			c.dnsLastTrial = dnsTrial{method: rep.Method, standard: rep.Standard, tcpOnly: rep.TCPOnly}
+		}
 		c.dnsLastApplyAt = c.now()
 	}
 	c.dnsSeq++
@@ -450,15 +486,17 @@ func (c *Client) finishDNSAuto(st *dnsAutoStep, prevApplied, version int64, pers
 	c.publishDNSReport(0, 0, rep)
 }
 
-// reassociateDNSReport keeps the current connection's successful result
-// attached when a later target changed nothing in DNS (the DNS step was skipped
-// and the selection is unchanged). Sequence and measurements stay as they were,
-// so the Center Node keeps the original check time; no query or reload runs.
+// reassociateDNSReport keeps the current connection's result attached when a
+// later target changed nothing in DNS (the DNS step was skipped and the
+// selection is unchanged). Sequence and measurements stay as they were, so the
+// Center Node keeps the original check time; no query or reload runs. Check
+// and reapply results describe the method still in use and follow, failures
+// included; a failed (or unsaved) whole-machine apply stays with its version.
 func (c *Client) reassociateDNSReport(from, to int64) {
 	c.dnsMu.Lock()
 	defer c.dnsMu.Unlock()
 	r := c.dnsReport
-	if !c.dnsPeerAuto || r == nil || r.Reason != "" || from == to || r.Version != from {
+	if !c.dnsPeerAuto || r == nil || (r.Reason != "" && r.Kind == dnsKindApply) || from == to || r.Version != from {
 		return
 	}
 	cp := *r
@@ -597,10 +635,13 @@ func (c *Client) dnsCheckLoop(ctx context.Context) {
 }
 
 func (c *Client) runDNSJob(ctx context.Context, job dnsJob) {
+	done := make(chan struct{})
 	defer func() {
 		c.dnsMu.Lock()
 		c.dnsJobKind = ""
+		c.dnsJobDone = nil
 		c.dnsMu.Unlock()
+		close(done)
 	}()
 	if ctx.Err() != nil || c.dnsAuto == nil {
 		return
@@ -611,6 +652,7 @@ func (c *Client) runDNSJob(ctx context.Context, job dnsJob) {
 	defer cancel()
 	c.dnsMu.Lock()
 	c.dnsJobCancel = cancel
+	c.dnsJobDone = done
 	c.dnsMu.Unlock()
 	defer func() {
 		c.dnsMu.Lock()
@@ -683,14 +725,19 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 	if err != nil {
 		reason, rollbackFailed := autoErrReason(err)
 		method := reportMethod(prev)
+		check := out.Check
 		if rollbackFailed {
 			method = dnsmgr.MethodUnknown
 			c.markDNSUnknown()
+			if reason == dnsmgr.ReasonCanceled {
+				reason = dnsmgr.ReasonRollbackFailed
+			}
 		} else if reason == dnsmgr.ReasonCanceled {
-			// Pre-empted: the original config is back, nothing to report.
-			return
+			// Pre-empted: the original config is back and still in use. Say
+			// so, without the partial trials of the cancelled attempt.
+			reason, check = dnsReasonReapplyPreempted, nil
 		}
-		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, method, out.Check, reason))
+		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, method, check, reason))
 		return
 	}
 	if ctx.Err() != nil {
@@ -700,8 +747,10 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 			if rerr := out.Restore(restoreCtx); rerr != nil {
 				c.markDNSUnknown()
 				c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, dnsmgr.MethodUnknown, nil, dnsmgr.ReasonRollbackFailed))
+				return
 			}
 		}
+		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, reportMethod(prev), nil, dnsReasonReapplyPreempted))
 		return
 	}
 	next := prev.clone()

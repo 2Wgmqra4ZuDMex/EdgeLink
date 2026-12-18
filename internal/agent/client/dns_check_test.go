@@ -88,8 +88,9 @@ func (m *autoDNSMock) ApplyAuto(ctx context.Context, desired *protocol.DesiredDN
 			if !successOnCancel {
 				m.amu.Lock()
 				m.canceledCalls++
+				rbErr := m.rollbackErr
 				m.amu.Unlock()
-				return dnsmgr.ApplyOutcome{RolledBack: true}, &dnsmgr.AutoError{Reason: dnsmgr.ReasonCanceled, Cause: ctx.Err()}
+				return dnsmgr.ApplyOutcome{RolledBack: rbErr == nil}, &dnsmgr.AutoError{Reason: dnsmgr.ReasonCanceled, Cause: ctx.Err(), RollbackErr: rbErr}
 			}
 		}
 	}
@@ -432,6 +433,82 @@ func TestClient_DNSCheckVersion(t *testing.T) {
 		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
 		if r := cl.dnsCheckSnapshot(); r == nil || r.Reason != dnsmgr.ReasonStateWriteFailed {
 			t.Fatalf("an unpersisted selection must not be reported green: %+v", r)
+		}
+	})
+
+	blockState := func(t *testing.T, cl *Client) (restore func()) {
+		t.Helper()
+		orig := cl.statePath
+		blocker := filepath.Join(filepath.Dir(orig), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cl.statePath = filepath.Join(blocker, "state.json")
+		return func() { cl.statePath = orig }
+	}
+
+	t.Run("unsaved_apply_report_does_not_follow_unrelated_bump", func(t *testing.T) {
+		dir := t.TempDir()
+		mock := newAutoDNSMock(dnsmgr.MethodStandard)
+		cl := newDNSTestClient(t, filepath.Join(dir, "state.json"), mock, &mockDriver{})
+		cl.beginDNSSession(true)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		unblock := blockState(t, cl)
+		v2 := dnsTestDesired(dnsTestTemplate + "  verbosity: 2\n")
+		applyDNSFrame(t, cl, singboxFrame(2, v2, "b"))
+		failed := cl.dnsCheckSnapshot()
+		if failed.Version != 2 || failed.Kind != "apply" || failed.Reason != dnsmgr.ReasonStateWriteFailed {
+			t.Fatalf("unsaved apply report = %+v", failed)
+		}
+		unblock()
+		res := applyDNSFrame(t, cl, singboxFrame(3, v2, "c"))
+		if res.Status != "applied" || res.Steps["dns"].Status != "skipped" {
+			t.Fatalf("v3 = %+v", res)
+		}
+		if r := cl.dnsCheckSnapshot(); r.Version != 2 || r.Seq != failed.Seq {
+			t.Fatalf("a failed whole-machine apply result must not follow a later bump: %+v", r)
+		}
+	})
+
+	t.Run("unrelated_bump_that_fails_to_save_does_not_relabel", func(t *testing.T) {
+		dir := t.TempDir()
+		mock := newAutoDNSMock(dnsmgr.MethodStandard)
+		cl := newDNSTestClient(t, filepath.Join(dir, "state.json"), mock, &mockDriver{})
+		cl.beginDNSSession(true)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		before := cl.dnsCheckSnapshot()
+		blockState(t, cl)
+		res := applyDNSFrame(t, cl, singboxFrame(2, dnsTestDesired(dnsTestTemplate), "b"))
+		if res.Steps["dns"].Status != "skipped" {
+			t.Fatalf("v2 = %+v", res)
+		}
+		if r := cl.dnsCheckSnapshot(); r.Version != 1 || r.Seq != before.Seq {
+			t.Fatalf("a result must not follow a bump that could not be saved: %+v", r)
+		}
+	})
+
+	t.Run("check_failure_follows_unrelated_bump", func(t *testing.T) {
+		dir := t.TempDir()
+		mock := newAutoDNSMock(dnsmgr.MethodStandard)
+		cl := newDNSTestClient(t, filepath.Join(dir, "state.json"), mock, &mockDriver{})
+		cl.beginDNSSession(true)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		mock.amu.Lock()
+		mock.checkResult = dnsmgr.Check{Paths: dnsmgr.Paths{UDP: "ok", TCP: "ok"}, Reason: dnsmgr.ReasonLocalFailed,
+			Local: dnsmgr.SampleResult{Status: "failed", Total: 2, Detail: "timeout"}}
+		mock.amu.Unlock()
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindCheck})
+		failed := cl.dnsCheckSnapshot()
+		if failed.Kind != "check" || failed.Reason != dnsmgr.ReasonLocalFailed || failed.Version != 1 {
+			t.Fatalf("check failure = %+v", failed)
+		}
+		res := applyDNSFrame(t, cl, singboxFrame(2, dnsTestDesired(dnsTestTemplate), "b"))
+		if res.Status != "applied" || res.Steps["dns"].Status != "skipped" {
+			t.Fatalf("v2 = %+v", res)
+		}
+		r := cl.dnsCheckSnapshot()
+		if r.Version != 2 || r.Seq != failed.Seq || r.Reason != dnsmgr.ReasonLocalFailed || r.Local != "failed" || r.Kind != "check" {
+			t.Fatalf("a running failure of the method in use must stay visible after an unrelated bump: %+v", r)
 		}
 	})
 
@@ -817,8 +894,30 @@ func TestClient_DNSCheckLifecycle(t *testing.T) {
 			defer cl.dnsMu.Unlock()
 			return cl.dnsJobKind == ""
 		}, "worker idle")
-		if r := cl.dnsCheckSnapshot(); r != nil && r.Kind == "reapply" && r.Reason == "" {
-			t.Fatalf("a cancelled reapply must not be reported as applied: %+v", r)
+		// The admin sees that the reapply was cancelled and the original method
+		// is still in use; the unrelated target (DNS skipped) carries it along.
+		r := cl.dnsCheckSnapshot()
+		if r == nil || r.Kind != "reapply" || r.Reason != dnsReasonReapplyPreempted || r.Method != dnsmgr.MethodStandard ||
+			r.Version != 2 || r.Standard != "" || r.TCPOnly != "" {
+			t.Fatalf("a pre-empted reapply must be reported as cancelled with the kept method: %+v", r)
+		}
+	})
+
+	t.Run("preempted_reapply_with_failed_rollback_reports_unknown", func(t *testing.T) {
+		cl, mock, _, statePath, _ := setup(t, dnsmgr.MethodStandard)
+		mock.amu.Lock()
+		mock.rollbackErr = errors.New("restore failed")
+		mock.amu.Unlock()
+		release := startBlockedReapply(t, cl, mock, false)
+		defer close(release)
+		cl.invalidateDNSChecks()
+		waitCond(t, 2*time.Second, func() bool { r := cl.dnsCheckSnapshot(); return r != nil && r.Kind == "reapply" }, "reapply report")
+		r := cl.dnsCheckSnapshot()
+		if r.Method != dnsmgr.MethodUnknown || r.Reason != dnsmgr.ReasonRollbackFailed {
+			t.Fatalf("a cancelled reapply whose rollback failed must report the method as unknown: %+v", r)
+		}
+		if st := readState(t, statePath); st.DNSMethod != dnsmgr.MethodUnknown {
+			t.Fatalf("state must record unknown method: %+v", st)
 		}
 	})
 
@@ -840,6 +939,59 @@ func TestClient_DNSCheckLifecycle(t *testing.T) {
 		}
 		if sel := cl.dnsSelection(); sel.Method != dnsmgr.MethodStandard || sel.EffectiveSHA != before.DNSSHA256 {
 			t.Fatalf("memory selection changed: %+v", sel)
+		}
+		if r := cl.dnsCheckSnapshot(); r.Kind != "reapply" || r.Reason != dnsReasonReapplyPreempted || r.Method != dnsmgr.MethodStandard || r.Version != 1 {
+			t.Fatalf("a reapply undone after cancellation must be reported as cancelled: %+v", r)
+		}
+	})
+
+	t.Run("reload_dns_preempts_a_running_check", func(t *testing.T) {
+		cl, mock, _, _, _ := setup(t, dnsmgr.MethodStandard)
+		block := make(chan struct{})
+		defer close(block)
+		mock.amu.Lock()
+		mock.checkBlock = block
+		mock.amu.Unlock()
+		seq := cl.dnsCheckSnapshot().Seq
+		if ack := controlAck(t, cl, protocol.ControlActionPayload{RequestID: "c", Action: protocol.DNSCheckAction}); !ack.Success {
+			t.Fatalf("check ack = %+v", ack)
+		}
+		waitCond(t, 2*time.Second, func() bool { _, _, _, c := mock.counts(); return c == 1 }, "check started")
+		start := time.Now()
+		ack := controlAck(t, cl, protocol.ControlActionPayload{RequestID: "rl", Action: "reload_dns"})
+		if !ack.Success || time.Since(start) > time.Second {
+			t.Fatalf("reload_dns must not be refused because of a read-only check: %+v after %v", ack, time.Since(start))
+		}
+		if mock.reloadCallsForTest() != 1 {
+			t.Fatalf("reload calls = %d", mock.reloadCallsForTest())
+		}
+		// The cancelled check is not reported; a fresh read-only check follows the reload.
+		waitCond(t, 2*time.Second, func() bool { _, _, _, c := mock.counts(); return c == 2 }, "check after reload")
+		if r := cl.dnsCheckSnapshot(); r.Seq != seq {
+			t.Fatalf("a cancelled check must not publish: %+v", r)
+		}
+	})
+
+	t.Run("reload_dns_busy_when_check_does_not_stop", func(t *testing.T) {
+		cl, mock, _, _, _ := setup(t, dnsmgr.MethodStandard)
+		cl.dnsReloadYieldWait = 100 * time.Millisecond
+		block := make(chan struct{})
+		defer close(block)
+		mock.amu.Lock()
+		mock.checkBlock = block
+		mock.checkIgnoresCtx = true
+		mock.amu.Unlock()
+		if ack := controlAck(t, cl, protocol.ControlActionPayload{RequestID: "c", Action: protocol.DNSCheckAction}); !ack.Success {
+			t.Fatalf("check ack = %+v", ack)
+		}
+		waitCond(t, 2*time.Second, func() bool { _, _, _, c := mock.counts(); return c == 1 }, "check started")
+		start := time.Now()
+		ack := controlAck(t, cl, protocol.ControlActionPayload{RequestID: "rl", Action: "reload_dns"})
+		if ack.Success || ack.Message != "dns busy" || time.Since(start) > time.Second {
+			t.Fatalf("reload_dns must give up after the bounded wait: %+v after %v", ack, time.Since(start))
+		}
+		if mock.reloadCallsForTest() != 0 {
+			t.Fatal("a refused reload must not run")
 		}
 	})
 
@@ -938,6 +1090,62 @@ func TestClient_DNSResultVisibility(t *testing.T) {
 		}
 		if r.TCPOnly != "ok" || r.ChoiceReason != dnsmgr.ChoiceUDPFailed || r.Standard != applied.Standard {
 			t.Fatalf("a read-only check must keep the last candidate trials and reason: %+v", r)
+		}
+	})
+
+	t.Run("trials_not_carried_to_another_method", func(t *testing.T) {
+		cl, mock, statePath := newClient(t, dnsmgr.MethodTCPOnly)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		// v2 switches to standard but cannot be saved: the method is in use,
+		// the tcp_only trials of v1 no longer describe it.
+		mock.amu.Lock()
+		mock.method = dnsmgr.MethodStandard
+		mock.amu.Unlock()
+		blocker := filepath.Join(filepath.Dir(statePath), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cl.statePath = filepath.Join(blocker, "state.json")
+		applyDNSFrame(t, cl, singboxFrame(2, dnsTestDesired(dnsTestTemplate+"  verbosity: 2\n"), "b"))
+		if r := cl.dnsCheckSnapshot(); r.Method != dnsmgr.MethodStandard || r.Reason != dnsmgr.ReasonStateWriteFailed {
+			t.Fatalf("v2 report = %+v", r)
+		}
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindCheck})
+		r := cl.dnsCheckSnapshot()
+		if r.Kind != "check" || r.Method != dnsmgr.MethodStandard || r.Standard != "" || r.TCPOnly != "" {
+			t.Fatalf("trials of another method must not be carried into a check: %+v", r)
+		}
+	})
+
+	t.Run("trials_cleared_on_reconnect", func(t *testing.T) {
+		cl, _, _ := newClient(t, dnsmgr.MethodTCPOnly)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		cl.endDNSSession()
+		cl.beginDNSSession(true)
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindCheck})
+		r := cl.dnsCheckSnapshot()
+		if r == nil || r.Kind != "check" || r.TCPOnly != "" || r.Standard != "" || r.ChoiceReason != dnsmgr.ChoiceUDPFailed {
+			t.Fatalf("a new connection must not show the previous connection's trials: %+v", r)
+		}
+	})
+
+	t.Run("failed_reapply_trials_not_carried", func(t *testing.T) {
+		cl, mock, _ := newClient(t, dnsmgr.MethodStandard)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		mock.amu.Lock()
+		mock.failReason = dnsmgr.ReasonLocalFailed
+		mock.amu.Unlock()
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindReapply, expectedVersion: 1})
+		if r := cl.dnsCheckSnapshot(); r.Kind != "reapply" || r.Reason != dnsmgr.ReasonLocalFailed || r.TCPOnly != dnsmgr.ReasonLocalFailed {
+			t.Fatalf("failed reapply report = %+v", r)
+		}
+		mock.amu.Lock()
+		mock.failReason = ""
+		mock.amu.Unlock()
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindCheck})
+		r := cl.dnsCheckSnapshot()
+		if r.Kind != "check" || r.Method != dnsmgr.MethodStandard || r.ChoiceReason != dnsmgr.ChoiceUDPOK || r.Standard != "ok" || r.TCPOnly != "" {
+			t.Fatalf("a check must carry the trials that produced the method in use, not the failed reapply's: %+v", r)
 		}
 	})
 

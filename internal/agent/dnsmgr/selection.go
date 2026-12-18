@@ -502,9 +502,10 @@ func (m *UnboundHostManager) tryCandidate(ctx context.Context, st *autoState, ba
 	}
 
 	if !(st.loaded != nil && bytes.Equal(st.loaded, a.content) && m.IsAlive(cfgCtx)) {
+		firstTakeover := !st.snap.existed && !st.reloaded
 		st.reloaded = true
 		st.loaded = nil
-		if err := m.reloadOrStartLocked(cfgCtx); err != nil {
+		if err := m.loadConfigLocked(cfgCtx, firstTakeover); err != nil {
 			a.reason, a.err = canceledReason(ctx, ReasonReloadFailed), err
 			return a
 		}

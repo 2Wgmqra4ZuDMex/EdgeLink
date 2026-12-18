@@ -37,6 +37,7 @@ type fakeUnbound struct {
 	running            string
 	reloads            []string // method of each loaded config: standard / tcp_only
 	reloadFailAt       map[int]bool
+	verbs              []string // systemctl reload/restart/start in order
 	writesSeen         int
 	checkTargets       []string
 	unknown            map[string]bool
@@ -258,6 +259,7 @@ func (f *fakeUnbound) runCmd(ctx context.Context, env []string, bin string, args
 			}
 			return "", errors.New("inactive")
 		case "reload", "restart", "start":
+			f.verbs = append(f.verbs, args[0])
 			n := len(f.reloads)
 			if f.reloadFailAt[n] {
 				f.reloads = append(f.reloads, "failed")
@@ -1111,6 +1113,110 @@ func TestMergedMainConfig(t *testing.T) {
 		_, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{})
 		if autoReason(err) != ReasonCheckconfFailed {
 			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+// A freshly installed package starts Unbound with its default listeners (for
+// example [::1]:53); a reload keeps those sockets. The first takeover restarts
+// once so only 127.0.0.1:53 remains; later applies, replays and reconnects do not.
+func TestFirstTakeoverRestarts(t *testing.T) {
+	ctx := context.Background()
+	verbs := func(f *fakeUnbound) []string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return append([]string(nil), f.verbs...)
+	}
+
+	t.Run("auto_fresh_install", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		f.installed = false
+		// The package's own start after installation leaves the service active.
+		inner := f.runCmd
+		m := f.manager()
+		m.runCmd = func(ctx context.Context, env []string, bin string, args ...string) (string, error) {
+			out, err := inner(ctx, env, bin, args...)
+			if filepath.Base(bin) == "systemctl" && len(args) > 0 && args[0] == "enable" {
+				f.mu.Lock()
+				f.alive = true
+				f.mu.Unlock()
+			}
+			return out, err
+		}
+		desired := desiredTemplate(fakeTemplate)
+		first, err := m.ApplyAuto(ctx, desired, Selection{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "restart" {
+			t.Fatalf("first takeover of a running package must restart once, got %q", got)
+		}
+		if _, err := m.ApplyAuto(ctx, desired, *first.Selected); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "restart" {
+			t.Fatalf("a replay must not reload or restart, got %q", got)
+		}
+		if _, err := m.ApplyAuto(ctx, desiredTemplate(fakeTemplate+"  verbosity: 2\n"), *first.Selected); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "restart,reload" {
+			t.Fatalf("later applies keep reloading, got %q", got)
+		}
+	})
+
+	t.Run("auto_previous_failed_attempt", func(t *testing.T) {
+		// Package installed and running by default config, no managed file
+		// (an earlier attempt was rolled back): still the first takeover.
+		f := newFakeUnbound(t)
+		f.alive = true
+		if _, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "restart" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("auto_not_running_starts", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		if _, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "start" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("auto_existing_managed_file_reloads", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		f.writeManaged("# prior\nserver:\n  interface: 127.0.0.1\n")
+		f.alive = true
+		if _, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "reload" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("legacy_apply_first_takeover", func(t *testing.T) {
+		f := newFakeUnbound(t)
+		f.alive = true
+		m := f.manager()
+		m.probeFunc = func(context.Context) error { return nil }
+		d := desiredTemplate(fakeTemplate)
+		if _, err := m.Apply(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "restart" {
+			t.Fatalf("legacy first takeover: got %q", got)
+		}
+		if _, err := m.Apply(ctx, desiredTemplate(fakeTemplate+"  verbosity: 2\n")); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(verbs(f), ","); got != "restart,reload" {
+			t.Fatalf("legacy later apply: got %q", got)
 		}
 	})
 }

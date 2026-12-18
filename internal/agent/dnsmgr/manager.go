@@ -273,7 +273,7 @@ func (m *UnboundHostManager) Apply(ctx context.Context, desired *protocol.Desire
 		return ApplyOutcome{RolledBack: true}, &RollbackError{Cause: err, RollbackErr: rbErr}
 	}
 
-	if err := m.reloadOrStartLocked(ctx); err != nil {
+	if err := m.loadConfigLocked(ctx, !snap.existed); err != nil {
 		rbErr := snap.restore()
 		if wasAlive {
 			if rrErr := m.reloadOrStartLocked(ctx); rrErr != nil {
@@ -462,12 +462,26 @@ func (m *UnboundHostManager) checkMainConf(ctx context.Context) (string, error) 
 }
 
 func (m *UnboundHostManager) reloadOrStartLocked(ctx context.Context) error {
+	return m.loadConfigLocked(ctx, false)
+}
+
+// loadConfigLocked reloads (or starts) Unbound. firstTakeover restarts a
+// running service instead: a package-started Unbound keeps its default
+// listeners (such as [::1]:53) across a reload, so the first load of the
+// managed file restarts once to leave only the configured 127.0.0.1:53.
+func (m *UnboundHostManager) loadConfigLocked(ctx context.Context, firstTakeover bool) error {
 	var errs []string
 
 	if m.goos == "linux" {
 		if sysBin, err := m.lookPath("systemctl"); err == nil && strings.TrimSpace(sysBin) != "" {
 			_, activeErr := m.runCmd(ctx, nil, sysBin, "is-active", "--quiet", "unbound")
-			if activeErr == nil {
+			if activeErr == nil && firstTakeover {
+				out, rerr := m.runCmd(ctx, nil, sysBin, "restart", "unbound")
+				if rerr == nil {
+					return nil
+				}
+				errs = append(errs, fmt.Sprintf("systemctl restart unbound failed: %v (%s)", rerr, strings.TrimSpace(out)))
+			} else if activeErr == nil {
 				out, rerr := m.runCmd(ctx, nil, sysBin, "reload", "unbound")
 				if rerr == nil {
 					return nil

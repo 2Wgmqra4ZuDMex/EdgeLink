@@ -363,7 +363,10 @@ export function MachinesPage() {
             ? `${machine.name} 已受理再检测，结果将在下一次心跳后刷新`
             : `${machine.name} 已受理重新应用 DNS，结果将在下一次心跳后刷新`,
         );
+        // 检测最多约 10 秒（重新应用更久），结果随心跳（约 15 秒一次）上报：
+        // 先在约一个心跳后刷新，再在两个半心跳后补刷一次。
         window.setTimeout(() => void loadMachines(), 16000);
+        window.setTimeout(() => void loadMachines(), 40000);
       } else {
         toast.error(res.message || `${machine.name} 未受理该指令`);
       }

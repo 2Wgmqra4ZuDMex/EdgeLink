@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dnsActionAvailability, formatDNSCheck } from "../dns-check.ts";
+import { dnsActionAvailability, formatDNSCheck, formatDNSResult } from "../dns-check.ts";
 import type { DNSCheckView, Machine } from "../../types/api.ts";
 
 const TCP_HINT = "部分域名第一次解析可能较慢或超时";
@@ -137,6 +137,38 @@ test("DNS check presentation: unknown codes are never echoed", () => {
   for (const text of [p.label, p.method, p.choice, p.detail]) {
     assert.doesNotMatch(text, /weird|script|evil|magic/);
   }
+});
+
+test("DNS check presentation: restored or unpersisted results never read as a pass", () => {
+  const restored = formatDNSCheck(
+    machine({ kind: "apply", version: 4, reason: "apply_failed", standard: "ok", local: "ok", passed: 2, state: "unavailable" }),
+  );
+  assert.doesNotMatch(restored.label, /通过/);
+  assert.equal(restored.label, "整机未切换，已恢复原 DNS");
+  const unsaved = formatDNSCheck(
+    machine({ kind: "reapply", reason: "state_write_failed", local: "ok", passed: 2, state: "unavailable" }),
+  );
+  assert.doesNotMatch(unsaved.label, /通过/);
+  assert.equal(unsaved.label, "本机记录未保存，未启用");
+  // Any future non-available state with passing samples is still not shown as a pass.
+  const odd = formatDNSCheck(machine({ reason: "local_failed", local: "ok", passed: 2, state: "unavailable" }));
+  assert.doesNotMatch(odd.label, /通过/);
+});
+
+test("DNS result codes are mapped, unknown codes are not echoed", () => {
+  assert.equal(formatDNSResult("timeout"), "超时");
+  assert.equal(formatDNSResult("paths_failed"), "对外预检未通过");
+  assert.equal(formatDNSResult(undefined), "未检测");
+  assert.equal(formatDNSResult("evil<code>"), "未知原因");
+});
+
+test("DNS check presentation: an edge without automatic selection shows no sample details", () => {
+  const p = formatDNSCheck(
+    machine({ auto_supported: false, state: "unchecked", status_reason: "unsupported", method: "tcp_only", local: "ok", passed: 2, detail: "slow" }),
+  );
+  assert.match(p.detail, /自动选择不可用/);
+  assert.doesNotMatch(p.detail, /TCP|样本|5 秒/);
+  assert.equal(p.method, "—");
 });
 
 test("DNS actions are disabled unless verifiable on this connection", () => {

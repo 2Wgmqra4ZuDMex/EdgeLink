@@ -40,7 +40,12 @@ const STAGE_LABELS: Record<string, string> = {
   reload_failed: "重载失败",
   rollback_failed: "恢复失败",
   canceled: "已取消",
+  apply_failed: "整机未切换，已恢复原 DNS",
+  state_write_failed: "本机记录未保存，未启用",
 };
+
+/** 非可用状态下仍像「通过」的标签一律改成这个。 */
+const NOT_ENABLED_LABEL = "未启用";
 
 const RESULT_LABELS: Record<string, string> = {
   ok: "正常",
@@ -161,6 +166,10 @@ export function formatDNSCheck(machine: Machine): DNSCheckPresentation {
   let label = "未检测";
   if (view.state !== "unchecked") {
     label = STAGE_LABELS[view.reason ?? ""] ?? sampleLabel(view);
+    // 只有「可用」才能显示为通过；其他状态绝不读起来像成功。
+    if (view.state !== "available" && label.includes("通过") && !label.includes("未通过")) {
+      label = NOT_ENABLED_LABEL;
+    }
   }
   return { label, method, choice, detail };
 }

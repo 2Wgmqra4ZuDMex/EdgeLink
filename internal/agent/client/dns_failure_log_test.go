@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -160,6 +161,145 @@ func TestClient_DNSAutoFailureLoggedLocally(t *testing.T) {
 		lines = buf2.lines()
 		if len(lines) != 1 || !strings.Contains(lines[0], "reason=rollback_failed") || !strings.Contains(lines[0], "exit status 1") {
 			t.Fatalf("a failed DNS restore must be logged: %q", lines)
+		}
+	})
+
+	t.Run("repeat_window_follows_the_clock", func(t *testing.T) {
+		cl, mock, buf := newClient(t)
+		now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+		cl.now = func() time.Time { return now }
+		mock.failReason = dnsmgr.ReasonInstallFailed
+		mock.failCause = cause
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		now = now.Add(59 * time.Minute)
+		applyDNSFrame(t, cl, singboxFrame(2, dnsTestDesired(dnsTestTemplate), "a"))
+		now = now.Add(2 * time.Minute) // 61 minutes after the full line
+		applyDNSFrame(t, cl, singboxFrame(3, dnsTestDesired(dnsTestTemplate), "a"))
+		lines := buf.lines()
+		if len(lines) != 3 {
+			t.Fatalf("lines = %q", lines)
+		}
+		if !strings.Contains(lines[0], fetchURL) || !strings.Contains(lines[1], "same cause as logged at 2026-12-19T10:00:00Z") ||
+			strings.Contains(lines[1], "404") || !strings.Contains(lines[2], fetchURL) {
+			t.Fatalf("within an hour a short line, after an hour the full cause again: %q", lines)
+		}
+	})
+
+	t.Run("apt_404_from_another_mirror_address_is_the_same_failure", func(t *testing.T) {
+		// Real apt-get output (Debian 12 apt, local flat mirror whose index lists
+		// unbound but which serves only dns-root-data), captured from two rounds
+		// whose mirror answered from different addresses; the second also shows
+		// a different transfer rate.
+		real404 := func(ip, rate string) error {
+			out := strings.Join([]string{
+				"Reading package lists...", "Building dependency tree...", "Reading state information...",
+				"The following additional packages will be installed:", "  libunbound8 unbound-anchor",
+				"The following NEW packages will be installed:", "  dns-root-data libunbound8 unbound unbound-anchor",
+				"0 upgraded, 4 newly installed, 0 to remove and 0 not upgraded.", "Need to get 1566 kB of archives.",
+				"After this operation, 0 B of additional disk space will be used.",
+				"Get:1 http://security.debian.org/debian-security bullseye-security/main amd64 dns-root-data all 2024071801~deb11u1 [7312 B]",
+				"Err:2 http://security.debian.org/debian-security bullseye-security/main amd64 libunbound8 amd64 1.13.1-1+deb11u7",
+				"  404  Not Found [IP: " + ip + " 80]",
+				"Err:3 http://security.debian.org/debian-security bullseye-security/main amd64 unbound amd64 1.13.1-1+deb11u7",
+				"  404  Not Found [IP: " + ip + " 80]",
+				"Fetched 7312 B in 0s (" + rate + ")",
+				"E: Failed to fetch http://security.debian.org/debian-security/pool/updates/main/u/unbound/libunbound8_1.13.1-1%2bdeb11u7_amd64.deb  404  Not Found [IP: " + ip + " 80]",
+				"E: Failed to fetch http://security.debian.org/debian-security/pool/updates/main/u/unbound/unbound_1.13.1-1%2bdeb11u7_amd64.deb  404  Not Found [IP: " + ip + " 80]",
+				"E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+			}, "\n")
+			return errors.New("apt-get install -y --no-install-recommends unbound dns-root-data failed: exit status 100 (" + out + ")")
+		}
+		cl, mock, buf := newClient(t)
+		mock.failReason = dnsmgr.ReasonInstallFailed
+		mock.failCause = real404("151.101.2.132", "0 B/s")
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		mock.amu.Lock()
+		mock.failCause = real404("2a04:4e42:8e::644", "36.5 kB/s")
+		mock.amu.Unlock()
+		applyDNSFrame(t, cl, singboxFrame(2, dnsTestDesired(dnsTestTemplate), "a"))
+		lines := buf.lines()
+		if len(lines) != 2 || !strings.Contains(lines[0], "151.101.2.132") || strings.Contains(lines[1], "404") ||
+			!strings.Contains(lines[1], "same cause") {
+			t.Fatalf("an apt 404 that differs only in mirror address and rate must log one full line: %q", lines)
+		}
+		// A different apt failure with the same reason code is logged in full.
+		mock.amu.Lock()
+		mock.failCause = errors.New("apt-get install -y --no-install-recommends unbound dns-root-data failed: exit status 100 (Reading package lists...\nE: Unable to locate package unbound)")
+		mock.amu.Unlock()
+		applyDNSFrame(t, cl, singboxFrame(3, dnsTestDesired(dnsTestTemplate), "a"))
+		lines = buf.lines()
+		if len(lines) != 3 || !strings.Contains(lines[2], "Unable to locate package unbound") {
+			t.Fatalf("a different cause must be logged in full: %q", lines)
+		}
+	})
+
+	t.Run("control_and_separator_characters_become_spaces", func(t *testing.T) {
+		got := oneLineLog("a\u0085b\u2028c\u2029d\u009be\tf\x00g\x7fh\r\ni")
+		if got != "a b c d e f g h | i" {
+			t.Fatalf("oneLineLog = %q", got)
+		}
+		cl, mock, buf := newClient(t)
+		mock.failReason = dnsmgr.ReasonReloadFailed
+		mock.failCause = errors.New("x\u2028y\u0085z")
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		lines := buf.lines()
+		if len(lines) != 1 || !strings.Contains(lines[0], "x y z") || strings.ContainsAny(lines[0], "\u2028\u2029\u0085") {
+			t.Fatalf("log line = %q", lines)
+		}
+	})
+
+	t.Run("reapply_unreadable_base_logged", func(t *testing.T) {
+		cl, mock, buf := newClient(t)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		mock.amu.Lock()
+		mock.fileSHA = "drifted"
+		mock.amu.Unlock()
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindReapply, expectedVersion: 1})
+		lines := buf.lines()
+		if len(lines) != 1 || !strings.Contains(lines[0], "reapply v1 failed: reason=config_conflict") || !strings.Contains(lines[0], "cause: no base") {
+			t.Fatalf("an unreadable base on reapply must be logged: %q", lines)
+		}
+	})
+
+	t.Run("reapply_undone_after_cancel_restore_failure_logged", func(t *testing.T) {
+		cl, mock, buf := newClient(t)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		release, started := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		mock.amu.Lock()
+		mock.method = dnsmgr.MethodTCPOnly
+		mock.blockNext, mock.started, mock.successOnCancel = release, started, true
+		mock.restoreErr = errors.New("restore after cancel: unbound reload failed")
+		mock.amu.Unlock()
+		done := make(chan struct{})
+		go func() { defer close(done); cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindReapply, expectedVersion: 1}) }()
+		<-started
+		cl.invalidateDNSChecks()
+		<-done
+		lines := buf.lines()
+		if len(lines) != 1 || !strings.Contains(lines[0], "reapply v1 failed: reason=rollback_failed") ||
+			!strings.Contains(lines[0], "rollback: restore after cancel: unbound reload failed") {
+			t.Fatalf("a failed restore of a cancelled reapply must be logged: %q", lines)
+		}
+	})
+
+	t.Run("reapply_unsaved_restore_failure_logged", func(t *testing.T) {
+		cl, mock, buf := newClient(t)
+		applyDNSFrame(t, cl, singboxFrame(1, dnsTestDesired(dnsTestTemplate), "a"))
+		mock.amu.Lock()
+		mock.method = dnsmgr.MethodTCPOnly
+		mock.restoreErr = errors.New("restore after unsaved reapply: read-only file system")
+		mock.amu.Unlock()
+		blocker := filepath.Join(filepath.Dir(cl.statePath), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cl.statePath = filepath.Join(blocker, "state.json")
+		cl.runDNSJob(t.Context(), dnsJob{kind: dnsKindReapply, expectedVersion: 1})
+		lines := buf.lines()
+		if len(lines) != 1 || !strings.Contains(lines[0], "reapply v1 failed: reason=rollback_failed") ||
+			!strings.Contains(lines[0], "rollback: restore after unsaved reapply: read-only file system") {
+			t.Fatalf("a failed restore after an unsaved reapply must be logged: %q", lines)
 		}
 	})
 

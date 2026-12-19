@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"edgelink/internal/agent/dnsmgr"
@@ -352,16 +354,19 @@ func (c *Client) logDNSAutoFailure(kind string, version int64, err error) {
 	if reason == dnsmgr.ReasonCanceled && rollback == nil {
 		return // pre-empted or disconnected, not a failure to look into
 	}
+	var causeText, rollbackText string
 	detail := "cause: -"
 	if cause != nil {
-		detail = "cause: " + oneLineLog(cause.Error())
+		causeText = cause.Error()
+		detail = "cause: " + oneLineLog(causeText)
 	}
 	if rollback != nil {
-		detail += "; rollback: " + oneLineLog(rollback.Error())
+		rollbackText = rollback.Error()
+		detail += "; rollback: " + oneLineLog(rollbackText)
 	}
 	detail = capLogText(detail, dnsFailureLogMax, dnsFailureLogHead)
 
-	key := reason + "\x00" + detail
+	key := dnsFailureLogKey(reason, causeText, rollbackText)
 	now := c.now()
 	c.dnsMu.Lock()
 	last := c.dnsFailLog
@@ -381,16 +386,64 @@ func (c *Client) logDNSAutoFailure(kind string, version int64, err error) {
 	c.logf("client: dns auto-select %s v%d failed: reason=%s %s", kind, version, reason, detail)
 }
 
-// oneLineLog joins non-empty lines with " | " and drops control characters.
+// logVolatile matches runs of hex digits, dots and colons that contain a
+// digit: addresses (IPv4/IPv6), sizes, rates, durations, versions, PIDs and
+// timestamps.
+var logVolatile = regexp.MustCompile(`[0-9A-Fa-f.:]*[0-9][0-9A-Fa-f.:]*`)
+
+// dnsFailureLogKey decides which failures count as the same for the repeat
+// window. It compares the reason code and, for the cause and the rollback
+// error, only the first line (the command that failed) and the first error
+// line ("E: …" from apt, "… error: …" from unbound-checkconf and others), with
+// every number-like run masked. Progress, sizes, rates, the mirror address and
+// timestamp prefixes therefore do not make a repeat look new; a different
+// error does.
+func dnsFailureLogKey(reason, cause, rollback string) string {
+	return reason + "\x00" + failureKeyPart(cause) + "\x00" + failureKeyPart(rollback)
+}
+
+func failureKeyPart(text string) string {
+	var lines []string
+	for _, l := range strings.Split(oneLineLogLines(text), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	errLine := ""
+	for _, l := range lines {
+		if strings.HasPrefix(l, "E:") || strings.Contains(strings.ToLower(l), "error:") {
+			errLine = l
+			break
+		}
+	}
+	if errLine == "" {
+		errLine = strings.Join(lines[1:], "\n")
+	}
+	return logVolatile.ReplaceAllString(lines[0]+"\n"+errLine, "#")
+}
+
+// oneLineLogLines cleans control characters like oneLineLog but keeps the
+// line structure.
+func oneLineLogLines(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' {
+			return r
+		}
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// oneLineLog joins non-empty lines with " | " and turns C0/C1 control
+// characters and the Unicode line and paragraph separators into spaces.
 func oneLineLog(s string) string {
 	var parts []string
-	for _, l := range strings.Split(s, "\n") {
-		l = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return ' '
-			}
-			return r
-		}, l)
+	for _, l := range strings.Split(oneLineLogLines(s), "\n") {
 		if l = strings.TrimSpace(l); l != "" {
 			parts = append(parts, l)
 		}

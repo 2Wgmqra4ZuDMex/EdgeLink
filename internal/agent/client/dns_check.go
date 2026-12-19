@@ -3,9 +3,11 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"edgelink/internal/agent/dnsmgr"
 	"edgelink/internal/pkg/protocol"
@@ -317,6 +319,103 @@ func autoErrReason(err error) (string, bool) {
 	return dnsmgr.ReasonConfigConflict, false
 }
 
+const (
+	// A failure's local log line is capped; a long cause keeps its head and
+	// its tail (apt prints the failing URLs last).
+	dnsFailureLogMax  = 2048
+	dnsFailureLogHead = 512
+	// The same reason and cause within this window logs one short line.
+	dnsFailureLogRepeatWindow = time.Hour
+)
+
+// dnsFailureLogState remembers the last fully logged failure.
+type dnsFailureLogState struct {
+	key     string
+	at      time.Time
+	repeats int
+}
+
+// logDNSAutoFailure writes why automatic selection failed (the cause and, if
+// any, the rollback error) to this Edge Node's own log. The Center Node only
+// ever gets the reason code. One line per failure, bounded; a repeat of the
+// same failure within an hour is a short line without the output.
+func (c *Client) logDNSAutoFailure(kind string, version int64, err error) {
+	if err == nil {
+		return
+	}
+	reason, _ := autoErrReason(err)
+	var cause, rollback error = err, nil
+	var ae *dnsmgr.AutoError
+	if errors.As(err, &ae) {
+		cause, rollback = ae.Cause, ae.RollbackErr
+	}
+	if reason == dnsmgr.ReasonCanceled && rollback == nil {
+		return // pre-empted or disconnected, not a failure to look into
+	}
+	detail := "cause: -"
+	if cause != nil {
+		detail = "cause: " + oneLineLog(cause.Error())
+	}
+	if rollback != nil {
+		detail += "; rollback: " + oneLineLog(rollback.Error())
+	}
+	detail = capLogText(detail, dnsFailureLogMax, dnsFailureLogHead)
+
+	key := reason + "\x00" + detail
+	now := c.now()
+	c.dnsMu.Lock()
+	last := c.dnsFailLog
+	repeat := last.key == key && now.Sub(last.at) < dnsFailureLogRepeatWindow
+	if repeat {
+		c.dnsFailLog.repeats++
+		last = c.dnsFailLog
+	} else {
+		c.dnsFailLog = dnsFailureLogState{key: key, at: now}
+	}
+	c.dnsMu.Unlock()
+	if repeat {
+		c.logf("client: dns auto-select %s v%d failed: reason=%s (same cause as logged at %s, repeat %d)",
+			kind, version, reason, last.at.Format(time.RFC3339), last.repeats)
+		return
+	}
+	c.logf("client: dns auto-select %s v%d failed: reason=%s %s", kind, version, reason, detail)
+}
+
+// oneLineLog joins non-empty lines with " | " and drops control characters.
+func oneLineLog(s string) string {
+	var parts []string
+	for _, l := range strings.Split(s, "\n") {
+		l = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return ' '
+			}
+			return r
+		}, l)
+		if l = strings.TrimSpace(l); l != "" {
+			parts = append(parts, l)
+		}
+	}
+	return strings.Join(parts, " | ")
+}
+
+// capLogText keeps at most max bytes: the first head bytes and the tail, cut
+// on UTF-8 boundaries, with the omitted size in between.
+func capLogText(s string, max, head int) string {
+	if len(s) <= max {
+		return s
+	}
+	h := head
+	for h > 0 && !utf8.RuneStart(s[h]) {
+		h--
+	}
+	tail := max - head
+	t := len(s) - tail
+	for t < len(s) && !utf8.RuneStart(s[t]) {
+		t++
+	}
+	return s[:h] + fmt.Sprintf(" …[%d bytes omitted]… ", t-h) + s[t:]
+}
+
 type dnsFailure struct {
 	machineID string
 	baseSHA   string
@@ -375,6 +474,7 @@ func (c *Client) applyDNSAuto(ctx context.Context, payload protocol.SyncDesiredS
 	out, err := c.dnsAuto.ApplyAuto(ctx, payload.DNS, selectionFromRecord(prevRec))
 	dur := time.Since(start).Milliseconds()
 	if err != nil {
+		c.logDNSAutoFailure(dnsKindApply, payload.DesiredVersion, err)
 		reason, rollbackFailed := autoErrReason(err)
 		status := "failed"
 		if out.RolledBack && !rollbackFailed {
@@ -449,6 +549,7 @@ func (c *Client) compensateDNS(ctx context.Context, st *dnsAutoStep, steps map[s
 	start := time.Now()
 	var rep *protocol.DNSCheckReport
 	if err := st.restore(ctx); err != nil {
+		c.logDNSAutoFailure(dnsKindApply, version, &dnsmgr.AutoError{Reason: dnsmgr.ReasonRollbackFailed, RollbackErr: err})
 		step.Status = "failed"
 		step.Error = "dns rollback failed"
 		c.markDNSUnknown()
@@ -722,12 +823,14 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 	}
 	base, err := c.dnsAuto.ReadBase(sel)
 	if err != nil {
+		c.logDNSAutoFailure(dnsKindReapply, version, &dnsmgr.AutoError{Reason: dnsmgr.ReasonConfigConflict, Cause: err})
 		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, reportMethod(prev), nil, dnsmgr.ReasonConfigConflict))
 		return
 	}
 	out, err := c.dnsAuto.ApplyAuto(ctx, base, dnsmgr.Selection{})
 	restoreCtx := context.WithoutCancel(ctx)
 	if err != nil {
+		c.logDNSAutoFailure(dnsKindReapply, version, err)
 		reason, rollbackFailed := autoErrReason(err)
 		method := reportMethod(prev)
 		check := out.Check
@@ -751,6 +854,7 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 		if out.Restore != nil {
 			if rerr := out.Restore(restoreCtx); rerr != nil {
 				c.markDNSUnknown()
+				c.logDNSAutoFailure(dnsKindReapply, version, &dnsmgr.AutoError{Reason: dnsmgr.ReasonRollbackFailed, RollbackErr: rerr})
 				c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, dnsmgr.MethodUnknown, nil, dnsmgr.ReasonRollbackFailed))
 				return
 			}
@@ -783,6 +887,7 @@ func (c *Client) runDNSReapply(ctx context.Context, job dnsJob) {
 			if rerr := out.Restore(restoreCtx); rerr != nil {
 				method = dnsmgr.MethodUnknown
 				c.markDNSUnknown()
+				c.logDNSAutoFailure(dnsKindReapply, version, &dnsmgr.AutoError{Reason: dnsmgr.ReasonRollbackFailed, RollbackErr: rerr})
 			}
 		}
 		c.publishDNSReport(session, 0, buildDNSReport(dnsKindReapply, version, prev, method, out.Check, dnsmgr.ReasonStateWriteFailed))

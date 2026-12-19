@@ -166,6 +166,7 @@ type Client struct {
 	dnsJobCancel    context.CancelFunc
 	dnsJobDone      chan struct{}
 	dnsLastTrial    dnsTrial
+	dnsFailLog      dnsFailureLogState
 	dnsLastApplyAt  time.Time
 	dnsCompatLogged bool
 	dnsInterval     time.Duration

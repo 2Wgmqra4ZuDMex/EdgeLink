@@ -26,6 +26,7 @@ type autoDNSMock struct {
 	applied     []string
 	omitted     []string
 	failReason  string
+	failCause   error
 	rollbackErr error
 	restoreErr  error
 	fileSHA     string
@@ -112,7 +113,7 @@ func (m *autoDNSMock) ApplyAuto(ctx context.Context, desired *protocol.DesiredDN
 	if m.failReason != "" {
 		check := &dnsmgr.Check{Paths: dnsmgr.Paths{UDP: "timeout", TCP: "ok"}, TCPOnly: dnsmgr.ReasonLocalFailed, Reason: m.failReason,
 			Local: dnsmgr.SampleResult{Status: "failed", Passed: 0, Total: 2, Detail: "servfail"}}
-		return dnsmgr.ApplyOutcome{RolledBack: true, Check: check}, &dnsmgr.AutoError{Reason: m.failReason, RollbackErr: m.rollbackErr}
+		return dnsmgr.ApplyOutcome{RolledBack: true, Check: check}, &dnsmgr.AutoError{Reason: m.failReason, Cause: m.failCause, RollbackErr: m.rollbackErr}
 	}
 	base := shaHex([]byte(desired.ConfigText))
 	if prev.BaseSHA == base && prev.Managed() && prev.EffectiveSHA == m.fileSHA {

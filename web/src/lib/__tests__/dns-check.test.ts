@@ -318,6 +318,36 @@ test("DNS check presentation: TCP-only after a failed standard trial suggests re
   }
 });
 
+test("DNS check presentation: failures whose cause is logged point to the Edge Node log", () => {
+  const LOG = /具体原因已记录在这台边缘服务器的边缘节点日志里/;
+  for (const [kind, reason, method] of [
+    ["apply", "install_failed", "none"],
+    ["apply", "checkconf_failed", "standard"],
+    ["apply", "reload_failed", "standard"],
+    ["apply", "paths_failed", "none"],
+    ["apply", "rollback_failed", "unknown"],
+    ["apply", "state_write_failed", "standard"],
+    ["reapply", "local_failed", "tcp_only"],
+    ["reapply", "config_conflict", "standard"],
+  ] as const) {
+    const p = formatDNSCheck(machine({ kind, reason, method, local: "unchecked", passed: 0, state: "unavailable" }));
+    assert.match(p.detail, LOG, `${kind}/${reason}`);
+    assert.doesNotMatch(p.detail, /journalctl|docker logs/, "no fixed command");
+  }
+  // No pointer where nothing was logged or the failure is not about DNS itself.
+  for (const [kind, reason] of [
+    ["apply", "apply_failed"],
+    ["reapply", "reapply_preempted"],
+    ["apply", "canceled"],
+    ["check", "local_failed"],
+    ["apply", ""],
+  ] as const) {
+    const p = formatDNSCheck(machine({ kind, reason, local: "failed", passed: 0, state: "unavailable" }));
+    assert.doesNotMatch(p.detail, LOG, `${kind}/${reason}`);
+  }
+  assert.doesNotMatch(formatDNSCheck(machine({ kind: "apply", reason: "install_failed" }, { dns_mode: "system" })).detail, LOG);
+});
+
 test("DNS control refusals are shown in Chinese", () => {
   assert.equal(formatDNSControlFailure("reload_dns", "dns busy", "x"), "边缘节点正在重新应用 DNS，请稍后再试");
   assert.equal(formatDNSControlFailure("check_dns", "dns busy", "x"), "边缘节点正在检测或重新应用 DNS，请稍后再试");

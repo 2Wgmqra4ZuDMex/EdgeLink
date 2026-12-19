@@ -324,22 +324,26 @@ test("DNS check presentation: failures whose cause is logged point to the Edge N
     ["apply", "install_failed", "none"],
     ["apply", "checkconf_failed", "standard"],
     ["apply", "reload_failed", "standard"],
-    ["apply", "paths_failed", "none"],
     ["apply", "rollback_failed", "unknown"],
     ["apply", "state_write_failed", "standard"],
-    ["reapply", "local_failed", "tcp_only"],
+    ["reapply", "config_write_failed", "tcp_only"],
     ["reapply", "config_conflict", "standard"],
   ] as const) {
     const p = formatDNSCheck(machine({ kind, reason, method, local: "unchecked", passed: 0, state: "unavailable" }));
     assert.match(p.detail, LOG, `${kind}/${reason}`);
     assert.doesNotMatch(p.detail, /journalctl|docker logs/, "no fixed command");
   }
-  // No pointer where nothing was logged or the failure is not about DNS itself.
+  // No pointer where nothing was logged, the log adds nothing to the panel
+  // (paths and samples are shown above), or the failure is not about DNS itself.
   for (const [kind, reason] of [
+    ["apply", "paths_failed"],
+    ["apply", "local_failed"],
+    ["reapply", "local_failed"],
     ["apply", "apply_failed"],
     ["reapply", "reapply_preempted"],
     ["apply", "canceled"],
     ["check", "local_failed"],
+    ["check", "config_conflict"],
     ["apply", ""],
   ] as const) {
     const p = formatDNSCheck(machine({ kind, reason, local: "failed", passed: 0, state: "unavailable" }));

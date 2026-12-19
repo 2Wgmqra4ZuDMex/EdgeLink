@@ -17,16 +17,15 @@ export const DISCARD_TIMEOUT_MISSING_HINT =
 const SAMPLE_NOTE = "只代表本次样本，可能命中缓存";
 /**
  * 应用 / 重新应用失败时，边缘节点把具体原因（命令输出、回滚错误等）只写进本机日志，
- * 中心节点只收到原因码。这些原因码对应的失败都有本机日志可查。
+ * 中心节点只收到原因码。这些原因码对应的本机日志里有面板上看不到的内容。
+ * paths_failed、local_failed 不在其中：各条通路和样本的结果面板上已经有了。
  */
 const LOCALLY_LOGGED_REASONS = new Set([
-  "paths_failed",
   "install_failed",
   "config_write_failed",
   "config_conflict",
   "checkconf_failed",
   "reload_failed",
-  "local_failed",
   "rollback_failed",
   "state_write_failed",
 ]);

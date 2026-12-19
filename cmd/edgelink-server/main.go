@@ -125,18 +125,19 @@ func main() {
 	}
 
 	apiSrv, err := api.NewServer(st, hub, api.Config{
-		AdminPath:       adminPath,
-		MasterKey:       masterKey,
-		WebFS:           webFS,
-		CertService:     certSvc,
-		AlertService:    alertSvc,
-		HookBus:         hookBus,
+		AdminPath:    adminPath,
+		MasterKey:    masterKey,
+		WebFS:        webFS,
+		CertService:  certSvc,
+		AlertService: alertSvc,
+		HookBus:      hookBus,
 		ReleaseConfig: api.ReleaseConfig{
 			Repo:              firstEnv("RELEASE_REPO", "EDGELINK_RELEASE_REPO"),
 			ReleaseAPIBaseURL: firstEnv("RELEASE_API_BASE_URL", "EDGELINK_RELEASE_API_BASE_URL"),
 		},
 		CookieSecure:    cookieSecure,
 		SubProfileTitle: subProfileTitle,
+		Version:         version,
 	})
 	if err != nil {
 		_ = hub.Close()

@@ -9,15 +9,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import {
   InputGroup,
   InputGroupAddon,
   InputGroupInput,
 } from "@/components/ui/input-group";
-import { Textarea } from "@/components/ui/textarea";
 import { CopyButton } from "@/components/shared/copy-button";
-import { buildInstallAgentCommand } from "@/lib/admin-path";
+import { AgentInstallCommandField } from "@/components/machines/agent-install-command-field";
+import { resolveAgentInstallView } from "@/lib/agent-install";
 import type { CreateMachineResponse } from "@/types/api";
 
 interface MachineInstallDialogProps {
@@ -30,7 +30,13 @@ export function MachineInstallDialog({
   onClose,
 }: MachineInstallDialogProps) {
   const token = created ? created.machine_token || created.token : "";
-  const installCmd = created ? buildInstallAgentCommand(token) : "";
+  const installView = resolveAgentInstallView({
+    installCommand: created?.install_command,
+    agentInstall: created?.agent_install,
+    token,
+    origin: typeof window !== "undefined" ? window.location.origin : "",
+  });
+  const installCmd = installView.command;
 
   return (
     <Dialog
@@ -74,21 +80,7 @@ export function MachineInstallDialog({
               </InputGroup>
             </Field>
 
-            <Field>
-              <FieldLabel htmlFor="machine-install-cmd">裸机安装命令 (scripts/install-agent.sh)</FieldLabel>
-              <Textarea
-                id="machine-install-cmd"
-                value={installCmd}
-                readOnly
-                rows={3}
-                className="font-mono text-xs"
-              />
-              <FieldDescription>
-                默认基于隐身策略，中心节点不公开提供二进制下载；如需指定下载地址或离线二进制，请追加{" "}
-                <code className="font-mono">--bin-url &lt;AGENT_BIN_URL&gt;</code> 或{" "}
-                <code className="font-mono">--local-bin /path/to/edgelink-agent</code>。
-              </FieldDescription>
-            </Field>
+            <AgentInstallCommandField id="machine-install-cmd" view={installView} />
           </FieldGroup>
         </div>
 

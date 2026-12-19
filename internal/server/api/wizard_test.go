@@ -673,6 +673,8 @@ func TestWizardProvision_TemplatesValidationRollbackAndAdditiveGroups(t *testing
 		}
 
 		// 2. Provision creates all resources, returns 201 + install_command + machine_token, preserves existing group nodes.
+		srv.cfg.Version = "v0.6.11"
+		payload["server_origin"] = "https://panel.example.com/"
 		provRec := doReq(t, srv, http.MethodPost, "/el-wiz/api/wizard/provision", payload, authHdr)
 		if provRec.Code != http.StatusCreated {
 			t.Fatalf("provision public_nginx_stream_sni = %d: %s", provRec.Code, provRec.Body.String())
@@ -685,6 +687,13 @@ func TestWizardProvision_TemplatesValidationRollbackAndAdditiveGroups(t *testing
 		}
 		if !provResp.MachineIsNew || provResp.MachineToken == "" || !strings.Contains(provResp.InstallCommand, provResp.MachineToken) {
 			t.Fatalf("expected machine_token and install_command, got token=%q cmd=%q", provResp.MachineToken, provResp.InstallCommand)
+		}
+		wantInstall := buildAgentInstallCommand("https://panel.example.com", provResp.MachineToken, newAgentInstallInfo("v0.6.11", defaultReleaseRepo))
+		if provResp.InstallCommand != wantInstall {
+			t.Fatalf("wizard install_command must match the machine dialog one-liner:\n got: %s\nwant: %s", provResp.InstallCommand, wantInstall)
+		}
+		if provResp.AgentInstall == nil || provResp.AgentInstall.ReleaseVersion != "v0.6.11" {
+			t.Fatalf("wizard agent_install = %+v", provResp.AgentInstall)
 		}
 		if provResp.Certificate == nil || provResp.Certificate.Status != "valid" {
 			t.Fatalf("expected valid certificate, got %+v", provResp.Certificate)
@@ -1132,7 +1141,7 @@ func TestWizardProvision_TemplatesValidationRollbackAndAdditiveGroups(t *testing
 
 		var provResp wizardProvisionResponse
 		_ = json.Unmarshal(provRec.Body.Bytes(), &provResp)
-		if provResp.MachineIsNew || provResp.MachineToken != "" || provResp.InstallCommand != "" {
+		if provResp.MachineIsNew || provResp.MachineToken != "" || provResp.InstallCommand != "" || provResp.AgentInstall != nil {
 			t.Fatalf("reused machine must not return machine_token/install_command: %+v", provResp)
 		}
 		if len(provResp.Outbounds) != 1 || len(provResp.RouteRules) != 1 {

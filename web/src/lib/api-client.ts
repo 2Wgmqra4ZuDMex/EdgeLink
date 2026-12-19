@@ -201,6 +201,8 @@ export interface MachinePayload {
   dns_settings_json?: string;
   net_tune_profile?: NetTuneProfile;
   ops_ssh_enabled?: boolean;
+  /** Create only: browser origin used as --server in the install command. */
+  server_origin?: string;
 }
 
 export type {

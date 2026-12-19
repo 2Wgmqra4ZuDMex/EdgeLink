@@ -109,8 +109,3 @@ export function buildSubUrl(subToken: string, format: "clash" | "sing-box" | "ur
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   return `${origin}/sub/${encodeURIComponent(subToken)}?format=${format}`;
 }
-
-export function buildInstallAgentCommand(machineToken: string): string {
-  const origin = typeof window !== "undefined" ? window.location.origin : "https://your-center-server";
-  return `sudo sh install-agent.sh --server ${origin} --token ${machineToken}`;
-}

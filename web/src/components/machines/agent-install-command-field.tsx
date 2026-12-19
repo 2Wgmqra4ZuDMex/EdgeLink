@@ -3,7 +3,7 @@ import { AlertTriangleIcon } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
-import type { AgentInstallView } from "@/lib/agent-install";
+import { manualInstallNotice, type AgentInstallView } from "@/lib/agent-install";
 
 interface AgentInstallCommandFieldProps {
   id: string;
@@ -20,24 +20,7 @@ export function AgentInstallCommandField({ id, view, action }: AgentInstallComma
       <FieldLabel htmlFor={id}>
         {isRelease ? `一键安装命令 (${view.releaseVersion})` : "裸机安装命令 (scripts/install-agent.sh)"}
       </FieldLabel>
-      {isRelease ? null : (
-        <Alert>
-          <AlertTriangleIcon />
-          <AlertTitle>
-            {view.centerVersion
-              ? `中心节点版本 ${view.centerVersion} 不是正式发布版本`
-              : "中心节点版本未知"}
-          </AlertTitle>
-          <AlertDescription>
-            无法确定对应的 GitHub 发布页，因此没有生成一键下载命令。请先把 install-agent.sh
-            放到服务器的当前目录，再执行下方命令；可追加{" "}
-            <code className="font-mono">
-              --github-repo {view.githubRepo || "<OWNER>/<REPO>"} --version &lt;vX.Y.Z&gt; --install-singbox
-            </code>{" "}
-            从指定的发布页安装边缘节点程序和 sing-box。
-          </AlertDescription>
-        </Alert>
-      )}
+      {isRelease ? null : <ManualInstallAlert view={view} />}
       <Textarea
         id={id}
         value={view.command}
@@ -80,5 +63,31 @@ export function AgentInstallCommandField({ id, view, action }: AgentInstallComma
         {action}
       </div>
     </Field>
+  );
+}
+
+function ManualInstallAlert({ view }: { view: AgentInstallView }) {
+  const notice = manualInstallNotice(view);
+  if (!notice) {
+    return null;
+  }
+  return (
+    <Alert>
+      <AlertTriangleIcon />
+      <AlertTitle>{notice.title}</AlertTitle>
+      <AlertDescription>
+        <p>
+          {notice.body.map((part, index) =>
+            part.code ? (
+              <code key={index} className="font-mono">
+                {part.text}
+              </code>
+            ) : (
+              <span key={index}>{part.text}</span>
+            ),
+          )}
+        </p>
+      </AlertDescription>
+    </Alert>
   );
 }

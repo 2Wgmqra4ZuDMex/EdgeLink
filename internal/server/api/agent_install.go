@@ -15,25 +15,53 @@ var (
 )
 
 // agentInstallInfo tells the admin UI which GitHub release the install command
-// downloads. ReleaseVersion is empty unless the Center Node runs a stable
-// release tag, so dev builds never point at a release that does not exist.
+// downloads. ReleaseVersion is set only for a stable release tag and a valid
+// release repository, so the command never points at a release that does not
+// exist. Otherwise ManualReason says why the command is the manual form.
 type agentInstallInfo struct {
 	GitHubRepo     string `json:"github_repo"`
 	ReleaseVersion string `json:"release_version,omitempty"`
 	CenterVersion  string `json:"center_version"`
+	ManualReason   string `json:"manual_reason,omitempty"`
 }
+
+// Manual reasons, checked in this order: a version that cannot be downloaded
+// is reported before the repository, since fixing the repository alone would
+// not give a working command.
+const (
+	manualReasonVersionUnknown     = "version_unknown"
+	manualReasonVersionNotRelease  = "version_not_release"
+	manualReasonInvalidReleaseRepo = "invalid_release_repo"
+)
 
 func newAgentInstallInfo(centerVersion, repo string) agentInstallInfo {
 	info := agentInstallInfo{CenterVersion: strings.TrimSpace(centerVersion)}
 	repo = strings.Trim(strings.TrimSpace(repo), "/")
-	if !githubRepoRe.MatchString(repo) {
-		return info
+	repoOK := isValidGitHubRepo(repo)
+	if repoOK {
+		info.GitHubRepo = repo
 	}
-	info.GitHubRepo = repo
-	if stableReleaseTagRe.MatchString(info.CenterVersion) {
+	switch {
+	case info.CenterVersion == "":
+		info.ManualReason = manualReasonVersionUnknown
+	case !stableReleaseTagRe.MatchString(info.CenterVersion):
+		info.ManualReason = manualReasonVersionNotRelease
+	case !repoOK:
+		info.ManualReason = manualReasonInvalidReleaseRepo
+	default:
 		info.ReleaseVersion = info.CenterVersion
 	}
 	return info
+}
+
+// isValidGitHubRepo accepts owner/name and rejects "." and ".." names, which
+// would turn the release URL into a different path.
+func isValidGitHubRepo(repo string) bool {
+	if !githubRepoRe.MatchString(repo) {
+		return false
+	}
+	_, name, _ := strings.Cut(repo, "/")
+	return name != "." && name != ".."
 }
 
 func (s *Server) agentInstallInfo() agentInstallInfo {

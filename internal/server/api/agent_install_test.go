@@ -52,15 +52,50 @@ func TestAgentInstallInfoOnlyStableReleaseTags(t *testing.T) {
 }
 
 func TestAgentInstallInfoRejectsUnsafeRepo(t *testing.T) {
-	for _, repo := range []string{"", "owner", "owner/repo/extra", "owner/re po", "owner/repo;id", "-owner/repo", "owner/$(id)"} {
+	for _, repo := range []string{"", "owner", "owner/repo/extra", "owner/re po", "owner/repo;id", "-owner/repo", "owner/$(id)", "acme/.", "acme/..", "https://github.com/acme/EdgeLink"} {
 		info := newAgentInstallInfo("v0.6.11", repo)
 		if info.ReleaseVersion != "" || info.GitHubRepo != "" {
 			t.Errorf("repo %q must disable the one-line command, got %+v", repo, info)
 		}
+		if info.ManualReason != manualReasonInvalidReleaseRepo {
+			t.Errorf("repo %q: manual_reason = %q, want %q", repo, info.ManualReason, manualReasonInvalidReleaseRepo)
+		}
+		if got := buildAgentInstallCommand(testInstallOrigin, testInstallToken, info); strings.Contains(got, "github.com") {
+			t.Errorf("repo %q must not produce a release download: %s", repo, got)
+		}
 	}
-	info := newAgentInstallInfo("v0.6.11", "acme-labs/Edge.Link_2")
-	if info.ReleaseVersion != "v0.6.11" || info.GitHubRepo != "acme-labs/Edge.Link_2" {
-		t.Fatalf("valid repo rejected: %+v", info)
+	for _, repo := range []string{"acme-labs/Edge.Link_2", "acme/.github", "acme/..x"} {
+		info := newAgentInstallInfo("v0.6.11", repo)
+		if info.ReleaseVersion != "v0.6.11" || info.GitHubRepo != repo || info.ManualReason != "" {
+			t.Fatalf("valid repo %q rejected: %+v", repo, info)
+		}
+	}
+}
+
+func TestAgentInstallInfoManualReason(t *testing.T) {
+	cases := []struct {
+		name, version, repo, want string
+	}{
+		{"stable release", "v0.6.11", testInstallRepo, ""},
+		{"dev build", "dev", testInstallRepo, manualReasonVersionNotRelease},
+		{"prerelease", "v0.6.11-rc.1", testInstallRepo, manualReasonVersionNotRelease},
+		{"unknown version", "", testInstallRepo, manualReasonVersionUnknown},
+		{"blank version", "   ", testInstallRepo, manualReasonVersionUnknown},
+		{"stable release, repo is a URL", "v0.6.11", "https://github.com/acme/EdgeLink", manualReasonInvalidReleaseRepo},
+		{"stable release, dot segment repo", "v0.6.11", "acme/..", manualReasonInvalidReleaseRepo},
+		// A version that can never be downloaded is reported first; fixing the
+		// repo alone would not give a working command.
+		{"dev build and bad repo", "dev", "acme", manualReasonVersionNotRelease},
+		{"unknown version and bad repo", "", "acme", manualReasonVersionUnknown},
+	}
+	for _, tc := range cases {
+		info := newAgentInstallInfo(tc.version, tc.repo)
+		if info.ManualReason != tc.want {
+			t.Errorf("%s: manual_reason = %q, want %q (%+v)", tc.name, info.ManualReason, tc.want, info)
+		}
+		if (tc.want == "") != (info.ReleaseVersion != "") {
+			t.Errorf("%s: release_version %q must be set only without a manual reason", tc.name, info.ReleaseVersion)
+		}
 	}
 }
 
@@ -319,6 +354,34 @@ func TestCreateMachineDevBuildReturnsManualInstallCommand(t *testing.T) {
 	}
 	if strings.Contains(resp.InstallCommand, "github.com") || resp.AgentInstall.ReleaseVersion != "" || resp.AgentInstall.CenterVersion != "dev" {
 		t.Fatalf("dev build must not point at a release: cmd=%q info=%+v", resp.InstallCommand, resp.AgentInstall)
+	}
+}
+
+func TestCreateMachineInvalidReleaseRepoReportsReason(t *testing.T) {
+	srv, adminTok := newInstallTestServer(t, "v0.6.11", "https://github.com/acme/EdgeLink")
+	rec := doReq(t, srv, http.MethodPost, "/ops_install/api/machines", map[string]any{
+		"name":          "edge-bad-repo",
+		"server_origin": "https://panel.example.com",
+	}, map[string]string{"Authorization": "Bearer " + adminTok})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create machine = %d: %s", rec.Code, rec.Body.String())
+	}
+	var raw struct {
+		InstallCommand string         `json:"install_command"`
+		MachineToken   string         `json:"machine_token"`
+		AgentInstall   map[string]any `json:"agent_install"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if want := "sh install-agent.sh --server https://panel.example.com --token " + raw.MachineToken; raw.InstallCommand != want {
+		t.Fatalf("install_command = %q, want %q", raw.InstallCommand, want)
+	}
+	if raw.AgentInstall["manual_reason"] != "invalid_release_repo" || raw.AgentInstall["center_version"] != "v0.6.11" {
+		t.Fatalf("agent_install = %v", raw.AgentInstall)
+	}
+	if _, ok := raw.AgentInstall["release_version"]; ok {
+		t.Fatalf("release_version must be omitted: %v", raw.AgentInstall)
 	}
 }
 

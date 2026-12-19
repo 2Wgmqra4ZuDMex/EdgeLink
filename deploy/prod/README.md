@@ -87,7 +87,7 @@ curl -fsSL -o install-agent.sh https://github.com/<OWNER>/<REPO>/releases/downlo
 ```
 
 - 非 root 用户先执行 `sudo -i` 再粘贴。
-- 中心节点不是正式发布版本（开发构建、版本未知）时，窗口会如实提示，只给出 `sh install-agent.sh --server … --token …`，需要先自行把 `install-agent.sh` 放到当前目录，并按需追加 `--github-repo`、`--version`、`--install-singbox`。
+- 中心节点不是正式发布版本（开发构建、版本未知），或者发布仓库配置 `RELEASE_REPO` 不是 `owner/repo` 形式（例如误填成 `https://github.com/owner/repo`）时，窗口会如实说明是哪种原因，只给出 `sh install-agent.sh --server … --token …`，需要先自行把 `install-agent.sh` 放到当前目录，并按需追加 `--github-repo`、`--version`、`--install-singbox`。
 - 边缘 VPS 连不上 GitHub 时：在其他电脑从发布页下载 `install-agent.sh`、`edgelink-agent-linux-<架构>`、`sing-box-linux-<架构>`，上传到同一目录后执行 `install -m 0755 sing-box-linux-<架构> /usr/local/bin/sing-box`，再执行 `sh install-agent.sh --server … --token … --local-bin ./edgelink-agent-linux-<架构>`。
 - 如果你的 GitHub 仓库是 **Private**，一键命令无法匿名下载脚本；请手动下载 `install-agent.sh`，并追加 `--github-token <READ_PACKAGES_PAT>`（或导出环境变量 `GITHUB_TOKEN`）。
 - 如需升级边缘服务器到指定版本，重新运行并加上 `--version v0.1.1` 即可，原有 `/var/lib/edgelink-agent/state.json` 会被保留。

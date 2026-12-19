@@ -66,6 +66,8 @@ export interface AgentInstallInfo {
   /** Set only when the Center Node runs a stable release tag such as v0.6.11. */
   release_version?: string;
   center_version: string;
+  /** Why the command is the manual form; absent when release_version is set. */
+  manual_reason?: "version_unknown" | "version_not_release" | "invalid_release_repo";
 }
 
 export interface CreateMachineResponse extends Machine {

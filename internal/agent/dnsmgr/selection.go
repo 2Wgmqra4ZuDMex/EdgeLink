@@ -245,6 +245,8 @@ type autoState struct {
 	// loaded holds the bytes the running service is believed to have loaded.
 	loaded []byte
 	mode   os.FileMode
+	// link is the resolver link change of this apply, nil if none.
+	link *linkChange
 }
 
 type attempt struct {
@@ -322,7 +324,9 @@ func (m *UnboundHostManager) ApplyAuto(ctx context.Context, desired *protocol.De
 
 	repair := false
 	if prev.BaseSHA == baseSHA && prev.Managed() && prev.EffectiveSHA != "" {
-		if cur, err := os.ReadFile(m.cfg.ManagedConfPath); err == nil && shaHexBytes(cur) == prev.EffectiveSHA && m.IsAlive(ctx) {
+		// A host resolver link still on (a release before this one could not
+		// turn it off) means Unbound may be forwarding: rebuild instead.
+		if cur, err := os.ReadFile(m.cfg.ManagedConfPath); err == nil && shaHexBytes(cur) == prev.EffectiveSHA && m.IsAlive(ctx) && !m.linkActiveNow() {
 			sel := prev.Clone()
 			return ApplyOutcome{Skipped: true, SHA256: prev.EffectiveSHA, Selected: &sel}, nil
 		}
@@ -363,6 +367,23 @@ func (m *UnboundHostManager) ApplyAuto(ctx context.Context, desired *protocol.De
 		return ApplyOutcome{Check: check}, autoFail(check.Reason, err)
 	}
 
+	// A global forward the Edge Node cannot turn off is a conflict that no
+	// candidate can fix: stop before writing or reloading anything.
+	tree, treeErr := readUnboundTree(m.cfg.MainConfigPath)
+	if treeErr != nil {
+		tree = nil
+	}
+	link := m.detectLink(tree)
+	if tree != nil {
+		for _, path := range tree.globalForwards {
+			if filepath.Clean(path) == filepath.Clean(m.cfg.ManagedConfPath) || link.excludes(path) {
+				continue
+			}
+			check.Reason = ReasonConfigConflict
+			return ApplyOutcome{Check: check, AutoInstalled: autoInstalled}, autoFail(ReasonConfigConflict, fmt.Errorf("a global forward zone is configured in %s", path))
+		}
+	}
+
 	snap, err := takeFileSnapshot(m.cfg.ManagedConfPath)
 	if err != nil {
 		check.Reason = ReasonConfigWriteFailed
@@ -374,6 +395,16 @@ func (m *UnboundHostManager) ApplyAuto(ctx context.Context, desired *protocol.De
 	}
 	if st.wasAlive && snap.existed {
 		st.loaded = snap.content
+	}
+	if link.active() {
+		lc, err := m.disableLink(ctx, link)
+		if err != nil {
+			check.Reason = canceledReason(ctx, ReasonConfigWriteFailed)
+			return ApplyOutcome{Check: check, AutoInstalled: autoInstalled}, autoFail(check.Reason, fmt.Errorf("turn off %s forwarding for unbound: %w", strings.Join(link.sources(), "+"), err))
+		}
+		st.link = lc
+		// The running Unbound still has the forward: the candidate must load.
+		st.loaded = nil
 	}
 
 	var last attempt
@@ -402,9 +433,10 @@ func (m *UnboundHostManager) ApplyAuto(ctx context.Context, desired *protocol.De
 	}
 
 	if !success {
+		rolledBack := st.wrote || st.link != nil
 		rbErr := m.rollbackLocked(ctx, st)
 		check.Reason = last.reason
-		out := ApplyOutcome{RolledBack: st.wrote, AutoInstalled: autoInstalled, Check: check}
+		out := ApplyOutcome{RolledBack: rolledBack, AutoInstalled: autoInstalled, Check: check}
 		cause := last.err
 		if last.reason == ReasonCanceled && ctx.Err() != nil {
 			cause = ctx.Err()
@@ -438,8 +470,16 @@ func (m *UnboundHostManager) ApplyAuto(ctx context.Context, desired *protocol.De
 		Check:         check,
 		Selected:      &sel,
 	}
-	if st.wrote {
+	if st.wrote || st.link != nil {
 		out.Restore = m.restoreOnce(st)
+	}
+	if lc := st.link; lc != nil {
+		system := ""
+		if lc.deregistered {
+			system = "; the system resolver uses its own upstream DNS again"
+		}
+		m.logf("dns: Unbound now does its own recursion: turned off the %s forwarding link for Unbound%s (backup in %s, restored when this machine switches to system DNS)",
+			strings.Join(lc.sources, " and "), system, lc.backupDir)
 	}
 	return out, nil
 }
@@ -464,18 +504,28 @@ func (m *UnboundHostManager) restoreOnce(st *autoState) func(context.Context) er
 // candidate was loaded into a previously running service, reloads the
 // original config. It runs on its own budget even if ctx was cancelled.
 func (m *UnboundHostManager) rollbackLocked(ctx context.Context, st *autoState) error {
-	if !st.wrote {
+	if !st.wrote && st.link == nil {
 		return nil
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
 	defer cancel()
-	err := st.snap.restore()
+	var err error
+	if st.wrote {
+		err = st.snap.restore()
+	}
+	if st.link != nil {
+		err = errors.Join(err, st.link.restoreFiles())
+	}
 	if st.reloaded && st.wasAlive {
 		if rerr := m.reloadOrStartLocked(rctx); rerr != nil {
 			err = errors.Join(err, rerr)
 		} else if st.snap.existed {
 			st.loaded = st.snap.content
 		}
+	}
+	if lc := st.link; lc != nil {
+		st.link = nil
+		err = errors.Join(err, m.reregisterLink(rctx, lc.deregistered, lc.debian && st.reloaded))
 	}
 	return err
 }
@@ -759,19 +809,16 @@ func (m *UnboundHostManager) crossCheckControl(ctx context.Context, method strin
 			return fmt.Errorf("running tcp-upstream is %q, want %q", got, want)
 		}
 	}
-	if out, err := m.runCmd(ctx, nil, ctrl, "-c", m.cfg.MainConfigPath, "list_forwards"); err == nil {
-		for _, l := range strings.Split(out, "\n") {
-			if f := strings.Fields(l); len(f) > 0 && f[0] == "." {
-				return errors.New("a global forward zone is configured")
-			}
-		}
+	if forwarding, _ := m.globalForwardRunning(ctx); forwarding {
+		return errors.New("a global forward zone is configured")
 	}
 	return nil
 }
 
 // CheckDNS is the read-only check: it samples the authoritative paths and one
 // round of local first-ask answers for the method in effect. It never writes,
-// reloads or switches method.
+// reloads or switches method. A running Unbound that forwards "." is not
+// recursing at all and is reported as config_conflict without sampling.
 func (m *UnboundHostManager) CheckDNS(ctx context.Context, sel Selection) Check {
 	if ctx == nil {
 		ctx = context.Background()
@@ -787,6 +834,18 @@ func (m *UnboundHostManager) CheckDNS(ctx context.Context, sel Selection) Check 
 	}
 	ctx, cancel := context.WithTimeout(ctx, checkDNSTimeout)
 	defer cancel()
+	forwarding, known := m.globalForwardRunning(ctx)
+	if known && m.checkForward.Swap(forwarding) != forwarding {
+		if forwarding {
+			m.logf("dns check: the running Unbound forwards all queries (unbound-control list_forwards shows \".\"); reported as config_conflict until the forward is gone")
+		} else {
+			m.logf("dns check: the running Unbound no longer forwards all queries")
+		}
+	}
+	if forwarding {
+		check.Reason = ReasonConfigConflict
+		return check
+	}
 	names := localSampleSets[m.checkRound.Add(1)%uint64(len(localSampleSets))]
 	var wg sync.WaitGroup
 	wg.Add(1)

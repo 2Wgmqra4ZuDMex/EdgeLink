@@ -121,6 +121,11 @@ type Config struct {
 	ProbeFunc func(context.Context) error
 	// Exchange replaces real DNS exchanges (path and local sample checks) in tests.
 	Exchange ExchangeFunc
+	// ResolverLink enables turning off the host resolver's forwarding link
+	// while this node runs local recursion. Off when BackupDir is empty.
+	ResolverLink ResolverLinkConfig
+	// Logf writes one line to this Edge Node's own log. Nil discards.
+	Logf func(format string, args ...any)
 }
 
 type cmdRunner func(ctx context.Context, env []string, bin string, args ...string) (string, error)
@@ -140,10 +145,14 @@ type UnboundHostManager struct {
 	aliveProbe  func(context.Context) bool
 	probeFunc   func(context.Context) error
 	exchange    ExchangeFunc
+	link        ResolverLinkConfig
 
-	applyMu    sync.Mutex
-	lastSHA    string
-	checkRound atomic.Uint64
+	applyMu sync.Mutex
+	// checkForward remembers whether the last read-only check saw a running
+	// global forward, so the local log gets one line per change.
+	checkForward atomic.Bool
+	lastSHA      string
+	checkRound   atomic.Uint64
 	// takeoverPID is the Unbound MainPID this process restarted (or started)
 	// for a first takeover. Its sockets came from the managed config, so a
 	// retry after a rolled-back takeover reloads instead of restarting again.
@@ -182,6 +191,7 @@ func NewUnboundHostManager(cfg Config) *UnboundHostManager {
 		stat:        os.Stat,
 		probeFunc:   cfg.ProbeFunc,
 		exchange:    exchange,
+		link:        cfg.ResolverLink.withDefaults(),
 	}
 }
 
@@ -307,49 +317,85 @@ func (m *UnboundHostManager) Apply(ctx context.Context, desired *protocol.Desire
 	}, nil
 }
 
+// applySystemMode removes the managed file and, when this node turned off the
+// host resolver link, restores it to what it was before the takeover. With
+// neither present it skips without invoking any tool.
 func (m *UnboundHostManager) applySystemMode(ctx context.Context) (ApplyOutcome, error) {
+	backup, err := m.loadLinkBackup()
+	if err != nil {
+		return ApplyOutcome{}, &AutoError{Reason: ReasonRollbackFailed, Cause: fmt.Errorf("read resolver link backup: %w", err)}
+	}
 	_, statErr := os.Stat(m.cfg.ManagedConfPath)
-	if errors.Is(statErr, os.ErrNotExist) {
+	managedExists := statErr == nil
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return ApplyOutcome{}, fmt.Errorf("stat managed dns config %s: %w", m.cfg.ManagedConfPath, statErr)
+	}
+	if !managedExists && backup == nil {
 		m.lastSHA = ""
 		return ApplyOutcome{Skipped: true, SHA256: ""}, nil
 	}
-	if statErr != nil {
-		return ApplyOutcome{}, fmt.Errorf("stat managed dns config %s: %w", m.cfg.ManagedConfPath, statErr)
-	}
 
 	wasAlive := m.IsAlive(ctx)
-	snap, err := takeFileSnapshot(m.cfg.ManagedConfPath)
-	if err != nil {
-		return ApplyOutcome{}, fmt.Errorf("dns snapshot: %w", err)
-	}
-
-	if err := os.Remove(m.cfg.ManagedConfPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		rbErr := snap.restore()
-		return ApplyOutcome{RolledBack: true}, &RollbackError{Cause: err, RollbackErr: rbErr}
-	}
-
-	reloaded := false
-	if wasAlive {
-		if err := m.checkConfLocked(ctx); err != nil {
-			rbErr := snap.restore()
-			return ApplyOutcome{RolledBack: true}, &RollbackError{Cause: err, RollbackErr: rbErr}
+	var undoLink func() error
+	if backup != nil && !backup.FilesRestored {
+		undo, err := m.restoreLinkFiles(backup)
+		if err != nil {
+			return ApplyOutcome{}, &AutoError{Reason: ReasonRollbackFailed, Cause: fmt.Errorf("restore resolver link files: %w", err)}
 		}
-		if err := m.reloadOrStartLocked(ctx); err != nil {
-			rbErr := snap.restore()
+		undoLink = undo
+	}
+	var snap *fileSnapshot
+	rollback := func(cause error, reload bool) (ApplyOutcome, error) {
+		var rbErr error
+		if snap != nil {
+			rbErr = snap.restore()
+		}
+		if undoLink != nil {
+			rbErr = errors.Join(rbErr, undoLink())
+		}
+		if reload {
 			if rrErr := m.reloadOrStartLocked(ctx); rrErr != nil {
 				rbErr = errors.Join(rbErr, rrErr)
 			}
-			return ApplyOutcome{RolledBack: true}, &RollbackError{Cause: err, RollbackErr: rbErr}
+		}
+		return ApplyOutcome{RolledBack: true}, &RollbackError{Cause: cause, RollbackErr: rbErr}
+	}
+
+	if managedExists {
+		if snap, err = takeFileSnapshot(m.cfg.ManagedConfPath); err != nil {
+			if undoLink != nil {
+				err = errors.Join(err, undoLink())
+			}
+			return ApplyOutcome{}, fmt.Errorf("dns snapshot: %w", err)
+		}
+		if err := os.Remove(m.cfg.ManagedConfPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return rollback(err, false)
+		}
+	}
+
+	reloaded := false
+	if wasAlive && (managedExists || undoLink != nil) {
+		if err := m.checkConfLocked(ctx); err != nil {
+			return rollback(err, false)
+		}
+		if err := m.reloadOrStartLocked(ctx); err != nil {
+			return rollback(err, true)
 		}
 		reloaded = true
 	}
 
 	m.lastSHA = ""
-	return ApplyOutcome{
-		Changed:  true,
+	out := ApplyOutcome{
+		Changed:  managedExists || undoLink != nil,
 		Reloaded: reloaded,
 		SHA256:   "",
-	}, nil
+	}
+	if backup != nil {
+		if err := m.finishLinkRestore(ctx, backup); err != nil {
+			return out, &AutoError{Reason: ReasonRollbackFailed, Cause: fmt.Errorf("restore resolver link: %w", err)}
+		}
+	}
+	return out, nil
 }
 
 // CheckConf validates the Unbound configuration using unbound-checkconf.

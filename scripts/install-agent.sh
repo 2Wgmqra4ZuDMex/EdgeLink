@@ -431,9 +431,23 @@ do_uninstall() {
     rm -f "$SERVICE_DEST" "$BIN_DEST"
     systemctl daemon-reload 2>/dev/null || true
 
+    # Local recursion may have turned off openresolv / Debian resolvconf
+    # forwarding for Unbound; its backup is the only way back.
+    dns_link_dir="$STATE_DIR/dns-resolver-link"
+    if [ -f "$dns_link_dir/state.json" ]; then
+        log_warn "EdgeLink turned off the system resolver's forwarding link for Unbound; the originals are in $dns_link_dir."
+        log_warn "Restore them as described in deploy/prod/README.md (section 3, 卸载前先还原 DNS). They are kept even with --purge."
+    fi
+
     if [ "$PURGE" -eq 1 ]; then
-        rm -rf "$STATE_DIR" "$ENV_DIR"
-        log_info "Purged $STATE_DIR and $ENV_DIR."
+        if [ -f "$dns_link_dir/state.json" ]; then
+            find "$STATE_DIR" -mindepth 1 -maxdepth 1 ! -name dns-resolver-link -exec rm -rf {} +
+            rm -rf "$ENV_DIR"
+            log_info "Purged $STATE_DIR (except $dns_link_dir) and $ENV_DIR."
+        else
+            rm -rf "$STATE_DIR" "$ENV_DIR"
+            log_info "Purged $STATE_DIR and $ENV_DIR."
+        fi
     else
         log_info "Preserved state and config directories ($STATE_DIR, $ENV_DIR). Pass --purge to delete them."
     fi

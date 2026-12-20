@@ -95,6 +95,40 @@ sudo sh install-agent.sh \
 - 如需升级边缘服务器到指定版本，重新运行并加上 `--version v0.1.1` 即可，原有 `/var/lib/edgelink-agent/state.json` 会被保留。
 - 查看运行日志：`journalctl -u edgelink-agent -f`。
 
+### 用过「本机递归」的机器：卸载前先还原 DNS
+
+有些机器的系统会让 Unbound 把查询转发给上游 DNS：服务商镜像里的 openresolv（例如新泽西-001），或 Debian 的 `resolvconf` 软件包。边缘节点选用本机递归时会关掉这条转发联动，并把系统解析（`/etc/resolv.conf`）指回机器原来的上游 DNS：
+
+- 对 openresolv：注释掉 `/etc/resolvconf.conf` 里的 `unbound_conf=` 一行，并把它生成的 `/etc/unbound/unbound.conf.d/resolvconf_resolvers.conf` 移到备份目录。
+- 对 Debian `resolvconf`：在 `/etc/default/unbound` 写入 `USE_RESOLVCONF_FORWARDS=false`。
+- 两种都会在 `/etc/default/unbound` 写入 `RESOLVCONF=false`，再执行 `resolvconf -d lo.unbound`。只有系统还有其他上游记录时才这样做，否则保持不变。
+
+原文件备份在 `/var/lib/edgelink-agent/dns-resolver-link/`，`state.json` 记录改了哪些文件。边缘节点本机日志里有一行 `dns: Unbound now does its own recursion: turned off the … forwarding link`。
+
+**推荐做法：卸载前先在面板把这台机器改成「跟随系统 DNS」**，等配置应用成功。边缘节点会删除自己的 `zz-edgelink.conf`，按备份原样还原上面的文件，重新登记 `lo.unbound`，然后删除备份目录。之后再卸载。
+
+卸载脚本发现备份目录还在时会提醒；加 `--purge` 时也会保留这个目录。如果边缘节点已经卸载，可以用 root 手动还原（先 `cat /var/lib/edgelink-agent/dns-resolver-link/state.json`，只还原里面列出的文件）：
+
+```bash
+B=/var/lib/edgelink-agent/dns-resolver-link/files
+# openresolv：还原 resolvconf.conf 和被移走的转发文件
+[ -f $B/etc_resolvconf.conf ] && install -m 0644 $B/etc_resolvconf.conf /etc/resolvconf.conf
+[ -f $B/etc_unbound_unbound.conf.d_resolvconf_resolvers.conf ] && \
+  install -m 0644 $B/etc_unbound_unbound.conf.d_resolvconf_resolvers.conf /etc/unbound/unbound.conf.d/resolvconf_resolvers.conf
+# /etc/default/unbound：原来有就用备份覆盖，原来没有（state.json 里 existed 为 false）就删掉
+if [ -f $B/etc_default_unbound ]; then install -m 0644 $B/etc_default_unbound /etc/default/unbound; else rm -f /etc/default/unbound; fi
+# 边缘节点自己的 Unbound 配置，卸载脚本不会删
+rm -f /etc/unbound/unbound.conf.d/zz-edgelink.conf
+systemctl reload unbound
+# state.json 里 deregistered 为 true：把 127.0.0.1 重新登记回系统解析
+/usr/libexec/unbound-helper resolvconf_start
+# 否则，Debian resolvconf 机器执行这一条，让 Unbound 重新拿到转发
+resolvconf -u
+rm -rf /var/lib/edgelink-agent/dns-resolver-link
+```
+
+用 `install -m 0644`，不要用 `cp -a`：备份副本的权限是 0600，Unbound 重载时以 `unbound` 用户读配置，0600 的转发文件会读不到。
+
 ---
 
 ## 4. 备选：容器化部署边缘节点

@@ -48,6 +48,13 @@ type fakeUnbound struct {
 	controlForward     bool
 	controlTCPUpstream string
 	syntaxError        bool
+	// fileForward: the loaded config has a forward-zone for ".".
+	fileForward bool
+	// runtimeForward: added with "unbound-control forward"; a reload or
+	// restart drops it.
+	runtimeForward bool
+	// link models openresolv / Debian resolvconf; nil means neither.
+	link *fakeLink
 
 	udpPath bool
 	tcpPath bool
@@ -134,7 +141,7 @@ func (f *fakeUnbound) merged(path string) ([]confLine, error) {
 		}
 		key := strings.TrimSpace(line[:idx])
 		val := strings.Trim(strings.TrimSpace(line[idx+1:]), "\"")
-		if key == "include" {
+		if key == "include" || key == "include-toplevel" {
 			matches, _ := filepath.Glob(val)
 			for _, m := range matches {
 				sub, err := f.merged(m)
@@ -235,9 +242,18 @@ func (f *fakeUnbound) load() error {
 		return err
 	}
 	var b strings.Builder
+	inForward := false
+	f.fileForward = false
 	for _, l := range lines {
 		b.WriteString(l.key + ": " + l.val + "\n")
+		switch {
+		case l.val == "" && l.key != "name":
+			inForward = l.key == "forward-zone"
+		case inForward && l.key == "name" && l.val == ".":
+			f.fileForward = true
+		}
 	}
+	f.runtimeForward = false
 	f.running = b.String()
 	method := MethodStandard
 	if strings.Contains(f.running, "tcp-upstream: yes") {
@@ -282,7 +298,13 @@ func (f *fakeUnbound) runCmd(ctx context.Context, env []string, bin string, args
 			if args[0] != "reload" {
 				f.pid++
 			}
-			return "", f.load()
+			if err := f.load(); err != nil {
+				return "", err
+			}
+			if args[0] != "reload" && f.link != nil {
+				f.link.unboundStartedLocked()
+			}
+			return "", nil
 		case "enable":
 			return "", nil
 		}
@@ -302,12 +324,19 @@ func (f *fakeUnbound) runCmd(ctx context.Context, env []string, bin string, args
 			return "no\n", nil
 		}
 		if len(args) > 0 && args[0] == "list_forwards" {
-			if f.controlForward {
+			if f.controlForward || f.fileForward || f.runtimeForward {
 				return ". IN forward 192.0.2.53\n", nil
 			}
 			return "", nil
 		}
 		return "", errors.New("unsupported")
+	case "resolvconf", "unbound-helper":
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.link == nil {
+			return "", fmt.Errorf("unexpected command %s %v", bin, args)
+		}
+		return f.link.runLocked(filepath.Base(bin), args)
 	case "apt-get":
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -408,6 +437,8 @@ func (f *fakeUnbound) manager() *UnboundHostManager {
 		MainConfigPath:  f.main,
 		ManagedConfPath: f.managed,
 		Exchange:        f.exchange,
+		ResolverLink:    f.linkConfig(),
+		Logf:            f.t.Logf,
 	})
 	m.goos = "linux"
 	m.lookPath = f.lookPath

@@ -158,6 +158,8 @@ func main() {
 		MainConfigPath:  unboundConf,
 		ManagedConfPath: unboundManagedConf,
 		AutoInstall:     &unboundAutoInstallFlag,
+		ResolverLink:    dnsmgr.ResolverLinkConfig{BackupDir: filepath.Join(stateDir, "dns-resolver-link")},
+		Logf:            log.Printf,
 	})
 
 	netTuneMgr := nettune.NewHostManager(nettune.Config{

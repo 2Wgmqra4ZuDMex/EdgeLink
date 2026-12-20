@@ -290,8 +290,11 @@ func shellAssignment(content, name string) string {
 	return val
 }
 
+// isShellFalse matches exactly what Unbound's Debian scripts accept as off
+// (unbound-helper: false|0|no; the resolvconf hook: no | false | 0). They are
+// case-sensitive, so "FALSE" leaves the hook on and is not off here either.
 func isShellFalse(v string) bool {
-	switch strings.ToLower(v) {
+	switch v {
 	case "false", "no", "0":
 		return true
 	}

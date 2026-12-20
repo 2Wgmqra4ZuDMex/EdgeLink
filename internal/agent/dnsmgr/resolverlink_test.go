@@ -824,6 +824,225 @@ func TestResolverLinkSystemRestoreFailures(t *testing.T) {
 	})
 }
 
+// Restores where the host changed between takeover and switching back.
+func TestResolverLinkRestoreEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	desired := desiredTemplate(fakeTemplate)
+	system := func(t *testing.T, m *UnboundHostManager) {
+		t.Helper()
+		if _, err := m.ApplyAuto(ctx, &protocolDesiredSystem, Selection{}); err != nil {
+			t.Fatalf("system: %v", err)
+		}
+	}
+
+	t.Run("retakeover_keeps_first_originals", func(t *testing.T) {
+		// After the takeover the shipped resolvconf.conf comes back (dpkg,
+		// admin) and boot regenerates the forward: the link is on again and
+		// the next apply turns it off again. The backup must still hold the
+		// files from before the first takeover, not EdgeLink's own versions.
+		f, l := newOpenresolvHost(t)
+		before := captureFiles(l.hostFiles()...)
+		m := f.manager()
+		first, err := m.ApplyAuto(ctx, desired, Selection{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A newer package ships a changed resolvconf.conf (link on again).
+		// Known and documented: switching back writes the first original.
+		writeFileT(t, l.cfg.OpenresolvConf, before[l.cfg.OpenresolvConf].content+"# shipped by a newer openresolv\n", 0o644)
+		l.resolvconfU()
+		if !f.forwarding() {
+			t.Fatal("setup: the link must be on again")
+		}
+		again, err := m.ApplyAuto(ctx, desired, *first.Selected)
+		if err != nil || again.Skipped || f.forwarding() {
+			t.Fatalf("second takeover: skipped=%v forwarding=%v err=%v", again.Skipped, f.forwarding(), err)
+		}
+		if n := strings.Count(readOr(l.cfg.UnboundDefaults, ""), linkBlockBegin); n != 1 {
+			t.Fatalf("defaults must hold exactly one EdgeLink block, got %d: %q", n, readOr(l.cfg.UnboundDefaults, ""))
+		}
+		system(t, m)
+		assertSameFiles(t, "after second takeover and system", before, captureFiles(l.hostFiles()...))
+	})
+
+	t.Run("debian_retakeover_keeps_one_block_and_first_original", func(t *testing.T) {
+		// The admin turns the hook back on after the takeover by adding a
+		// later assignment; the next apply turns it off again.
+		f, l := newDebianResolvconfHost(t)
+		before := captureFiles(l.hostFiles()...)
+		m := f.manager()
+		first, err := m.ApplyAuto(ctx, desired, Selection{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileT(t, l.cfg.UnboundDefaults, readOr(l.cfg.UnboundDefaults, "")+"USE_RESOLVCONF_FORWARDS=true\n", 0o644)
+		l.resolvconfU()
+		if !f.forwarding() {
+			t.Fatal("setup: the hook must add the forward again")
+		}
+		again, err := m.ApplyAuto(ctx, desired, *first.Selected)
+		if err != nil || again.Skipped || f.forwarding() {
+			t.Fatalf("second takeover: skipped=%v forwarding=%v err=%v", again.Skipped, f.forwarding(), err)
+		}
+		def := readOr(l.cfg.UnboundDefaults, "")
+		if n := strings.Count(def, linkBlockBegin); n != 1 || shellValue(def, "USE_RESOLVCONF_FORWARDS") != "false" {
+			t.Fatalf("defaults must hold exactly one EdgeLink block, last: %q", def)
+		}
+		system(t, m)
+		assertSameFiles(t, "after second takeover and system", before, captureFiles(l.hostFiles()...))
+	})
+
+	t.Run("admin_edits_after_takeover_survive_restore", func(t *testing.T) {
+		f, l := newOpenresolvHost(t)
+		before := captureFiles(l.hostFiles()...)
+		m := f.manager()
+		if _, err := m.ApplyAuto(ctx, desired, Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		writeFileT(t, l.cfg.OpenresolvConf, readOr(l.cfg.OpenresolvConf, "")+"# admin: added later\n", 0o644)
+		writeFileT(t, l.cfg.UnboundDefaults, readOr(l.cfg.UnboundDefaults, "")+"ROOT_TRUST_ANCHOR_UPDATE=false\n", 0o644)
+		system(t, m)
+		if got, want := readOr(l.cfg.OpenresolvConf, ""), before[l.cfg.OpenresolvConf].content+"# admin: added later\n"; got != want {
+			t.Fatalf("resolvconf.conf must get its line back and keep the admin's:\n got  %q\n want %q", got, want)
+		}
+		if got := readOr(l.cfg.UnboundDefaults, "<absent>"); got != "ROOT_TRUST_ANCHOR_UPDATE=false\n" {
+			t.Fatalf("defaults must keep only the admin's line: %q", got)
+		}
+	})
+
+	t.Run("regenerated_forward_file_left_in_place", func(t *testing.T) {
+		// Not deregistered (only lo.unbound), so nothing re-runs openresolv
+		// during the restore: the file on disk is what Unbound ends up with.
+		f, l := newOpenresolvHost(t)
+		_ = os.Remove(l.record("ens3.inet"))
+		orig := readOr(l.cfg.OpenresolvConf, "")
+		m := f.manager()
+		if _, err := m.ApplyAuto(ctx, desired, Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		writeFileT(t, l.cfg.OpenresolvConf, orig, 0o644)
+		l.upstream = "9.9.9.9"
+		l.resolvconfU()
+		system(t, m)
+		if got := readOr(l.generated, ""); !strings.Contains(got, "9.9.9.9") || strings.Contains(got, fakeUpstream) {
+			t.Fatalf("the newer forward file openresolv wrote must stay: %q", got)
+		}
+	})
+
+	t.Run("debian_failed_selection_reruns_hook", func(t *testing.T) {
+		// Only lo.unbound: not deregistered, so the rollback must rerun the
+		// hook (resolvconf -u) to give back the runtime forward a reload dropped.
+		f, l := newDebianResolvconfHost(t)
+		_ = os.Remove(l.record("ens3.inet"))
+		fail := func(string, uint16) string { return ResultServfail }
+		f.localStd, f.localTCP = fail, fail
+		if _, err := f.manager().ApplyAuto(ctx, desired, Selection{}); autoReason(err) != ReasonLocalFailed {
+			t.Fatalf("err = %v", err)
+		}
+		if !f.forwarding() {
+			t.Fatal("the hook's runtime forward must be back after the rollback")
+		}
+		if !strings.Contains(strings.Join(l.callsSnapshot(), ","), "resolvconf -u") {
+			t.Fatalf("calls = %v", l.callsSnapshot())
+		}
+	})
+
+	t.Run("system_reloads_when_managed_file_already_gone", func(t *testing.T) {
+		f, l := newOpenresolvHost(t)
+		m := f.manager()
+		if _, err := m.ApplyAuto(ctx, desired, Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(f.managed)
+		system(t, m)
+		if !f.forwarding() {
+			t.Fatal("restored forward file must be loaded even without a managed file to remove")
+		}
+		_ = l
+	})
+
+	t.Run("lo_unbound_not_registered_is_not_deregistered", func(t *testing.T) {
+		f, l := newOpenresolvHost(t)
+		_ = os.Remove(l.record("lo.unbound"))
+		writeFileT(t, l.resolvConf, "nameserver "+fakeUpstream+"\n", 0o644)
+		before := captureFiles(l.hostFiles()...)
+		m := f.manager()
+		if _, err := m.ApplyAuto(ctx, desired, Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range l.callsSnapshot() {
+			if strings.HasPrefix(c, "resolvconf -d") {
+				t.Fatalf("lo.unbound was not registered; unexpected %q", c)
+			}
+		}
+		system(t, m)
+		assertSameFiles(t, "after system", before, captureFiles(l.hostFiles()...))
+	})
+
+	t.Run("retakeover_after_half_finished_restore", func(t *testing.T) {
+		f, l := newOpenresolvHost(t)
+		before := captureFiles(l.hostFiles()...)
+		m := f.manager()
+		if _, err := m.ApplyAuto(ctx, desired, Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		l.failCmd["unbound-helper resolvconf_start"] = true
+		if _, err := m.ApplyAuto(ctx, &protocolDesiredSystem, Selection{}); autoReason(err) != ReasonRollbackFailed {
+			t.Fatalf("setup: err = %v", err)
+		}
+		if _, err := m.ApplyAuto(ctx, desired, Selection{}); err != nil || f.forwarding() {
+			t.Fatalf("takeover again: forwarding=%v err=%v", f.forwarding(), err)
+		}
+		delete(l.failCmd, "unbound-helper resolvconf_start")
+		system(t, m)
+		assertSameFiles(t, "after system", before, captureFiles(l.hostFiles()...))
+	})
+
+	t.Run("backup_is_root_only", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no unix modes")
+		}
+		f, l := newOpenresolvHost(t)
+		if _, err := f.manager().ApplyAuto(ctx, desired, Selection{}); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(l.cfg.BackupDir, "files")
+		for path, want := range map[string]os.FileMode{
+			dir: 0o700,
+			filepath.Join(dir, backupName(l.cfg.OpenresolvConf)): 0o600,
+			filepath.Join(dir, backupName(l.generated)):          0o600,
+			filepath.Join(l.cfg.BackupDir, "state.json"):         0o600,
+		} {
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != want {
+				t.Errorf("%s: mode %v (err %v), want %v", path, info.Mode().Perm(), err, want)
+			}
+		}
+	})
+}
+
+// Unbound's own scripts accept only these spellings: the helper's
+// `false|0|no` for RESOLVCONF and the hook's `no | false | 0` for
+// USE_RESOLVCONF_FORWARDS, case-sensitive.
+func TestShellFalseMatchesUnboundScripts(t *testing.T) {
+	for v, want := range map[string]bool{"false": true, "no": true, "0": true,
+		"FALSE": false, "False": false, "No": false, "NO": false, "off": false, "": false, "true": false} {
+		if got := isShellFalse(v); got != want {
+			t.Errorf("isShellFalse(%q) = %v, want %v", v, got, want)
+		}
+	}
+	ctx := context.Background()
+	f, l := newDebianResolvconfHost(t)
+	writeFileT(t, l.cfg.UnboundDefaults, "USE_RESOLVCONF_FORWARDS=FALSE\nRESOLVCONF=False\n", 0o644)
+	if _, err := f.manager().ApplyAuto(ctx, desiredTemplate(fakeTemplate), Selection{}); err != nil {
+		t.Fatal(err)
+	}
+	def := readOr(l.cfg.UnboundDefaults, "")
+	if shellValue(def, "USE_RESOLVCONF_FORWARDS") != "false" || shellValue(def, "RESOLVCONF") != "false" || f.forwarding() {
+		t.Fatalf("upper-case values do not switch the package hooks off; EdgeLink must: %q forwarding=%v", def, f.forwarding())
+	}
+}
+
 // Each rule of source detection on its own: one missing piece is enough to
 // leave the host alone.
 func TestDetectLinkSources(t *testing.T) {

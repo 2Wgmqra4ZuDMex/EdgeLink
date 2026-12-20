@@ -107,27 +107,42 @@ sudo sh install-agent.sh \
 
 **推荐做法：卸载前先在面板把这台机器改成「跟随系统 DNS」**，等配置应用成功。边缘节点会删除自己的 `zz-edgelink.conf`，按备份原样还原上面的文件，重新登记 `lo.unbound`，然后删除备份目录。之后再卸载。
 
-卸载脚本发现备份目录还在时会提醒；加 `--purge` 时也会保留这个目录。如果边缘节点已经卸载，可以用 root 手动还原（先 `cat /var/lib/edgelink-agent/dns-resolver-link/state.json`，只还原里面列出的文件）：
+卸载脚本发现备份目录还在时会提醒；加 `--purge` 时也会保留这个目录。如果边缘节点已经卸载，可以用 root 整段执行下面的命令手动还原。它只处理 `state.json` 里列出的文件：
+
+- 原来存在的文件，按 `state.json` 记录的权限写回原件；
+- 原来不存在、由边缘节点新建的文件（`existed` 为 `false`），删掉；
+- 被移走的转发文件，如果 openresolv 已经重新生成，就保留新的；
+- 没列出的文件不动。例如边缘节点没改过的管理员自己的 `/etc/default/unbound`。
 
 ```bash
-B=/var/lib/edgelink-agent/dns-resolver-link/files
-# openresolv：还原 resolvconf.conf 和被移走的转发文件
-[ -f $B/etc_resolvconf.conf ] && install -m 0644 $B/etc_resolvconf.conf /etc/resolvconf.conf
-[ -f $B/etc_unbound_unbound.conf.d_resolvconf_resolvers.conf ] && \
-  install -m 0644 $B/etc_unbound_unbound.conf.d_resolvconf_resolvers.conf /etc/unbound/unbound.conf.d/resolvconf_resolvers.conf
-# /etc/default/unbound：原来有就用备份覆盖，原来没有（state.json 里 existed 为 false）就删掉
-if [ -f $B/etc_default_unbound ]; then install -m 0644 $B/etc_default_unbound /etc/default/unbound; else rm -f /etc/default/unbound; fi
+B=/var/lib/edgelink-agent/dns-resolver-link
+cat $B/state.json
+awk -F'"' '
+  $2=="path"{p=$4} $2=="kind"{k=$4} $2=="backup"{b=$4}
+  $2=="existed"{e=($3 ~ /true/) ? "true" : "false"}
+  $2=="mode"{m=$3; gsub(/[^0-9]/, "", m)}
+  /^    }/{print p, k, e, (m == "" ? 420 : m), (b == "" ? "-" : b); p=k=e=m=b=""}
+' $B/state.json | while read -r path kind existed mode backup; do
+  case "$kind:$existed" in
+    edit:true) install -m "$(printf %o "$mode")" "$B/files/$backup" "$path" ;;
+    move:true) [ -e "$path" ] || install -m "$(printf %o "$mode")" "$B/files/$backup" "$path" ;;
+    edit:false) rm -f "$path" ;;
+  esac
+done
 # 边缘节点自己的 Unbound 配置，卸载脚本不会删
 rm -f /etc/unbound/unbound.conf.d/zz-edgelink.conf
 systemctl reload unbound
-# state.json 里 deregistered 为 true：把 127.0.0.1 重新登记回系统解析
-/usr/libexec/unbound-helper resolvconf_start
-# 否则，Debian resolvconf 机器执行这一条，让 Unbound 重新拿到转发
-resolvconf -u
-rm -rf /var/lib/edgelink-agent/dns-resolver-link
+# 重新登记：deregistered 为 true 时把 127.0.0.1 登记回系统解析；否则 Debian resolvconf 机器重跑一次钩子
+if grep -q '"deregistered": true' $B/state.json; then
+  /usr/libexec/unbound-helper resolvconf_start
+elif grep -q '"debian_resolvconf"' $B/state.json; then
+  resolvconf -u
+fi
+rm -rf $B
 ```
 
-用 `install -m 0644`，不要用 `cp -a`：备份副本的权限是 0600，Unbound 重载时以 `unbound` 用户读配置，0600 的转发文件会读不到。
+- 不要用 `cp -a` 直接拷备份：备份副本的权限是 0600，Unbound 重载时以 `unbound` 用户读配置，0600 的转发文件会读不到。
+- 接管后如果又手动改过 `/etc/resolvconf.conf` 或 `/etc/default/unbound`，上面的命令会用原件覆盖这些改动，先和 `$B/files/` 里的原件对比一下。在面板切回「跟随系统 DNS」时，边缘节点会保留这些后来的改动，只撤销自己加的行。
 
 ---
 

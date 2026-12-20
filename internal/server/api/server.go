@@ -63,6 +63,9 @@ type Config struct {
 	CookieSecure         bool
 	MaxLoginFailures     int
 	LoginLockoutDuration time.Duration
+	// Version is the Center Node build version (main.version). Only a stable
+	// release tag lets the install command download from GitHub Releases.
+	Version string
 }
 
 type loginAttemptState struct {
@@ -1279,6 +1282,7 @@ func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 		DNSSettingsJSON string                `json:"dns_settings_json"`
 		NetTuneProfile  domain.NetTuneProfile `json:"net_tune_profile"`
 		OpsSSHEnabled   bool                  `json:"ops_ssh_enabled"`
+		ServerOrigin    string                `json:"server_origin"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
@@ -1360,13 +1364,18 @@ func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 
 	type machineCreateResp struct {
 		*domain.Machine
-		Token        string `json:"token"`
-		MachineToken string `json:"machine_token"`
+		Token          string           `json:"token"`
+		MachineToken   string           `json:"machine_token"`
+		InstallCommand string           `json:"install_command"`
+		AgentInstall   agentInstallInfo `json:"agent_install"`
 	}
+	installInfo := s.agentInstallInfo()
 	writeJSON(w, http.StatusCreated, machineCreateResp{
-		Machine:      m,
-		Token:        plainTok,
-		MachineToken: plainTok,
+		Machine:        m,
+		Token:          plainTok,
+		MachineToken:   plainTok,
+		InstallCommand: buildAgentInstallCommand(resolveInstallServerOrigin(r, req.ServerOrigin), plainTok, installInfo),
+		AgentInstall:   installInfo,
 	})
 }
 

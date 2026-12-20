@@ -60,9 +60,21 @@ export interface DNSCheckView {
   checked_at?: string;
 }
 
+/** Which GitHub release the Edge Node install command downloads. */
+export interface AgentInstallInfo {
+  github_repo: string;
+  /** Set only when the Center Node runs a stable release tag such as v0.6.11. */
+  release_version?: string;
+  center_version: string;
+  /** Why the command is the manual form; absent when release_version is set. */
+  manual_reason?: "version_unknown" | "version_not_release" | "invalid_release_repo";
+}
+
 export interface CreateMachineResponse extends Machine {
   token: string;
   machine_token: string;
+  install_command?: string;
+  agent_install?: AgentInstallInfo;
 }
 
 export interface MachineCapabilities {
@@ -918,6 +930,7 @@ export interface WizardProvisionResponse {
   machine_is_new: boolean;
   machine_token?: string;
   install_command?: string;
+  agent_install?: AgentInstallInfo | null;
   dns_updated: boolean;
   dns_outcome?: "created" | "reused" | "unknown";
   dns_record?: WizardDNSPlan | null;

@@ -65,7 +65,8 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CopyButton } from "@/components/shared/copy-button";
-import { buildInstallAgentCommand } from "@/lib/admin-path";
+import { AgentInstallCommandField } from "@/components/machines/agent-install-command-field";
+import { resolveAgentInstallView } from "@/lib/agent-install";
 import { api, ApiError } from "@/lib/api-client";
 import {
   buildReverseTunnelDefaults,
@@ -560,11 +561,13 @@ export function WizardPage() {
     })),
   ];
 
-  const generatedInstallCommand =
-    provisionResult?.install_command ||
-    (provisionResult?.machine_token
-      ? buildInstallAgentCommand(provisionResult.machine_token)
-      : "");
+  const installView = resolveAgentInstallView({
+    installCommand: provisionResult?.install_command,
+    agentInstall: provisionResult?.agent_install,
+    token: provisionResult?.machine_token ?? "",
+    origin: typeof window !== "undefined" ? window.location.origin : "",
+  });
+  const generatedInstallCommand = installView.command;
 
   return (
     <div className="flex flex-col gap-6">
@@ -2694,36 +2697,17 @@ export function WizardPage() {
                         ) : null}
 
                         {generatedInstallCommand ? (
-                          <Field>
-                            <FieldLabel htmlFor="wizard-result-install-cmd">
-                              裸机安装命令 (scripts/install-agent.sh)
-                            </FieldLabel>
-                            <Textarea
-                              id="wizard-result-install-cmd"
-                              value={generatedInstallCommand}
-                              readOnly
-                              rows={3}
-                              className="font-mono text-xs"
-                            />
-                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                              <FieldDescription>
-                                如需指定二进制下载地址或本地离线包，请追加{" "}
-                                <code className="font-mono">
-                                  --bin-url &lt;AGENT_BIN_URL&gt;
-                                </code>{" "}
-                                或{" "}
-                                <code className="font-mono">
-                                  --local-bin /path/to/edgelink-agent
-                                </code>
-                                。
-                              </FieldDescription>
+                          <AgentInstallCommandField
+                            id="wizard-result-install-cmd"
+                            view={installView}
+                            action={
                               <CopyButton
                                 value={generatedInstallCommand}
                                 label="复制安装命令"
                                 successMessage="安装命令已复制"
                               />
-                            </div>
-                          </Field>
+                            }
+                          />
                         ) : null}
                       </FieldGroup>
                     </div>

@@ -217,7 +217,10 @@ export function MachineFormDialog({
         onOpenChange(false);
         onUpdated(updated);
       } else {
-        const created = await api.machines.create(payload);
+        const created = await api.machines.create({
+          ...payload,
+          server_origin: window.location.origin,
+        });
         toast.success(`边缘服务器 ${created.name} 已创建`);
         onOpenChange(false);
         onCreated(created);

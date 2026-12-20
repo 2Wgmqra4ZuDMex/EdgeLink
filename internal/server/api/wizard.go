@@ -254,6 +254,7 @@ type wizardProvisionResponse struct {
 	MachineIsNew   bool                  `json:"machine_is_new"`
 	MachineToken   string                `json:"machine_token,omitempty"`
 	InstallCommand string                `json:"install_command,omitempty"`
+	AgentInstall   *agentInstallInfo     `json:"agent_install,omitempty"`
 	DNSUpdated     bool                  `json:"dns_updated"`
 	DNSOutcome     string                `json:"dns_outcome,omitempty"`
 	DNSRecord      *wizardDNSPlan        `json:"dns_record,omitempty"`
@@ -2364,8 +2365,9 @@ func (s *Server) executeWizardPlan(ctx context.Context, r *http.Request, req wiz
 		})
 		resp.Machine = m
 		resp.MachineToken = plainTok
-		resp.InstallCommand = fmt.Sprintf("sudo sh install-agent.sh --server %s --token %s",
-			resolveWizardServerOrigin(r, req.ServerOrigin), plainTok)
+		installInfo := s.agentInstallInfo()
+		resp.InstallCommand = buildAgentInstallCommand(resolveInstallServerOrigin(r, req.ServerOrigin), plainTok, installInfo)
+		resp.AgentInstall = &installInfo
 	} else {
 		resp.Machine = plan.targetMachine
 	}
@@ -2941,23 +2943,6 @@ func normalizeWSSYamuxRouteKey(endpoint string) (string, error) {
 		wsPath = "/"
 	}
 	return fmt.Sprintf("%s|%s|%s|%s", scheme, host, port, wsPath), nil
-}
-
-func resolveWizardServerOrigin(r *http.Request, override string) string {
-	if trimmed := strings.TrimRight(strings.TrimSpace(override), "/"); trimmed != "" {
-		return trimmed
-	}
-	if r != nil {
-		host := strings.TrimSpace(firstNonEmpty(r.Header.Get("X-Forwarded-Host"), r.Host))
-		if host != "" {
-			scheme := "http"
-			if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-				scheme = "https"
-			}
-			return fmt.Sprintf("%s://%s", scheme, host)
-		}
-	}
-	return "https://your-center-server"
 }
 
 func applyNginxAction(existing []domain.NginxConfig, act wizardNginxAction) []domain.NginxConfig {

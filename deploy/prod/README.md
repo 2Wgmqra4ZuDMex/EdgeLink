@@ -107,39 +107,84 @@ sudo sh install-agent.sh \
 
 **推荐做法：卸载前先在面板把这台机器改成「跟随系统 DNS」**，等配置应用成功。边缘节点会删除自己的 `zz-edgelink.conf`，按备份原样还原上面的文件，重新登记 `lo.unbound`，然后删除备份目录。之后再卸载。
 
-卸载脚本发现备份目录还在时会提醒；加 `--purge` 时也会保留这个目录。如果边缘节点已经卸载，可以用 root 整段执行下面的命令手动还原。它只处理 `state.json` 里列出的文件：
+卸载脚本发现备份目录还在时会提醒；加 `--purge` 时也会保留这个目录。如果边缘节点已经卸载，可以用 root 手动还原，分两步。
+
+**第一步：还原。** 整段执行下面的命令手动还原。它只处理 `state.json` 里列出的文件：
 
 - 原来存在的文件，按 `state.json` 记录的权限写回原件；
 - 原来不存在、由边缘节点新建的文件（`existed` 为 `false`），删掉；
 - 被移走的转发文件，如果 openresolv 已经重新生成，就保留新的；
 - 没列出的文件不动。例如边缘节点没改过的管理员自己的 `/etc/default/unbound`。
 
+它会先检查，任何一项不满足都不改任何文件就停下：`state.json` 存在、不为空、内容完整；需要的备份副本都在。还原过程中任何一步失败也会立即停下。这两种情况都会打印「还原中止」，并且**不会删除备份目录**。这段命令在单独的 bash 里运行，停下时不会关掉你当前的终端。可以重复执行。
+
 ```bash
+bash <<'EOF'
+set -u
 B=/var/lib/edgelink-agent/dns-resolver-link
-cat $B/state.json
-awk -F'"' '
-  $2=="path"{p=$4} $2=="kind"{k=$4} $2=="backup"{b=$4}
-  $2=="existed"{e=($3 ~ /true/) ? "true" : "false"}
-  $2=="mode"{m=$3; gsub(/[^0-9]/, "", m)}
-  /^    }/{print p, k, e, (m == "" ? 420 : m), (b == "" ? "-" : b); p=k=e=m=b=""}
-' $B/state.json | while read -r path kind existed mode backup; do
+S=$B/state.json
+fail() {
+  echo "还原中止：$*" >&2
+  echo "备份目录 $B 没有删除，原件还在 $B/files/。不要删除这个目录；把上面的输出和 $S 的内容交给维护者处理。" >&2
+  exit 1
+}
+[ -s "$S" ] || fail "$S 不存在或是空文件"
+# state.json 由边缘节点按固定格式写出：首行 {、末行 }、version 为 1、每个文件条目完整
+LIST=$(awk -F'"' '
+  NR == 1 && $0 != "{" { bad = 1 }
+  /^}$/ { closed = NR }
+  $2 == "version" && $3 ~ /^: 1,?$/ { ver = 1 }
+  $2 == "path" { p = $4; n++ }
+  $2 == "kind" { k = $4 }
+  $2 == "backup" { b = $4 }
+  $2 == "existed" { e = ($3 ~ /true/) ? "true" : (($3 ~ /false/) ? "false" : "") }
+  $2 == "mode" { m = $3; gsub(/[^0-9]/, "", m) }
+  /^    }/ {
+    if (p == "" || (k != "edit" && k != "move") || e == "" || (e == "true" && b == "")) bad = 1
+    print p, k, e, (m == "" ? 420 : m), (b == "" ? "-" : b); done++; p = k = e = m = b = ""
+  }
+  END { if (bad || !ver || closed != NR || n != done) exit 1 }
+' "$S") || fail "$S 内容不完整或无法解析"
+cat "$S"
+# 先确认需要的备份副本都在，缺一个就什么都不改
+while read -r path kind existed mode backup; do
+  [ -n "$path" ] || continue
+  [ "$existed" = true ] || continue
+  [ "$kind" = move ] && [ -e "$path" ] && continue
+  [ -r "$B/files/$backup" ] || fail "备份副本 $B/files/$backup 不存在，无法还原 $path"
+done <<< "$LIST"
+# 还原文件
+while read -r path kind existed mode backup; do
+  [ -n "$path" ] || continue
   case "$kind:$existed" in
-    edit:true) install -m "$(printf %o "$mode")" "$B/files/$backup" "$path" ;;
-    move:true) [ -e "$path" ] || install -m "$(printf %o "$mode")" "$B/files/$backup" "$path" ;;
-    edit:false) rm -f "$path" ;;
+    edit:true) install -m "$(printf %o "$mode")" "$B/files/$backup" "$path" || fail "写回 $path 失败" ;;
+    move:true) [ -e "$path" ] || install -m "$(printf %o "$mode")" "$B/files/$backup" "$path" || fail "写回 $path 失败" ;;
+    edit:false) rm -f "$path" || fail "删除 $path 失败" ;;
   esac
-done
+done <<< "$LIST"
 # 边缘节点自己的 Unbound 配置，卸载脚本不会删
-rm -f /etc/unbound/unbound.conf.d/zz-edgelink.conf
-systemctl reload unbound
+rm -f /etc/unbound/unbound.conf.d/zz-edgelink.conf || fail "删除 zz-edgelink.conf 失败"
+systemctl reload unbound || fail "Unbound 重载失败（文件已写回）：查看 journalctl -u unbound"
 # 重新登记：deregistered 为 true 时把 127.0.0.1 登记回系统解析；否则 Debian resolvconf 机器重跑一次钩子
-if grep -q '"deregistered": true' $B/state.json; then
-  /usr/libexec/unbound-helper resolvconf_start
-elif grep -q '"debian_resolvconf"' $B/state.json; then
-  resolvconf -u
+if grep -q '"deregistered": true' "$S"; then
+  /usr/libexec/unbound-helper resolvconf_start || fail "unbound-helper resolvconf_start 失败（文件已写回）"
+elif grep -q '"debian_resolvconf"' "$S"; then
+  resolvconf -u || fail "resolvconf -u 失败（文件已写回）"
 fi
-rm -rf $B
+echo "还原完成。确认系统解析正常后，再做第二步删除备份目录。"
+EOF
 ```
+
+**第二步：删除备份目录。** 只有第一步最后打印了「还原完成」，并且你确认系统已经还原后才执行。可以看 `cat /etc/resolv.conf` 和 `unbound-control list_forwards` 是否和接管前一样，`getent hosts debian.org` 能否解析。
+
+```bash
+rm -rf /var/lib/edgelink-agent/dns-resolver-link
+```
+
+第一步打印「还原中止」时不要执行第二步。按提示保留备份目录：
+
+- 如果是 `state.json` 或备份副本的问题，不要自己补写；
+- 如果是文件已写回之后的重载或登记失败，修好 Unbound 后可以再执行一次第一步。
 
 - 不要用 `cp -a` 直接拷备份：备份副本的权限是 0600，Unbound 重载时以 `unbound` 用户读配置，0600 的转发文件会读不到。
 - 接管后如果又手动改过 `/etc/resolvconf.conf` 或 `/etc/default/unbound`，上面的命令会用原件覆盖这些改动，先和 `$B/files/` 里的原件对比一下。在面板切回「跟随系统 DNS」时，边缘节点会保留这些后来的改动，只撤销自己加的行。

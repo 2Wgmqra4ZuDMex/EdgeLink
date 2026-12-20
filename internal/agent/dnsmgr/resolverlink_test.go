@@ -930,8 +930,11 @@ func TestResolverLinkRestoreEdgeCases(t *testing.T) {
 	})
 
 	t.Run("debian_failed_selection_reruns_hook", func(t *testing.T) {
-		// Only lo.unbound: not deregistered, so the rollback must rerun the
-		// hook (resolvconf -u) to give back the runtime forward a reload dropped.
+		// Not deregistered. On a real host this happens when RESOLVCONF was
+		// already false and other records exist, so lo.unbound was never
+		// registered; here the same path is reached by leaving lo.unbound as
+		// the only record. The rollback must then rerun the hook
+		// (resolvconf -u) to give back the runtime forward a reload dropped.
 		f, l := newDebianResolvconfHost(t)
 		_ = os.Remove(l.record("ens3.inet"))
 		fail := func(string, uint16) string { return ResultServfail }
